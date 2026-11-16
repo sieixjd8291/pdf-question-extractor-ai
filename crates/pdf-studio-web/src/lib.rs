@@ -15,3 +15,17 @@ pub mod engines {
     pub use pdf_studio_export as export;
     pub use pdf_studio_orient as orient;
 }
+
+#[cfg(target_arch = "wasm32")]
+static WASM_APP_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Idempotent WASM entrypoint mounting `<App />` once whether loaded as a `cdylib` or `bin`.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
+pub fn mount_wasm_app() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !WASM_APP_MOUNTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            leptos::mount::mount_to_body(app::App);
+        }
+    }
+}

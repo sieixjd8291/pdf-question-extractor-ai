@@ -3,11 +3,14 @@ name = "pdf-studio-vercel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Vercel Official Rust Runtime Serverless Function entrypoint for PDF Studio"
+description = "Vercel Official Rust Runtime Serverless Function crate for PDF Studio"
+
+[lib]
+path = "src/lib.rs"
 
 [[bin]]
 name = "pdf-studio-vercel-fn"
-path = "src/main.rs"
+path = "api/rs_router.rs"
 
 [dependencies]
 pdf-studio-api = { path = "../pdf-studio-api" }
