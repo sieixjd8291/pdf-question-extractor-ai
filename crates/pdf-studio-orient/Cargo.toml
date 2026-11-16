@@ -1,0 +1,11 @@
+[package]
+name = "pdf-studio-orient"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% pure-Rust document & handwriting orientation engine (WASM + Server compatible, zero C dependencies)"
+
+[dependencies]
+serde.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true

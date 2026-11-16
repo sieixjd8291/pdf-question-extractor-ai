@@ -1,0 +1,9 @@
+# Empty [build] table required because @vercel/rust accesses
+# `cargoBuildConfiguration?.build.target` without optional chaining on `.build`.
+[build]
+
+[alias]
+xtask = "run --release --package pdf-studio-xtask --"
+dev = "run --release --package pdf-studio-xtask -- dev"
+build-web = "run --release --package pdf-studio-xtask -- build-web"
+check-all = "run --release --package pdf-studio-xtask -- check"

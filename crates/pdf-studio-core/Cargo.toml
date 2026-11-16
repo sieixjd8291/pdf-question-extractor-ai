@@ -1,0 +1,12 @@
+[package]
+name = "pdf-studio-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared pure-Rust domain models, settings, email validation, and deterministic LaTeX repair engine (WASM + Server compatible)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+flate2.workspace = true

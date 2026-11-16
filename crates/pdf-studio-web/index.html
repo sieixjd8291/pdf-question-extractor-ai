@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover,interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#f6f7f9" />
+    <meta name="description" content="Extract examination, assignment, worksheet, and question-paper questions automatically with AI boundary detection, tight cropping, and export to PNG, JPG, SVG, and ZIP." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link rel="preload" href="/fonts/handwriting/homemade-apple-latin-0.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/handwriting/cedarville-cursive-latin-0.woff2" as="font" type="font/woff2" crossorigin />
+    <link id="handwriting-fonts" rel="stylesheet" href="/fonts/handwriting/fonts.css" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>PDF Studio</title>
+
+    <link data-trunk rel="copy-file" href="../../public/favicon.svg" />
+    <link data-trunk rel="copy-dir" href="../../public/fonts" />
+    <link data-trunk rel="copy-dir" href="../../public/papers" />
+
+    <link data-trunk rel="css" href="styles/tailwind.css" />
+    <link data-trunk rel="css" href="styles/latex-repair-assistant.css" />
+    <link data-trunk rel="css" href="styles/assignment.css" />
+    <link data-trunk rel="rust" data-bin="pdf-studio-web" data-wasm-opt="0" />
+
+    <script type="module">
+      // Thin PDF.js rasterizer bridge ONLY for browser PDF binary decoding -> Canvas/RGBA + Text Layer + Outlines.
+      // All chapter pagination, question detection, orientation CV, workspace sync, handwriting layout,
+      // CamScanner perspective warp/filters, and PDF/DOCX/ZIP generation run in 100% pure Rust WASM.
+      const CDN_BASE = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38";
+      const PDFJS_MODULE = `${CDN_BASE}/build/pdf.min.mjs`;
+      const PDFJS_WORKER = `${CDN_BASE}/build/pdf.worker.min.mjs`;
+
+      let pdfjsPromise = null;
+      const docCache = new Map();
+      let nextDocHandle = 1;
+
+      async function getPdfJs() {
+        if (!pdfjsPromise) {
+          pdfjsPromise = import(PDFJS_MODULE).then((mod) => {
+            mod.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+            return mod;
+          });
+        }
+        return pdfjsPromise;
+      }
+
+      async function resolveOutlinePages(doc, items, depth = 0, out = []) {
+        if (!Array.isArray(items) || depth > 3) return out;
+        for (const it of items) {
+          let pageNum = 0;
+          try {
+            let dest = it.dest;
+            if (typeof dest === "string") dest = await doc.getDestination(dest);
+            if (Array.isArray(dest) && dest[0]) {
+              const idx = await doc.getPageIndex(dest[0]);
+              pageNum = idx + 1;
+            }
+          } catch {}
+          if (it.title && pageNum > 0) {
+            out.push({ title: String(it.title).trim(), pageNumber: pageNum, depth });
+          }
+          if (it.items && it.items.length && depth < 1) {
+            await resolveOutlinePages(doc, it.items, depth + 1, out);
+          }
+        }
+        return out;
+      }
+
+      window.__pdfStudioPdfBridge = {
+        async openDocument(bytes) {
+          const pdfjs = await getPdfJs();
+          const copy = new Uint8Array(bytes);
+          const doc = await pdfjs.getDocument({
+            data: copy,
+            cMapUrl: `${CDN_BASE}/cmaps/`,
+            cMapPacked: true,
+            standardFontDataUrl: `${CDN_BASE}/standard_fonts/`,
+            wasmUrl: `${CDN_BASE}/wasm/`,
+          }).promise;
+          const handle = nextDocHandle++;
+          docCache.set(handle, doc);
+          let outlines = [];
+          try {
+            const rawOutline = await doc.getOutline();
+            outlines = await resolveOutlinePages(doc, rawOutline || []);
+          } catch {}
+          let baseWidth = 612;
+          let baseHeight = 792;
+          try {
+            const p1 = await doc.getPage(1);
+            const vp = p1.getViewport({ scale: 1 });
+            baseWidth = vp.width;
+            baseHeight = vp.height;
+          } catch {}
+          return JSON.stringify({
+            handle,
+            numPages: doc.numPages,
+            baseWidth,
+            baseHeight,
+            outlines,
+          });
+        },
+        closeDocument(handle) {
+          const doc = docCache.get(handle);
+          if (doc) {
+            docCache.delete(handle);
+            try {
+              doc.destroy();
+            } catch {}
+          }
+        },
+        async extractPageText(handle, pageNumber, scale = 1.0) {
+          const doc = docCache.get(handle);
+          if (!doc) throw new Error("PDF handle closed");
+          const page = await doc.getPage(pageNumber);
+          const vp = page.getViewport({ scale });
+          const tc = await page.getTextContent();
+          const items = [];
+          for (const it of tc.items || []) {
+            if (!it.str || !it.str.trim()) continue;
+            const tx = it.transform || [1, 0, 0, 1, 0, 0];
+            const [vx, vy] = vp.convertToViewportPoint(tx[4], tx[5]);
+            const fontH = Math.max(8, Math.hypot(tx[2], tx[3]) * scale || (it.height || 12) * scale);
+            const w = Math.max(4, (it.width || it.str.length * 5) * scale);
+            items.push({
+              text: it.str,
+              pixelXmin: vx,
+              pixelYmin: Math.max(0, vy - fontH),
+              pixelXmax: vx + w,
+              pixelYmax: vy + fontH * 0.25,
+            });
+          }
+          return JSON.stringify({
+            width: Math.round(vp.width),
+            height: Math.round(vp.height),
+            items,
+          });
+        },
+        async renderPageToCanvas(handle, pageNumber, scale, canvas) {
+          const doc = docCache.get(handle);
+          if (!doc || !canvas) return false;
+          const page = await doc.getPage(pageNumber);
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const vp = page.getViewport({ scale: scale * dpr });
+          const off = document.createElement("canvas");
+          off.width = Math.max(1, Math.floor(vp.width));
+          off.height = Math.max(1, Math.floor(vp.height));
+          const offCtx = off.getContext("2d", { alpha: false });
+          offCtx.fillStyle = "#ffffff";
+          offCtx.fillRect(0, 0, off.width, off.height);
+          await page.render({ canvasContext: offCtx, viewport: vp }).promise;
+          const ctx = canvas.getContext("2d", { alpha: false });
+          canvas.width = off.width;
+          canvas.height = off.height;
+          canvas.style.width = `${Math.floor(vp.width / dpr)}px`;
+          canvas.style.height = `${Math.floor(vp.height / dpr)}px`;
+          ctx.drawImage(off, 0, 0);
+          return true;
+        },
+        async renderPagePngBytes(handle, pageNumber, scale) {
+          const doc = docCache.get(handle);
+          if (!doc) throw new Error("PDF handle closed");
+          const page = await doc.getPage(pageNumber);
+          const vp = page.getViewport({ scale });
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.floor(vp.width));
+          canvas.height = Math.max(1, Math.floor(vp.height));
+          const ctx = canvas.getContext("2d", { alpha: false });
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport: vp }).promise;
+          const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
+          const ab = await blob.arrayBuffer();
+          return new Uint8Array(ab);
+        },
+      };
+
+      if ("serviceWorker" in navigator && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
+        window.addEventListener("load", () => {
+          navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+        });
+      }
+    </script>
+  </head>
+  <body></body>
+</html>
