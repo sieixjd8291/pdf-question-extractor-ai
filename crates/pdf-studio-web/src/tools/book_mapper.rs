@@ -416,15 +416,18 @@ pub fn BookChapterMapperView(
                         class="jump-form"
                         on:submit=move |ev| {
                             ev.prevent_default();
-                            if let Ok(p) = jump_page_input.get_untracked().trim().parse::<u32>() {
-                                let tot = total_pages.get_untracked();
-                                if p >= 1 && p <= tot {
+                            let tot = total_pages.get_untracked();
+                            match jump_page_input.get_untracked().trim().parse::<u32>() {
+                                Ok(p) if p >= 1 && p <= tot => {
                                     inspected_page.set(Some(p));
                                     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                                         if let Some(el) = doc.get_element_by_id(&format!("page-thumb-{p}")) {
                                             el.scroll_into_view();
                                         }
                                     }
+                                }
+                                _ => {
+                                    toast.info(format!("Enter a page number between 1 and {tot}."));
                                 }
                             }
                         }

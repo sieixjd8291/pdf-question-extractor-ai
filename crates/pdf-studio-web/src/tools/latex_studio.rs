@@ -383,7 +383,7 @@ fn LaTeXPdfViewer(
                     <button
                         type="button"
                         class="btn quiet btn-sm latex-icon-btn"
-                        disabled=move || current_page.get() >= num_pages.get() || loading.get()
+                        disabled={move || current_page.get() >= num_pages.get() || loading.get()}
                         aria-label="Next Page"
                         on:click=move |_| scroll_to(current_page.get() + 1)
                     >
@@ -775,6 +775,9 @@ pub fn LaTeXStudio(
     let selected_file_ids = RwSignal::new(HashSet::<String>::new());
 
     let auto_compile = RwSignal::new(get_latex_autocompile());
+    let auto_compile_gen = RwSignal::new(0u64);
+    let auto_compile_timer = RwSignal::new(Option::<i32>::None);
+    let pending_auto_compile = RwSignal::new(false);
     let sync_mode = RwSignal::new(get_latex_sync_mode());
     let sync_scroll_lock = RwSignal::new(false);
     let split_ratio = RwSignal::new(
@@ -878,16 +881,36 @@ pub fn LaTeXStudio(
         out
     });
 
-    let run_compile = move || {
+    fn run_compile_impl(
+        compiling: RwSignal<bool>,
+        repairing: RwSignal<bool>,
+        pending_auto_compile: RwSignal<bool>,
+        auto_compile: RwSignal<bool>,
+        active_location: Signal<Option<(LatexProjectNode, LatexFileNode)>>,
+        compiled_pdf: RwSignal<Option<CompiledPdfData>>,
+        compile_error: RwSignal<Option<CompileDiagnostic>>,
+        show_log: RwSignal<bool>,
+        assistant_open: RwSignal<bool>,
+        auth_user_uid: Option<String>,
+        toast: crate::components::toast::ToastContext,
+        quiet: bool,
+    ) {
         if compiling.get_untracked() || repairing.get_untracked() {
+            if quiet {
+                pending_auto_compile.set(true);
+            }
             return;
         }
         let Some((proj, file)) = active_location.get_untracked() else {
-            toast.error("Create or select a .tex file first.");
+            if !quiet {
+                toast.error("Create or select a .tex file first.");
+            }
             return;
         };
         if file.content.trim().is_empty() {
-            toast.error("Nothing to compile — the open file is empty.");
+            if !quiet {
+                toast.error("Nothing to compile — the open file is empty.");
+            }
             return;
         }
         let tex = file.content.clone();
@@ -904,7 +927,7 @@ pub fn LaTeXStudio(
 
         compiling.set(true);
         show_log.set(false);
-        let uid_opt = auth.user.get_untracked().map(|u| u.uid);
+        let auth_uid_for_retry = auth_user_uid.clone();
 
         wasm_bindgen_futures::spawn_local(async move {
             match compile_latex_source(&tex, &ctx_files).await {
@@ -926,7 +949,7 @@ pub fn LaTeXStudio(
                             duration_ms: Some(dur),
                             status: ActivityStatus::Success,
                         },
-                        uid_opt,
+                        auth_user_uid,
                     );
                 }
                 Err(diag) => {
@@ -935,15 +958,115 @@ pub fn LaTeXStudio(
                     if is_rep {
                         assistant_open.set(true);
                     } else if !is_online() {
-                        toast.info("You're offline — compile again once you reconnect.");
-                    } else {
+                        if !quiet {
+                            toast.info("You're offline — compile again once you reconnect.");
+                        }
+                    } else if !quiet {
                         toast.error(diag.message);
                     }
                 }
             }
             compiling.set(false);
+            if pending_auto_compile.get_untracked() {
+                pending_auto_compile.set(false);
+                if auto_compile.get_untracked() {
+                    run_compile_impl(
+                        compiling,
+                        repairing,
+                        pending_auto_compile,
+                        auto_compile,
+                        active_location,
+                        compiled_pdf,
+                        compile_error,
+                        show_log,
+                        assistant_open,
+                        auth_uid_for_retry,
+                        toast,
+                        true,
+                    );
+                }
+            }
         });
+    }
+
+    let run_compile = move || {
+        pending_auto_compile.set(false);
+        run_compile_impl(
+            compiling,
+            repairing,
+            pending_auto_compile,
+            auto_compile,
+            active_location,
+            compiled_pdf,
+            compile_error,
+            show_log,
+            assistant_open,
+            auth.user.get_untracked().map(|u| u.uid),
+            toast,
+            false,
+        );
     };
+
+    let run_compile_quiet = move || {
+        run_compile_impl(
+            compiling,
+            repairing,
+            pending_auto_compile,
+            auto_compile,
+            active_location,
+            compiled_pdf,
+            compile_error,
+            show_log,
+            assistant_open,
+            auth.user.get_untracked().map(|u| u.uid),
+            toast,
+            true,
+        );
+    };
+
+    let cancel_auto_compile_timer = move || {
+        if let Some(id) = auto_compile_timer.get_untracked() {
+            if let Some(win) = web_sys::window() {
+                win.clear_timeout_with_handle(id);
+            }
+            auto_compile_timer.set(None);
+        }
+        auto_compile_gen.update(|g| *g = g.wrapping_add(1));
+    };
+
+    let schedule_auto_compile = move || {
+        if !auto_compile.get_untracked() {
+            return;
+        }
+        cancel_auto_compile_timer();
+        let gen = auto_compile_gen.get_untracked();
+        if let Some(win) = web_sys::window() {
+            let cb = wasm_bindgen::closure::Closure::once(move || {
+                auto_compile_timer.set(None);
+                if auto_compile.get_untracked() && auto_compile_gen.get_untracked() == gen {
+                    run_compile_quiet();
+                }
+            });
+            if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                750,
+            ) {
+                auto_compile_timer.set(Some(id));
+            }
+            cb.forget();
+        }
+    };
+
+    // Compile on initial mount if Auto mode is already enabled
+    Effect::new(move |ran: Option<bool>| {
+        if ran.unwrap_or(false) {
+            return true;
+        }
+        if auto_compile.get_untracked() && compiled_pdf.get_untracked().is_none() {
+            run_compile_quiet();
+        }
+        true
+    });
 
     let open_name_prompt = move |mode: NameMode, target_id: Option<String>, initial: &str| {
         name_input.set(initial.to_string());
@@ -1084,6 +1207,8 @@ pub fn LaTeXStudio(
         let fname_ren = file.name.clone();
         let fname_del = file.name.clone();
 
+        let fid_open_key = file.id.clone();
+
         view! {
             <div
                 class=move || {
@@ -1097,12 +1222,31 @@ pub fn LaTeXStudio(
                 role="button"
                 tabindex="0"
                 on:click=move |_| {
+                    cancel_auto_compile_timer();
                     workspace.update(|ws| {
                         ws.active_file_id = Some(fid_open.clone());
                         save_local_workspace(ws);
                     });
                     compile_error.set(None);
                     mobile_pane.set("editor");
+                    if auto_compile.get_untracked() {
+                        run_compile_quiet();
+                    }
+                }
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if ev.key() == "Enter" || ev.key() == " " {
+                        ev.prevent_default();
+                        cancel_auto_compile_timer();
+                        workspace.update(|ws| {
+                            ws.active_file_id = Some(fid_open_key.clone());
+                            save_local_workspace(ws);
+                        });
+                        compile_error.set(None);
+                        mobile_pane.set("editor");
+                        if auto_compile.get_untracked() {
+                            run_compile_quiet();
+                        }
+                    }
                 }
             >
                 <Icon kind=IconKind::GripVertical size=12 class="latex-tree-grip" />
@@ -1610,6 +1754,12 @@ pub fn LaTeXStudio(
                             let next = !auto_compile.get_untracked();
                             auto_compile.set(next);
                             set_latex_autocompile(next);
+                            if next {
+                                run_compile_quiet();
+                            } else {
+                                cancel_auto_compile_timer();
+                                pending_auto_compile.set(false);
+                            }
                         }
                     >
                         <Icon kind=IconKind::Zap size=13 />
@@ -1947,6 +2097,7 @@ pub fn LaTeXStudio(
                                         save_local_workspace(ws);
                                     }
                                 });
+                                schedule_auto_compile();
                             }
                             on:blur=move |_| {
                                 let ws = workspace.get_untracked();
@@ -1996,6 +2147,7 @@ pub fn LaTeXStudio(
                                         });
                                         let next_pos = (start + 2) as u32;
                                         let _ = ta.set_selection_range(next_pos, next_pos);
+                                        schedule_auto_compile();
                                     }
                                 }
                             }

@@ -2575,6 +2575,11 @@ pub fn AssignmentMaker() -> impl IntoView {
                 return;
             }
 
+            if ev.key() == "Escape" && qb_open.get_untracked().is_some() {
+                qb_open.set(None);
+                return;
+            }
+
             let (_sel_pg, sel_ids) = arrange_sel.get_untracked();
             if !sel_ids.is_empty() {
                 if ev.key() == "Escape" {
