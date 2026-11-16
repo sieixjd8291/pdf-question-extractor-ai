@@ -330,7 +330,12 @@ fn build_web(root: &Path, envs: &BTreeMap<String, String>, rebuild_css: bool) ->
 
     let web_dir = root.join("crates").join("pdf-studio-web");
     println!("[xtask] Building pure-Rust Leptos WASM bundle into dist/ via Trunk...");
-    run_checked("trunk", &["build", "--release"], &web_dir, envs)?;
+    // Preserve `target_features` custom section on the intermediate `.wasm` artifact so
+    // `wasm-bindgen` accurately detects enabled Rust Wasm features (`reference-types`,
+    // `multivalue`) before emitting the stripped `*_bg.wasm` output.
+    let mut wasm_envs = envs.clone();
+    wasm_envs.insert("CARGO_PROFILE_RELEASE_STRIP".to_string(), "none".to_string());
+    run_checked("trunk", &["build", "--release"], &web_dir, &wasm_envs)?;
 
     let dist_dir = root.join("dist");
     generate_service_worker(&dist_dir)?;
