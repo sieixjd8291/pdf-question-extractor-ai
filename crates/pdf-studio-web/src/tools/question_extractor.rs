@@ -355,7 +355,7 @@ fn BoundingBoxEditor(
                             type="button"
                             class="icon-button bordered"
                             aria-label="Next page"
-                            disabled=move || current_page_idx.get() + 1 >= pages.get().len()
+                            disabled={move || current_page_idx.get() + 1 >= pages.get().len()}
                             on:click=move |_| {
                                 let max_i = pages.get_untracked().len().saturating_sub(1);
                                 current_page_idx.update(|i| *i = (*i + 1).min(max_i));
@@ -754,18 +754,32 @@ fn QuestionCard(
                     class="icon-button"
                     aria-label="Copy question image"
                     on:click=move |_| {
-                        if copy_url.is_some() {
-                            copied_msg.set("Use Download for crisp lossless image.".to_string());
+                        if let Some(ref url) = copy_url {
+                            let url = url.clone();
+                            wasm_bindgen_futures::spawn_local(async move {
+                                match crate::pdf_interop::copy_image_data_url_to_clipboard(&url).await {
+                                    Ok(()) => copied_msg.set("Copied image to clipboard.".to_string()),
+                                    Err(_) => copied_msg.set("Use Download for crisp lossless image.".to_string()),
+                                }
+                                if let Some(win) = web_sys::window() {
+                                    let cb = Closure::once(move || copied_msg.set(String::new()));
+                                    let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                        cb.as_ref().unchecked_ref(),
+                                        2600,
+                                    );
+                                    cb.forget();
+                                }
+                            });
                         } else {
                             copied_msg.set("Copy unavailable.".to_string());
-                        }
-                        if let Some(win) = web_sys::window() {
-                            let cb = Closure::once(move || copied_msg.set(String::new()));
-                            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                                cb.as_ref().unchecked_ref(),
-                                2600,
-                            );
-                            cb.forget();
+                            if let Some(win) = web_sys::window() {
+                                let cb = Closure::once(move || copied_msg.set(String::new()));
+                                let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                                    cb.as_ref().unchecked_ref(),
+                                    2600,
+                                );
+                                cb.forget();
+                            }
                         }
                     }
                 >

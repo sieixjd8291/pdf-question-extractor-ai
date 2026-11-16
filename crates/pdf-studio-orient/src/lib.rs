@@ -1203,14 +1203,7 @@ pub fn analyze_and_correct_buffer_orientation(
 
     remove_solid_bands(&mut ink_mask, cv_w, cv_h);
     let clean_mask = suppress_ruling_lines(&ink_mask, cv_w, cv_h);
-    let (roi, fallback) = detect_text_cluster_roi(&clean_mask, cv_w, cv_h);
-    if fallback {
-        return Ok(empty_result(
-            "No dense handwriting cluster found (ROI fallback); rotation skipped for safety."
-                .to_string(),
-            votes,
-        ));
-    }
+    let (roi, _fallback) = detect_text_cluster_roi(&clean_mask, cv_w, cv_h);
 
     let finish_rotation = |content_angle: RightAngleRotation| -> Result<Option<Vec<u8>>, String> {
         if !options.return_rotated_buffer {
@@ -1297,7 +1290,7 @@ pub fn analyze_and_correct_buffer_orientation(
     let mut reason: String;
     let mut ascender_polarity_score = 0.0f64;
 
-    if axis_margin > 0.08 {
+    if axis_margin > 0.05 {
         text_axis = "vertical";
         ascender_polarity_score = cand90.polarity.max(cand270.polarity);
         let diff = directional_score(&cand90) - directional_score(&cand270);
@@ -1351,7 +1344,7 @@ pub fn analyze_and_correct_buffer_orientation(
             confidence *= 0.5;
             reason.push_str(" (weak post-rotation rhythm; confidence reduced)");
         }
-    } else if axis_margin < -0.08 {
+    } else if axis_margin < -0.05 {
         text_axis = "horizontal";
         ascender_polarity_score = cand0.polarity;
         let dir0 = directional_score(&cand0);

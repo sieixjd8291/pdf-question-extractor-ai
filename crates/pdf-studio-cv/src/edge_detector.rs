@@ -508,10 +508,6 @@ fn run_directional_inward_scan(
                 best_score = score;
                 best_y = Some(y);
             }
-            if mag >= top_t && step.abs() >= 12.0 {
-                best_y = Some(y);
-                break;
-            }
         }
         if let Some(by) = best_y {
             top_pts.push(Pt2 {
@@ -555,10 +551,6 @@ fn run_directional_inward_scan(
                 best_score = score;
                 best_y = Some(y);
             }
-            if mag >= top_t && step.abs() >= 12.0 {
-                best_y = Some(y);
-                break;
-            }
         }
         if let Some(by) = best_y {
             btm_pts.push(Pt2 {
@@ -600,10 +592,6 @@ fn run_directional_inward_scan(
             if score > best_score {
                 best_score = score;
                 best_x = Some(x);
-            }
-            if mag >= left_t && step.abs() >= 12.0 {
-                best_x = Some(x);
-                break;
             }
         }
         if let Some(bx) = best_x {
@@ -647,10 +635,6 @@ fn run_directional_inward_scan(
                 best_score = score;
                 best_x = Some(x);
             }
-            if mag >= left_t && step.abs() >= 12.0 {
-                best_x = Some(x);
-                break;
-            }
         }
         if let Some(bx) = best_x {
             right_pts.push(Pt2 {
@@ -660,10 +644,10 @@ fn run_directional_inward_scan(
         }
     }
 
-    let top_l = fit_line_ransac(&top_pts, true, 3.0, rng)?;
-    let btm_l = fit_line_ransac(&btm_pts, true, 3.0, rng)?;
-    let left_l = fit_line_ransac(&left_pts, false, 3.0, rng)?;
-    let right_l = fit_line_ransac(&right_pts, false, 3.0, rng)?;
+    let top_l = fit_line_ransac(&top_pts, true, 4.5, rng)?;
+    let btm_l = fit_line_ransac(&btm_pts, true, 4.5, rng)?;
+    let left_l = fit_line_ransac(&left_pts, false, 4.5, rng)?;
+    let right_l = fit_line_ransac(&right_pts, false, 4.5, rng)?;
     quad_from_4_lines(top_l, right_l, btm_l, left_l)
 }
 
@@ -751,13 +735,15 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
         }
     }
 
-    // Local background contrast hull fallback
+    // Local background contrast hull fallback when inward RANSAC finds no valid quad
     if best_q.is_none() {
         let mut fg_pts = Vec::new();
         for y in (2..h - 2).step_by(2) {
             for x in (2..w - 2).step_by(2) {
                 let idx = y * w + x;
-                if (field.gray[idx] as f32) - field.blur_bg[idx] > 4.0 {
+                if ((field.gray[idx] as f32) - field.border_luma).abs() > 14.0
+                    || (field.gray[idx] as f32) - field.blur_bg[idx] > 6.0
+                {
                     fg_pts.push(Pt2 {
                         x: x as f32,
                         y: y as f32,
@@ -797,7 +783,7 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
             }
             let q = order_quad_corners([tl, tr, br, bl]);
             let s = score_quad(&q, &field);
-            if s > 0.08 {
+            if s > 0.10 {
                 best_q = Some((q, s));
             }
         }

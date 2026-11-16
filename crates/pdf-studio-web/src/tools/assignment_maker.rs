@@ -2575,6 +2575,11 @@ pub fn AssignmentMaker() -> impl IntoView {
                 return;
             }
 
+            if ev.key() == "Escape" && qb_open.get_untracked().is_some() {
+                qb_open.set(None);
+                return;
+            }
+
             let (_sel_pg, sel_ids) = arrange_sel.get_untracked();
             if !sel_ids.is_empty() {
                 if ev.key() == "Escape" {
@@ -3382,6 +3387,7 @@ pub fn AssignmentMaker() -> impl IntoView {
                                                 page_h=ph
                                                 doc=doc
                                                 composed=composed
+                                                font_ready_tick=font_ready_tick
                                                 custom_fonts=custom_fonts
                                                 doc_photo=doc_photo
                                                 page_images=page_images
@@ -5229,6 +5235,7 @@ fn HandwritingPageArticle(
     page_h: u32,
     doc: RwSignal<AssignmentDoc>,
     composed: Memo<ComposedLayout>,
+    font_ready_tick: RwSignal<u32>,
     custom_fonts: RwSignal<Vec<HandwritingFont>>,
     doc_photo: RwSignal<Option<web_sys::HtmlImageElement>>,
     page_images: RwSignal<HashMap<String, web_sys::HtmlImageElement>>,
@@ -5246,9 +5253,10 @@ fn HandwritingPageArticle(
 ) -> impl IntoView {
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
 
-    // Repaint canvas reactively whenever document, layout, loaded images, or active guide changes
+    // Repaint canvas reactively whenever document, layout, fonts, loaded images, or active guide changes
     Effect::new(move |_| {
         let Some(canvas) = canvas_ref.get() else { return };
+        let _ = font_ready_tick.get();
         let d = doc.get();
         let comp = composed.get();
         let cf = custom_fonts.get();

@@ -1,7 +1,7 @@
 # Pure-Rust WebApp Rebuild — Master Architecture, Todo Checklist & Continuation Handoff
 
 > **Repository:** `sieixjd8291/pdf-question-extractor-ai`
-> **Base Branch:** `rust-branch` | **Active Working Branch:** `v0/rust-rebuild`
+> **Base Branch:** `rust-branch` | **Active Working Branch:** `v0/fix-rust-studio`
 >
 > **4 Non-Negotiable Guardrails Enforced Across Every Crate:**
 > 1. **Zero malware / trojans / backdoors / unsafe shell execution** — strict LaTeX `\write18` & shell-escape macro blocking, parameterized API payloads, pure-Rust `rustls` TLS (zero OpenSSL C bindings), zero telemetry or unauthorized calls, `.env*` untracked and gitignored.
@@ -43,26 +43,31 @@
 9. **`crates/pdf-studio-web` (Leptos 0.7 CSR WASM Frontend)** — compiled via Trunk into `dist/` (`cargo build-web`), owning `styles/*.css` and serving Dashboard, Supabase Auth & Cloud Sync, Settings, Question Extractor, Book Chapter Mapper, LaTeX Studio, Cam Scanner, and Assignment Maker with 0 errors and 0 warnings
 10. **`crates/pdf-studio-xtask` (Pure-Rust Build & Dev Orchestrator)** — replaces all former Node/npm scripts (`dev`, `build-web`, `build-css`, `build`, `start`, `check`, `clean`)
 
+- [x] **Milestone 8 (PURE-RUST FIXES & DEPLOYMENT OPTIMIZATION ON `v0/fix-rust-studio`)**
+  - [x] **Deployment Timing Optimization (`Cargo.toml`, `vercel.json`)**: Switched `[profile.release]` from `lto = "fat", codegen-units = 1` to `opt-level = 2, lto = "thin", codegen-units = 4, strip = true`, set `[profile.release.package.pdf-studio-xtask] opt-level = 0`, and updated `vercel.json` `buildCommand` to `cargo run -p pdf-studio-xtask -- build-web` to cut Vercel build times dramatically.
+  - [x] **LaTeX Studio Sync Mode (`crates/pdf-studio-web/src/tools/latex_studio.rs`, `storage.rs`)**: Restored bidirectional Editor <-> PDF Preview Sync Mode with a persistent `Sync` toggle chip in the toolbar (`LATEX_SYNC_MODE_KEY`), proportional scroll sync with re-entrancy lock, and automatic `current_page` tracking on PDF scroll.
+  - [x] **CamScanner Auto-Rotation, Quad Detection & Filters (`crates/pdf-studio-orient/src/lib.rs`, `crates/pdf-studio-cv/src/edge_detector.rs`, `crates/pdf-studio-cv/src/filters.rs`)**: Fixed `pdf-studio-orient` skipping rotation on ROI fallback, fixed `edge_detector.rs` locking onto early border noise instead of strongest page edge + tuned RANSAC tolerance, and improved SuperScan/Magic Color/Grayscale paper-whitening & chroma-desaturation filters.
+  - [x] **Assignment Maker Functionality & UI (`crates/pdf-studio-web/src/tools/assignment_maker.rs`, `styles/assignment.css`)**: Fixed `HandwritingPageArticle` not repainting when async handwriting fonts finish loading (`font_ready_tick`), fixed `.qb-menu` (`position: fixed` + `top: calc(100% + 6px)` rendering off-screen) for Font, Pen/Ink, and Export dropdowns, and fixed `.qb` wrapping on desktop & mobile.
+  - [x] **Mobile & PC Responsive UI (`crates/pdf-studio-web/styles/ui.css`)**: Added responsive grid/flex breakpoints for `.dashboard-cards`, `.scanner-workspace`, `.scanner-toolbar-editing`, `.scanner-crop-tools`, and overflow containment across modes.
+
 ---
 
 ## Continuation & Next-Session Handoff Guide (Copy-Paste into Any New v0 Account / Session)
 
 ### Current Status
-- **100% of requested Pure-Rust rebuild + 100% of legacy TypeScript/React/Express/Vite/npm file purge are COMPLETE** on branch `v0/rust-rebuild` (base branch: `rust-branch`).
-- **Remaining tasks from current scope:** None — ready to open/merge Pull Request from `v0/rust-rebuild` into `rust-branch` or add new features in pure Rust.
+- **All requested Pure-Rust fixes + deployment optimization are COMPLETE** on branch `v0/fix-rust-studio` (base branch: `rust-branch`).
+- **Remaining tasks from current scope:** Open/merge Pull Request from `v0/fix-rust-studio` into `rust-branch` (or continue adding new features).
 
 ### Exact Continuation Prompt for a New Account / Chat
 ```text
-Connect to repository `sieixjd8291/pdf-question-extractor-ai` (base branch `rust-branch`) and switch to working branch `v0/rust-rebuild` (`git fetch origin v0/rust-rebuild && git checkout v0/rust-rebuild`). Read `RUST_MIGRATION_CONTINUATION.md`, `Cargo.toml`, `.cargo/config.toml`, `vercel.json`, and `README.md`.
+Connect to repository `sieixjd8291/pdf-question-extractor-ai` (base branch `rust-branch`) and switch to working branch `v0/fix-rust-studio` (`git fetch origin v0/fix-rust-studio && git checkout v0/fix-rust-studio`). Read `RUST_MIGRATION_CONTINUATION.md`, `Cargo.toml`, `.cargo/config.toml`, `vercel.json`, and `README.md`.
 
-Current state on `v0/rust-rebuild`:
-- Milestones 1 through 7 are 100% complete: the entire web application is pure Rust (zero TypeScript, JavaScript, React, Express, Vite, or npm files anywhere in the repo).
-- Frontend: Leptos 0.7 CSR WASM (`crates/pdf-studio-web` + `crates/pdf-studio-web/styles/*.css`) built into `dist/` via `cargo build-web` (`crates/pdf-studio-xtask` + Trunk).
-- Backend: Axum (`crates/pdf-studio-api`) served locally via `cargo dev` (`crates/pdf-studio-server` on port 3000) and on Vercel via `api/rs_router.rs` + `crates/pdf-studio-vercel`.
+Current state on `v0/fix-rust-studio`:
+- Milestones 1 through 8 are 100% complete: pure-Rust WASM frontend (`crates/pdf-studio-web`) + Axum backend (`crates/pdf-studio-api`, `api/rs_router.rs`), LaTeX Studio Sync Mode restored, CamScanner auto-rotation/auto-detect/filters fixed, Assignment Maker font repaint & QuickBar dropdowns fixed, mobile/PC responsive UI polished, and Vercel release profile optimized (`opt-level = 2`, `lto = "thin"`, `codegen-units = 4`).
 - Verify health anytime with:
   `export PATH="$HOME/.cargo/bin:$PATH" && cargo check-all`
 - Start dev preview anytime with:
   `export PATH="$HOME/.cargo/bin:$PATH" && cargo dev`
 
-From here, help me with the next feature/change or open/update the Pull Request from `v0/rust-rebuild` into `rust-branch` while preserving all 4 strict guardrails in `RUST_MIGRATION_CONTINUATION.md`.
+From here, help me with the next feature/change or open/update the Pull Request from `v0/fix-rust-studio` into `rust-branch` while preserving all 4 strict guardrails in `RUST_MIGRATION_CONTINUATION.md`.
 ```

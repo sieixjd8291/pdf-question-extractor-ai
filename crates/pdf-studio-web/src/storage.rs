@@ -17,6 +17,7 @@ pub const GEMINI_KEY_EVENT: &str = "pdf-studio-gemini-key-change";
 pub const GEMINI_KEY_HEADER: &str = "X-Gemini-API-Key";
 pub const LATEX_AUTOCOMPILE_KEY: &str = "pdf-studio-latex-autocompile";
 pub const LATEX_AUTOCOMPILE_EVENT: &str = "pdf-studio-latex-autocompile-change";
+pub const LATEX_SYNC_MODE_KEY: &str = "pdf-studio-latex-sync";
 
 pub const WORKSPACE_KEY: &str = "pdf-studio-latex-projects-v2";
 pub const LEGACY_V1_KEY: &str = "pdf-studio-latex-projects-v1";
@@ -162,6 +163,14 @@ pub fn get_latex_autocompile() -> bool {
 pub fn set_latex_autocompile(enabled: bool) {
     let _ = storage_set(LATEX_AUTOCOMPILE_KEY, if enabled { "1" } else { "0" });
     dispatch_window_event(LATEX_AUTOCOMPILE_EVENT);
+}
+
+pub fn get_latex_sync_mode() -> bool {
+    storage_get(LATEX_SYNC_MODE_KEY).as_deref() != Some("0")
+}
+
+pub fn set_latex_sync_mode(enabled: bool) {
+    let _ = storage_set(LATEX_SYNC_MODE_KEY, if enabled { "1" } else { "0" });
 }
 
 #[derive(Deserialize)]

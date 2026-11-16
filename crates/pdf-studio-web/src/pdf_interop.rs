@@ -253,9 +253,89 @@ pub fn download_data_url(data_url: &str, filename: &str) -> Result<(), String> {
 pub async fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     let win = web_sys::window().ok_or_else(|| "Window unavailable".to_string())?;
     let promise = win.navigator().clipboard().write_text(text);
+    if JsFuture::from(promise).await.is_ok() {
+        return Ok(());
+    }
+    // Fallback for restricted iframe/clipboard permissions
+    if let Some(doc) = win.document() {
+        if let Ok(el) = doc.create_element("textarea") {
+            if let Ok(ta) = el.dyn_into::<web_sys::HtmlTextAreaElement>() {
+                ta.set_value(text);
+                let _ = ta.set_attribute(
+                    "style",
+                    "position:fixed;left:-9999px;top:-9999px;opacity:0;",
+                );
+                if let Some(body) = doc.body() {
+                    let _ = body.append_child(&ta);
+                    ta.select();
+                    let ok = js_sys::Reflect::get(&doc, &JsValue::from_str("execCommand"))
+                        .ok()
+                        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+                        .and_then(|f| f.call1(&doc, &JsValue::from_str("copy")).ok())
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let _ = body.remove_child(&ta);
+                    if ok {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    Err("Could not write to clipboard.".to_string())
+}
+
+pub async fn copy_image_data_url_to_clipboard(data_url: &str) -> Result<(), String> {
+    let raw = decode_data_url_bytes(data_url)?;
+    let png_bytes = if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        raw
+    } else {
+        let img = image::load_from_memory(&raw)
+            .map_err(|e| format!("Failed to decode image for clipboard: {e}"))?;
+        let (w, h) = img.dimensions();
+        let rgba = img.to_rgba8();
+        let mut buf = Vec::new();
+        PngEncoder::new(&mut buf)
+            .write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("PNG encode failed: {e}"))?;
+        buf
+    };
+
+    let win = web_sys::window().ok_or_else(|| "Window unavailable".to_string())?;
+    let u8_arr = js_sys::Uint8Array::from(png_bytes.as_slice());
+    let parts = js_sys::Array::new();
+    parts.push(&u8_arr.buffer());
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type("image/png");
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts)
+        .map_err(|_| "Failed to create clipboard image blob.".to_string())?;
+
+    let item_ctor = js_sys::Reflect::get(&win, &JsValue::from_str("ClipboardItem"))
+        .map_err(|_| "ClipboardItem unsupported in this browser.".to_string())?;
+    let item_fn: js_sys::Function = item_ctor
+        .dyn_into()
+        .map_err(|_| "ClipboardItem constructor unavailable.".to_string())?;
+    let record = js_sys::Object::new();
+    js_sys::Reflect::set(&record, &JsValue::from_str("image/png"), &blob)
+        .map_err(|_| "Failed to prepare clipboard payload.".to_string())?;
+    let item_args = js_sys::Array::of1(&record);
+    let item = js_sys::Reflect::construct(&item_fn, &item_args)
+        .map_err(|_| "Failed to construct ClipboardItem.".to_string())?;
+    let items = js_sys::Array::of1(&item);
+
+    let clipboard = win.navigator().clipboard();
+    let write_fn = js_sys::Reflect::get(&clipboard, &JsValue::from_str("write"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .ok_or_else(|| "Clipboard image write unsupported in this browser.".to_string())?;
+    let promise = write_fn
+        .call1(&clipboard, &items)
+        .map_err(|_| "Clipboard image write failed.".to_string())?
+        .dyn_into::<js_sys::Promise>()
+        .map_err(|_| "Clipboard write did not return a Promise.".to_string())?;
     JsFuture::from(promise)
         .await
-        .map_err(|_| "Could not write to clipboard.".to_string())?;
+        .map_err(|_| "Browser denied clipboard image write — use Download instead.".to_string())?;
     Ok(())
 }
 

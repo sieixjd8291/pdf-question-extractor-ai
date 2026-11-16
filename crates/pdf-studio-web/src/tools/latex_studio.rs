@@ -13,8 +13,8 @@ use crate::pdf_interop::{
     render_pdf_page_to_canvas, revoke_blob_url, sanitize_export_stem,
 };
 use crate::storage::{
-    get_latex_autocompile, is_online, next_uid, now_ms, save_local_workspace,
-    set_latex_autocompile, storage_get, storage_set,
+    get_latex_autocompile, get_latex_sync_mode, is_online, next_uid, now_ms, save_local_workspace,
+    set_latex_autocompile, set_latex_sync_mode, storage_get, storage_set,
 };
 use crate::supabase::{record_and_sync_activity, save_cloud_workspace, use_auth};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -298,13 +298,20 @@ fn LaTeXPdfPageCard(handle: u32, page_number: u32, scale: Signal<f64>) -> impl I
 }
 
 #[component]
-fn LaTeXPdfViewer(pdf_bytes: Signal<Option<Vec<u8>>>) -> impl IntoView {
+fn LaTeXPdfViewer(
+    pdf_bytes: Signal<Option<Vec<u8>>>,
+    sync_mode: RwSignal<bool>,
+    sync_scroll_lock: RwSignal<bool>,
+    editor_ref: NodeRef<leptos::html::Textarea>,
+    gutter_ref: NodeRef<leptos::html::Div>,
+) -> impl IntoView {
     let doc_handle = RwSignal::new(Option::<u32>::None);
     let num_pages = RwSignal::new(0u32);
     let current_page = RwSignal::new(1u32);
     let loading = RwSignal::new(true);
     let error = RwSignal::new(Option::<String>::None);
     let zoom_scale = RwSignal::new(1.0f64);
+    let scroll_area_ref = NodeRef::<leptos::html::Div>::new();
 
     Effect::new(move |_| {
         let Some(bytes) = pdf_bytes.get() else {
@@ -376,7 +383,7 @@ fn LaTeXPdfViewer(pdf_bytes: Signal<Option<Vec<u8>>>) -> impl IntoView {
                     <button
                         type="button"
                         class="btn quiet btn-sm latex-icon-btn"
-                        disabled=move || current_page.get() >= num_pages.get() || loading.get()
+                        disabled={move || current_page.get() >= num_pages.get() || loading.get()}
                         aria-label="Next Page"
                         on:click=move |_| scroll_to(current_page.get() + 1)
                     >
@@ -432,8 +439,35 @@ fn LaTeXPdfViewer(pdf_bytes: Signal<Option<Vec<u8>>>) -> impl IntoView {
 
             <div
                 id="latex-pdf-scroll-area"
+                node_ref=scroll_area_ref
                 class="latex-pdf-scroll-area"
                 style="flex: 1; overflow-y: auto; overflow-x: auto; padding: 24px 16px 40px 16px; display: flex; flex-direction: column; align-items: center;"
+                on:scroll=move |_| {
+                    let Some(area) = scroll_area_ref.get() else { return };
+                    let el: &web_sys::Element = &area;
+                    let scroll_top = el.scroll_top() as f64;
+                    let max_scroll = (el.scroll_height() - el.client_height()).max(1) as f64;
+                    let ratio = (scroll_top / max_scroll).clamp(0.0, 1.0);
+                    let total = num_pages.get_untracked().max(1);
+                    let est_page = ((ratio * ((total - 1) as f64)).round() as u32 + 1).clamp(1, total);
+                    if current_page.get_untracked() != est_page {
+                        current_page.set(est_page);
+                    }
+                    if sync_mode.get_untracked() && !sync_scroll_lock.get_untracked() {
+                        if let Some(ed) = editor_ref.get() {
+                            sync_scroll_lock.set(true);
+                            let ed_el: &web_sys::Element = &ed;
+                            let ed_max = (ed_el.scroll_height() - ed_el.client_height()).max(0) as f64;
+                            let target_top = (ratio * ed_max).round() as i32;
+                            ed_el.set_scroll_top(target_top);
+                            if let Some(gut) = gutter_ref.get() {
+                                let gut_el: &web_sys::Element = &gut;
+                                gut_el.set_scroll_top(target_top);
+                            }
+                            sync_scroll_lock.set(false);
+                        }
+                    }
+                }
             >
                 {move || if loading.get() {
                     view! {
@@ -741,6 +775,11 @@ pub fn LaTeXStudio(
     let selected_file_ids = RwSignal::new(HashSet::<String>::new());
 
     let auto_compile = RwSignal::new(get_latex_autocompile());
+    let auto_compile_gen = RwSignal::new(0u64);
+    let auto_compile_timer = RwSignal::new(Option::<i32>::None);
+    let pending_auto_compile = RwSignal::new(false);
+    let sync_mode = RwSignal::new(get_latex_sync_mode());
+    let sync_scroll_lock = RwSignal::new(false);
     let split_ratio = RwSignal::new(
         storage_get(SPLIT_KEY)
             .and_then(|s| s.parse::<f64>().ok())
@@ -842,16 +881,36 @@ pub fn LaTeXStudio(
         out
     });
 
-    let run_compile = move || {
+    fn run_compile_impl(
+        compiling: RwSignal<bool>,
+        repairing: RwSignal<bool>,
+        pending_auto_compile: RwSignal<bool>,
+        auto_compile: RwSignal<bool>,
+        active_location: Signal<Option<(LatexProjectNode, LatexFileNode)>>,
+        compiled_pdf: RwSignal<Option<CompiledPdfData>>,
+        compile_error: RwSignal<Option<CompileDiagnostic>>,
+        show_log: RwSignal<bool>,
+        assistant_open: RwSignal<bool>,
+        auth_user_uid: Option<String>,
+        toast: crate::components::toast::ToastContext,
+        quiet: bool,
+    ) {
         if compiling.get_untracked() || repairing.get_untracked() {
+            if quiet {
+                pending_auto_compile.set(true);
+            }
             return;
         }
         let Some((proj, file)) = active_location.get_untracked() else {
-            toast.error("Create or select a .tex file first.");
+            if !quiet {
+                toast.error("Create or select a .tex file first.");
+            }
             return;
         };
         if file.content.trim().is_empty() {
-            toast.error("Nothing to compile — the open file is empty.");
+            if !quiet {
+                toast.error("Nothing to compile — the open file is empty.");
+            }
             return;
         }
         let tex = file.content.clone();
@@ -868,7 +927,7 @@ pub fn LaTeXStudio(
 
         compiling.set(true);
         show_log.set(false);
-        let uid_opt = auth.user.get_untracked().map(|u| u.uid);
+        let auth_uid_for_retry = auth_user_uid.clone();
 
         wasm_bindgen_futures::spawn_local(async move {
             match compile_latex_source(&tex, &ctx_files).await {
@@ -890,7 +949,7 @@ pub fn LaTeXStudio(
                             duration_ms: Some(dur),
                             status: ActivityStatus::Success,
                         },
-                        uid_opt,
+                        auth_user_uid,
                     );
                 }
                 Err(diag) => {
@@ -899,15 +958,115 @@ pub fn LaTeXStudio(
                     if is_rep {
                         assistant_open.set(true);
                     } else if !is_online() {
-                        toast.info("You're offline — compile again once you reconnect.");
-                    } else {
+                        if !quiet {
+                            toast.info("You're offline — compile again once you reconnect.");
+                        }
+                    } else if !quiet {
                         toast.error(diag.message);
                     }
                 }
             }
             compiling.set(false);
+            if pending_auto_compile.get_untracked() {
+                pending_auto_compile.set(false);
+                if auto_compile.get_untracked() {
+                    run_compile_impl(
+                        compiling,
+                        repairing,
+                        pending_auto_compile,
+                        auto_compile,
+                        active_location,
+                        compiled_pdf,
+                        compile_error,
+                        show_log,
+                        assistant_open,
+                        auth_uid_for_retry,
+                        toast,
+                        true,
+                    );
+                }
+            }
         });
+    }
+
+    let run_compile = move || {
+        pending_auto_compile.set(false);
+        run_compile_impl(
+            compiling,
+            repairing,
+            pending_auto_compile,
+            auto_compile,
+            active_location,
+            compiled_pdf,
+            compile_error,
+            show_log,
+            assistant_open,
+            auth.user.get_untracked().map(|u| u.uid),
+            toast,
+            false,
+        );
     };
+
+    let run_compile_quiet = move || {
+        run_compile_impl(
+            compiling,
+            repairing,
+            pending_auto_compile,
+            auto_compile,
+            active_location,
+            compiled_pdf,
+            compile_error,
+            show_log,
+            assistant_open,
+            auth.user.get_untracked().map(|u| u.uid),
+            toast,
+            true,
+        );
+    };
+
+    let cancel_auto_compile_timer = move || {
+        if let Some(id) = auto_compile_timer.get_untracked() {
+            if let Some(win) = web_sys::window() {
+                win.clear_timeout_with_handle(id);
+            }
+            auto_compile_timer.set(None);
+        }
+        auto_compile_gen.update(|g| *g = g.wrapping_add(1));
+    };
+
+    let schedule_auto_compile = move || {
+        if !auto_compile.get_untracked() {
+            return;
+        }
+        cancel_auto_compile_timer();
+        let gen = auto_compile_gen.get_untracked();
+        if let Some(win) = web_sys::window() {
+            let cb = wasm_bindgen::closure::Closure::once(move || {
+                auto_compile_timer.set(None);
+                if auto_compile.get_untracked() && auto_compile_gen.get_untracked() == gen {
+                    run_compile_quiet();
+                }
+            });
+            if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                750,
+            ) {
+                auto_compile_timer.set(Some(id));
+            }
+            cb.forget();
+        }
+    };
+
+    // Compile on initial mount if Auto mode is already enabled
+    Effect::new(move |ran: Option<bool>| {
+        if ran.unwrap_or(false) {
+            return true;
+        }
+        if auto_compile.get_untracked() && compiled_pdf.get_untracked().is_none() {
+            run_compile_quiet();
+        }
+        true
+    });
 
     let open_name_prompt = move |mode: NameMode, target_id: Option<String>, initial: &str| {
         name_input.set(initial.to_string());
@@ -1048,6 +1207,8 @@ pub fn LaTeXStudio(
         let fname_ren = file.name.clone();
         let fname_del = file.name.clone();
 
+        let fid_open_key = file.id.clone();
+
         view! {
             <div
                 class=move || {
@@ -1061,12 +1222,31 @@ pub fn LaTeXStudio(
                 role="button"
                 tabindex="0"
                 on:click=move |_| {
+                    cancel_auto_compile_timer();
                     workspace.update(|ws| {
                         ws.active_file_id = Some(fid_open.clone());
                         save_local_workspace(ws);
                     });
                     compile_error.set(None);
                     mobile_pane.set("editor");
+                    if auto_compile.get_untracked() {
+                        run_compile_quiet();
+                    }
+                }
+                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if ev.key() == "Enter" || ev.key() == " " {
+                        ev.prevent_default();
+                        cancel_auto_compile_timer();
+                        workspace.update(|ws| {
+                            ws.active_file_id = Some(fid_open_key.clone());
+                            save_local_workspace(ws);
+                        });
+                        compile_error.set(None);
+                        mobile_pane.set("editor");
+                        if auto_compile.get_untracked() {
+                            run_compile_quiet();
+                        }
+                    }
                 }
             >
                 <Icon kind=IconKind::GripVertical size=12 class="latex-tree-grip" />
@@ -1574,10 +1754,31 @@ pub fn LaTeXStudio(
                             let next = !auto_compile.get_untracked();
                             auto_compile.set(next);
                             set_latex_autocompile(next);
+                            if next {
+                                run_compile_quiet();
+                            } else {
+                                cancel_auto_compile_timer();
+                                pending_auto_compile.set(false);
+                            }
                         }
                     >
                         <Icon kind=IconKind::Zap size=13 />
                         <span>"Auto"</span>
+                    </button>
+                    <button
+                        id="btn-latex-sync"
+                        type="button"
+                        class=move || if sync_mode.get() { "chip chip-btn on" } else { "chip chip-btn" }
+                        aria-pressed=move || sync_mode.get().to_string()
+                        title="Sync Mode: synchronize scroll & cursor between Source and PDF Preview"
+                        on:click=move |_| {
+                            let next = !sync_mode.get_untracked();
+                            sync_mode.set(next);
+                            set_latex_sync_mode(next);
+                        }
+                    >
+                        <Icon kind=IconKind::RefreshCcw size=13 />
+                        <span>"Sync"</span>
                     </button>
                     <button
                         id="btn-compile"
@@ -1896,6 +2097,7 @@ pub fn LaTeXStudio(
                                         save_local_workspace(ws);
                                     }
                                 });
+                                schedule_auto_compile();
                             }
                             on:blur=move |_| {
                                 let ws = workspace.get_untracked();
@@ -1905,7 +2107,22 @@ pub fn LaTeXStudio(
                                 if let (Some(ed), Some(gut)) = (editor_ref.get(), gutter_ref.get()) {
                                     let ed_el: &web_sys::Element = &ed;
                                     let gut_el: &web_sys::Element = &gut;
-                                    gut_el.set_scroll_top(ed_el.scroll_top());
+                                    let ed_top = ed_el.scroll_top();
+                                    gut_el.set_scroll_top(ed_top);
+
+                                    if sync_mode.get_untracked() && !sync_scroll_lock.get_untracked() {
+                                        if let Some(area) = web_sys::window()
+                                            .and_then(|w| w.document())
+                                            .and_then(|d| d.get_element_by_id("latex-pdf-scroll-area"))
+                                        {
+                                            let ed_max = (ed_el.scroll_height() - ed_el.client_height()).max(1) as f64;
+                                            let ratio = ((ed_top as f64) / ed_max).clamp(0.0, 1.0);
+                                            let pdf_max = (area.scroll_height() - area.client_height()).max(0) as f64;
+                                            sync_scroll_lock.set(true);
+                                            area.set_scroll_top((ratio * pdf_max).round() as i32);
+                                            sync_scroll_lock.set(false);
+                                        }
+                                    }
                                 }
                             }
                             on:keydown=move |ev: web_sys::KeyboardEvent| {
@@ -1930,6 +2147,7 @@ pub fn LaTeXStudio(
                                         });
                                         let next_pos = (start + 2) as u32;
                                         let _ = ta.set_selection_range(next_pos, next_pos);
+                                        schedule_auto_compile();
                                     }
                                 }
                             }
@@ -2138,7 +2356,15 @@ pub fn LaTeXStudio(
                                     </div>
                                 }.into_any()
                             } else if compiled_pdf.get().is_some() {
-                                view! { <LaTeXPdfViewer pdf_bytes=pdf_bytes_sig /> }.into_any()
+                                view! {
+                                    <LaTeXPdfViewer
+                                        pdf_bytes=pdf_bytes_sig
+                                        sync_mode=sync_mode
+                                        sync_scroll_lock=sync_scroll_lock
+                                        editor_ref=editor_ref
+                                        gutter_ref=gutter_ref
+                                    />
+                                }.into_any()
                             } else {
                                 view! {
                                     <div class="latex-preview-empty">

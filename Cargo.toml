@@ -54,7 +54,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 flate2 = "1.1"
 
 [profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
+opt-level = 2
+lto = "thin"
+codegen-units = 4
 strip = true
+
+[profile.release.package.pdf-studio-xtask]
+opt-level = 0

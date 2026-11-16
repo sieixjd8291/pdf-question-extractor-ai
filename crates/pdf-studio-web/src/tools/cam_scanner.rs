@@ -799,7 +799,7 @@ fn CompressDialog(
                 </button>
                 <button
                     type="button"
-                    class="btn btn-sm"
+                    class="btn primary btn-sm"
                     disabled=move || !target_value.get().trim().is_empty() && parsed_target_bytes.get().is_none()
                     on:click=handle_apply.clone()
                 >
@@ -3700,6 +3700,16 @@ pub fn CamScanner(
                                         class="input w-full"
                                         prop:value=move || rename_draft.get()
                                         on:input=move |ev| rename_draft.set(event_target_value(&ev))
+                                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                            if ev.key() == "Enter" && !ev.is_composing() && ev.key_code() != 229 {
+                                                ev.prevent_default();
+                                                let trimmed = rename_draft.get_untracked().trim().to_string();
+                                                if !trimmed.is_empty() {
+                                                    doc_name.set(trimmed);
+                                                }
+                                                rename_open.set(false);
+                                            }
+                                        }
                                     />
                                 </Modal>
                             })}

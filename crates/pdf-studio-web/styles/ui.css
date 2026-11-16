@@ -3598,6 +3598,50 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 .scanner-thumb-add:hover { color: var(--accent); border-color: var(--accent); }
 .scanner-mobile-note { margin: 0; }
 
+/* Mobile & PC responsive refinements across modes */
+.scanner-page,
+.workspace-page,
+.question-results {
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+@media (max-width: 1024px) {
+  .dashboard-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .scanner-workspace {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .scanner-toolbar-editing {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .scanner-toolbar-editing > .field-group {
+    flex-wrap: wrap;
+  }
+  .scanner-crop-tools {
+    flex-wrap: wrap;
+  }
+  .scanner-slider {
+    grid-template-columns: 68px 1fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .dashboard-cards {
+    grid-template-columns: 1fr;
+  }
+  .scanner-thumb {
+    width: 84px;
+    height: 84px;
+  }
+}
+
 /* Rearrange mode */
 .scanner-arrange-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .scanner-arrange-title { margin: 0 0 2px; font-size: 16.5px; }
