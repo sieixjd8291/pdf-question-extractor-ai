@@ -13,8 +13,8 @@ use crate::pdf_interop::{
     render_pdf_page_to_canvas, revoke_blob_url, sanitize_export_stem,
 };
 use crate::storage::{
-    get_latex_autocompile, is_online, next_uid, now_ms, save_local_workspace,
-    set_latex_autocompile, storage_get, storage_set,
+    get_latex_autocompile, get_latex_sync_mode, is_online, next_uid, now_ms, save_local_workspace,
+    set_latex_autocompile, set_latex_sync_mode, storage_get, storage_set,
 };
 use crate::supabase::{record_and_sync_activity, save_cloud_workspace, use_auth};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -298,13 +298,20 @@ fn LaTeXPdfPageCard(handle: u32, page_number: u32, scale: Signal<f64>) -> impl I
 }
 
 #[component]
-fn LaTeXPdfViewer(pdf_bytes: Signal<Option<Vec<u8>>>) -> impl IntoView {
+fn LaTeXPdfViewer(
+    pdf_bytes: Signal<Option<Vec<u8>>>,
+    sync_mode: RwSignal<bool>,
+    sync_scroll_lock: RwSignal<bool>,
+    editor_ref: NodeRef<leptos::html::Textarea>,
+    gutter_ref: NodeRef<leptos::html::Div>,
+) -> impl IntoView {
     let doc_handle = RwSignal::new(Option::<u32>::None);
     let num_pages = RwSignal::new(0u32);
     let current_page = RwSignal::new(1u32);
     let loading = RwSignal::new(true);
     let error = RwSignal::new(Option::<String>::None);
     let zoom_scale = RwSignal::new(1.0f64);
+    let scroll_area_ref = NodeRef::<leptos::html::Div>::new();
 
     Effect::new(move |_| {
         let Some(bytes) = pdf_bytes.get() else {
@@ -432,8 +439,35 @@ fn LaTeXPdfViewer(pdf_bytes: Signal<Option<Vec<u8>>>) -> impl IntoView {
 
             <div
                 id="latex-pdf-scroll-area"
+                node_ref=scroll_area_ref
                 class="latex-pdf-scroll-area"
                 style="flex: 1; overflow-y: auto; overflow-x: auto; padding: 24px 16px 40px 16px; display: flex; flex-direction: column; align-items: center;"
+                on:scroll=move |_| {
+                    let Some(area) = scroll_area_ref.get() else { return };
+                    let el: &web_sys::Element = &area;
+                    let scroll_top = el.scroll_top() as f64;
+                    let max_scroll = (el.scroll_height() - el.client_height()).max(1) as f64;
+                    let ratio = (scroll_top / max_scroll).clamp(0.0, 1.0);
+                    let total = num_pages.get_untracked().max(1);
+                    let est_page = ((ratio * ((total - 1) as f64)).round() as u32 + 1).clamp(1, total);
+                    if current_page.get_untracked() != est_page {
+                        current_page.set(est_page);
+                    }
+                    if sync_mode.get_untracked() && !sync_scroll_lock.get_untracked() {
+                        if let Some(ed) = editor_ref.get() {
+                            sync_scroll_lock.set(true);
+                            let ed_el: &web_sys::Element = &ed;
+                            let ed_max = (ed_el.scroll_height() - ed_el.client_height()).max(0) as f64;
+                            let target_top = (ratio * ed_max).round() as i32;
+                            ed_el.set_scroll_top(target_top);
+                            if let Some(gut) = gutter_ref.get() {
+                                let gut_el: &web_sys::Element = &gut;
+                                gut_el.set_scroll_top(target_top);
+                            }
+                            sync_scroll_lock.set(false);
+                        }
+                    }
+                }
             >
                 {move || if loading.get() {
                     view! {
@@ -741,6 +775,8 @@ pub fn LaTeXStudio(
     let selected_file_ids = RwSignal::new(HashSet::<String>::new());
 
     let auto_compile = RwSignal::new(get_latex_autocompile());
+    let sync_mode = RwSignal::new(get_latex_sync_mode());
+    let sync_scroll_lock = RwSignal::new(false);
     let split_ratio = RwSignal::new(
         storage_get(SPLIT_KEY)
             .and_then(|s| s.parse::<f64>().ok())
@@ -1580,6 +1616,21 @@ pub fn LaTeXStudio(
                         <span>"Auto"</span>
                     </button>
                     <button
+                        id="btn-latex-sync"
+                        type="button"
+                        class=move || if sync_mode.get() { "chip chip-btn on" } else { "chip chip-btn" }
+                        aria-pressed=move || sync_mode.get().to_string()
+                        title="Sync Mode: synchronize scroll & cursor between Source and PDF Preview"
+                        on:click=move |_| {
+                            let next = !sync_mode.get_untracked();
+                            sync_mode.set(next);
+                            set_latex_sync_mode(next);
+                        }
+                    >
+                        <Icon kind=IconKind::RefreshCcw size=13 />
+                        <span>"Sync"</span>
+                    </button>
+                    <button
                         id="btn-compile"
                         type="button"
                         class="btn primary btn-sm"
@@ -1905,7 +1956,22 @@ pub fn LaTeXStudio(
                                 if let (Some(ed), Some(gut)) = (editor_ref.get(), gutter_ref.get()) {
                                     let ed_el: &web_sys::Element = &ed;
                                     let gut_el: &web_sys::Element = &gut;
-                                    gut_el.set_scroll_top(ed_el.scroll_top());
+                                    let ed_top = ed_el.scroll_top();
+                                    gut_el.set_scroll_top(ed_top);
+
+                                    if sync_mode.get_untracked() && !sync_scroll_lock.get_untracked() {
+                                        if let Some(area) = web_sys::window()
+                                            .and_then(|w| w.document())
+                                            .and_then(|d| d.get_element_by_id("latex-pdf-scroll-area"))
+                                        {
+                                            let ed_max = (ed_el.scroll_height() - ed_el.client_height()).max(1) as f64;
+                                            let ratio = ((ed_top as f64) / ed_max).clamp(0.0, 1.0);
+                                            let pdf_max = (area.scroll_height() - area.client_height()).max(0) as f64;
+                                            sync_scroll_lock.set(true);
+                                            area.set_scroll_top((ratio * pdf_max).round() as i32);
+                                            sync_scroll_lock.set(false);
+                                        }
+                                    }
                                 }
                             }
                             on:keydown=move |ev: web_sys::KeyboardEvent| {
@@ -2138,7 +2204,15 @@ pub fn LaTeXStudio(
                                     </div>
                                 }.into_any()
                             } else if compiled_pdf.get().is_some() {
-                                view! { <LaTeXPdfViewer pdf_bytes=pdf_bytes_sig /> }.into_any()
+                                view! {
+                                    <LaTeXPdfViewer
+                                        pdf_bytes=pdf_bytes_sig
+                                        sync_mode=sync_mode
+                                        sync_scroll_lock=sync_scroll_lock
+                                        editor_ref=editor_ref
+                                        gutter_ref=gutter_ref
+                                    />
+                                }.into_any()
                             } else {
                                 view! {
                                     <div class="latex-preview-empty">

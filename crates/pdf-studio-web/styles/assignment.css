@@ -751,7 +751,8 @@
   .am-root .am-actionbar .btn.primary.btn-sm { min-height: 0; height: 32px; padding: 0 10px; font-size: 13px; border-radius: 8px; }
   .am-root .am-actionbar .btn.secondary.btn-sm span { display: none; }
 
-  .am-root .qb { flex: none; width: 100%; gap: 6px; padding: 5px 10px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .am-root .qb { flex: none; flex-wrap: nowrap; overflow-x: auto; width: 100%; gap: 6px; padding: 5px 10px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .am-root .qb .qb-menu { position: fixed; top: 96px !important; left: 12px !important; right: auto !important; max-width: calc(100vw - 24px); }
   .am-root .qb::-webkit-scrollbar { display: none; }
   .am-root .qb .am-brand, .am-root .qb .am-brand + .qb-divider { display: none; }
   .am-root .qb-group { border-radius: 8px; }
@@ -805,11 +806,11 @@
   min-width: 0;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
   padding: 8px 16px;
-  overflow-x: auto;
-  scrollbar-width: thin;
+  overflow: visible;
   background: var(--surface);
 }
 .qb-divider {
@@ -915,10 +916,10 @@
 .qb-warm > .qb-btn:last-child { border-radius: 0 9px 9px 0; }
 .qb-badge { padding: 1px 7px; border-radius: 6px; background: var(--am-warm); color: #fff; font-size: 11px; }
 .qb-menu {
-  position: fixed; z-index: 60; min-width: 220px; max-width: 240px;
+  position: absolute; z-index: 60; min-width: 220px; max-width: 260px;
   padding: 8px; display: flex; flex-direction: column; gap: 4px;
   background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
-  box-shadow: 0 12px 32px rgba(0,0,0,.14);
+  box-shadow: 0 12px 32px rgba(0,0,0,.18);
 }
 .qb-menu-scroll { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
 .qb-menu-label { margin: 4px 4px 2px; font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--secondary); }
