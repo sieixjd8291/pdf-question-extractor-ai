@@ -21,6 +21,7 @@ use crate::storage::{detect_in_app_browser, load_local_workspace, load_settings,
 use crate::supabase::{provide_auth_context, record_and_sync_activity, use_auth};
 use crate::theme::init_theme;
 use crate::tools::book_mapper::BookChapterMapperView;
+use crate::tools::cam_scanner::CamScanner;
 use crate::tools::latex_studio::LaTeXStudio;
 use crate::tools::question_extractor::QuestionExtractorView;
 use crate::tools::upload_dropzone::{ProcessingProgress, UploadDropzone};
@@ -401,19 +402,21 @@ pub fn App() -> impl IntoView {
                                 _auto_repair=settings.get().latex_auto_repair.unwrap_or(true)
                             />
                         }.into_any()
-                    } else if mode == AppMode::CamScanner || mode == AppMode::AssignmentMaker {
-                        let (title, icon) = if mode == AppMode::CamScanner {
-                            ("Cam Scanner", IconKind::Camera)
-                        } else {
-                            ("Assignment Maker", IconKind::PenLine)
-                        };
+                    } else if mode == AppMode::CamScanner {
+                        view! {
+                            <CamScanner
+                                settings=settings
+                                on_change_mode=request_mode_change
+                            />
+                        }.into_any()
+                    } else if mode == AppMode::AssignmentMaker {
                         view! {
                             <section class="projects-page animate-fadeIn" style="padding: 32px 20px;">
                                 <div class="projects-empty" style="max-width: 560px; margin: 0 auto;">
-                                    <Icon kind=icon size=32 />
-                                    <h2>{title}</h2>
+                                    <Icon kind=IconKind::PenLine size=32 />
+                                    <h2>"Assignment Maker"</h2>
                                     <p>
-                                        "Pure-Rust CV & Handwriting WASM engines are compiled and linked. Interactive canvas mounts in Milestone 6."
+                                        "Pure-Rust Handwriting WASM engine is compiled and linked. Interactive canvas mounts in Milestone 6b."
                                     </p>
                                     <button
                                         type="button"
