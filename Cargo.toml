@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+  "rust/handwriting-engine",
+  "crates/pdf-studio-core",
+  "crates/pdf-studio-orient",
+  "crates/pdf-studio-cv",
+  "crates/pdf-studio-export",
+  "crates/pdf-studio-api",
+  "crates/pdf-studio-server",
+  "crates/pdf-studio-vercel",
+  "crates/pdf-studio-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+regex = "1.11"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+kamadak-exif = "0.6"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "process", "fs", "time", "sync", "net", "io-util"] }
+axum = { version = "0.8", features = ["multipart", "json"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "cors", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3.16"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

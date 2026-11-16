@@ -1,0 +1,17 @@
+[package]
+name = "pdf-studio-vercel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vercel Official Rust Runtime Serverless Function entrypoint for PDF Studio"
+
+[[bin]]
+name = "pdf-studio-vercel-fn"
+path = "src/main.rs"
+
+[dependencies]
+pdf-studio-api = { path = "../pdf-studio-api" }
+tokio.workspace = true
+axum.workspace = true
+tower.workspace = true
+vercel_runtime = { version = "2", features = ["axum"] }

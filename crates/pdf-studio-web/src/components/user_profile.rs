@@ -1,0 +1,174 @@
+//! Signed-in User Profile dialog with Cloud Sync status, Sign Out, and Delete Account (`UserProfile.tsx` port).
+
+use crate::components::modal::ConfirmDialog;
+use crate::icons::{Icon, IconKind};
+use crate::supabase::use_auth;
+use leptos::prelude::*;
+use pdf_studio_core::email_validation::validate_official_email;
+
+#[component]
+pub fn UserProfile(is_open: RwSignal<bool>, on_close: Callback<()>) -> impl IntoView {
+    let auth = use_auth();
+    let show_delete_confirm = RwSignal::new(false);
+    let is_deleting = RwSignal::new(false);
+
+    let on_sign_out = move |_| {
+        wasm_bindgen_futures::spawn_local(async move {
+            auth.sign_out().await;
+            on_close.run(());
+        });
+    };
+
+    let on_delete_account = Callback::new(move |_| {
+        is_deleting.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            auth.delete_account().await;
+            is_deleting.set(false);
+            show_delete_confirm.set(false);
+            on_close.run(());
+        });
+    });
+
+    view! {
+        {move || {
+            if !is_open.get() {
+                return None;
+            }
+            let user = auth.user.get()?;
+            let email = user.email.unwrap_or_else(|| "user@official.domain".to_string());
+            let initial = email.chars().next().unwrap_or('U').to_ascii_uppercase().to_string();
+            let validation = validate_official_email(&email);
+            let provider_label = match user.provider_id.as_deref() {
+                Some("google.com") => "Google Account".to_string(),
+                Some("microsoft.com") => "Microsoft / Outlook".to_string(),
+                Some("github.com") => "GitHub".to_string(),
+                _ if email.contains("proton") => "Proton Mail (Encrypted)".to_string(),
+                _ => validation
+                    .provider_name
+                    .clone()
+                    .unwrap_or_else(|| "Official Domain".to_string()),
+            };
+            let email_for_confirm = email.clone();
+            let email_for_title = email.clone();
+
+            Some(view! {
+                <div
+                    class="modal-backdrop"
+                    style="background: rgba(0, 0, 0, 0.35); backdrop-filter: blur(2px); z-index: 100;"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="user-profile-title"
+                    on:click=move |ev| {
+                        if ev.target() == ev.current_target() && !show_delete_confirm.get() {
+                            on_close.run(());
+                        }
+                    }
+                >
+                    <div
+                        class="modal-panel sm user-profile-panel"
+                        style="max-width: 380px; width: 92%;"
+                        on:click=move |ev| ev.stop_propagation()
+                    >
+                        <div
+                            class="modal-header"
+                            style="padding: 16px 18px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between;"
+                        >
+                            <div style="display: flex; align-items: center; gap: 8px;">
+                                <Icon kind=IconKind::User size=17 />
+                                <h3 id="user-profile-title" style="margin: 0; font-size: 15px; font-weight: 600;">
+                                    "User Profile"
+                                </h3>
+                            </div>
+                            <button
+                                type="button"
+                                class="icon-button"
+                                aria-label="Close user profile"
+                                on:click=move |_| on_close.run(())
+                            >
+                                <Icon kind=IconKind::X size=15 />
+                            </button>
+                        </div>
+
+                        <div class="modal-body" style="padding: 20px;">
+                            <div style="display:flex;align-items:center;gap:14px;padding:12px 14px;border-radius:var(--r-md);background:var(--surface-sunken);border:1px solid var(--line);margin-bottom:16px;">
+                                <div style="width:44px;height:44px;border-radius:50%;background:linear-gradient(135deg, var(--accent) 0%, #6366f1 100%);color:#fff;display:grid;place-items:center;font-size:18px;font-weight:700;flex-shrink:0;">
+                                    {initial}
+                                </div>
+                                <div style="min-width:0;flex:1;">
+                                    <div
+                                        style="font-size:13.5px;font-weight:600;color:var(--primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"
+                                        title=email_for_title
+                                    >
+                                        {email}
+                                    </div>
+                                    <div style="font-size:11.5px;color:var(--secondary);display:flex;align-items:center;gap:4px;margin-top:2px;">
+                                        <Icon kind=IconKind::ShieldCheck size=13 />
+                                        <span>{provider_label}</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div style="display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--secondary);margin-bottom:20px;">
+                                <div style="display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--line);">
+                                    <span style="display:flex;align-items:center;gap:6px;">
+                                        <Icon kind=IconKind::CheckCircle2 size=13 />
+                                        "Cloud Synchronization"
+                                    </span>
+                                    <span style="font-weight:600;color:var(--positive, #10b981);">"Active"</span>
+                                </div>
+                                <div style="display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-radius:var(--r-sm);background:var(--surface);border:1px solid var(--line);">
+                                    <span style="display:flex;align-items:center;gap:6px;">
+                                        <Icon kind=IconKind::Mail size=13 />
+                                        "Domain Status"
+                                    </span>
+                                    <span style="font-weight:500;color:var(--primary);">
+                                        {if validation.valid { "Approved Official" } else { "Registered" }}
+                                    </span>
+                                </div>
+                            </div>
+
+                            <div style="display:flex;flex-direction:column;gap:8px;">
+                                <button
+                                    type="button"
+                                    id="btn-profile-signout"
+                                    class="btn secondary"
+                                    style="width:100%;justify-content:center;"
+                                    on:click=on_sign_out
+                                >
+                                    <Icon kind=IconKind::LogOut size=15 />
+                                    <span>"Sign Out"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    id="btn-profile-delete-account"
+                                    class="btn quiet"
+                                    style="width:100%;justify-content:center;color:var(--danger, #ef4444);margin-top:4px;border:1px solid rgba(239,68,68,0.2);background:rgba(239,68,68,0.04);"
+                                    disabled=move || is_deleting.get()
+                                    on:click=move |_| show_delete_confirm.set(true)
+                                >
+                                    <Icon kind=IconKind::Trash2 size=14 />
+                                    <span>{move || if is_deleting.get() { "Deleting Account…" } else { "Delete Account & Cloud Data" }}</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        {move || show_delete_confirm.get().then(|| view! {
+                            <ConfirmDialog
+                                title="Permanently Delete Account?"
+                                message=format!("Are you sure you want to delete your account ({email_for_confirm})? All stored projects, LaTeX documents, and cloud synchronization files will be permanently deleted immediately. This action cannot be undone.")
+                                confirm_label="Yes, Delete Everything"
+                                danger=true
+                                on_confirm=on_delete_account
+                                on_close=Callback::new(move |_| {
+                                    if !is_deleting.get() {
+                                        show_delete_confirm.set(false);
+                                    }
+                                })
+                            />
+                        })}
+                    </div>
+                </div>
+            })
+        }}
+    }
+}
