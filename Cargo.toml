@@ -27,6 +27,7 @@ members = [
   "crates/pdf-studio-server",
   "crates/pdf-studio-vercel",
   "crates/pdf-studio-web",
+  "crates/pdf-studio-xtask",
 ]
 
 [workspace.package]

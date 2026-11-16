@@ -1,0 +1,15 @@
+[package]
+name = "pdf-studio-xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust build, CSS, service-worker, check, and dev-server orchestrator for PDF Studio"
+
+[[bin]]
+name = "pdf-studio-xtask"
+path = "src/main.rs"
+
+[dependencies]
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

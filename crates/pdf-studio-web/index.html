@@ -17,21 +17,19 @@
     <link data-trunk rel="copy-file" href="../../public/favicon.svg" />
     <link data-trunk rel="copy-dir" href="../../public/fonts" />
     <link data-trunk rel="copy-dir" href="../../public/papers" />
-    <link data-trunk rel="copy-dir" href="../../public/pdf-assets" />
 
-    <link data-trunk rel="css" href="generated-tailwind.css" />
-    <link data-trunk rel="css" href="../../src/components/LaTeXRepairAssistant.css" />
-    <link data-trunk rel="css" href="../../src/components/assignment/assignment.css" />
+    <link data-trunk rel="css" href="styles/tailwind.css" />
+    <link data-trunk rel="css" href="styles/latex-repair-assistant.css" />
+    <link data-trunk rel="css" href="styles/assignment.css" />
     <link data-trunk rel="rust" data-bin="pdf-studio-web" data-wasm-opt="0" />
 
     <script type="module">
       // Thin PDF.js rasterizer bridge ONLY for browser PDF binary decoding -> Canvas/RGBA + Text Layer + Outlines.
       // All chapter pagination, question detection, orientation CV, workspace sync, handwriting layout,
       // CamScanner perspective warp/filters, and PDF/DOCX/ZIP generation run in 100% pure Rust WASM.
-      const LOCAL_PDFJS = "/pdf-assets/pdf.min.mjs";
-      const LOCAL_WORKER = "/pdf-assets/pdf.worker.min.mjs";
-      const FALLBACK_PDFJS = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs";
-      const FALLBACK_WORKER = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";
+      const CDN_BASE = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38";
+      const PDFJS_MODULE = `${CDN_BASE}/build/pdf.min.mjs`;
+      const PDFJS_WORKER = `${CDN_BASE}/build/pdf.worker.min.mjs`;
 
       let pdfjsPromise = null;
       const docCache = new Map();
@@ -39,17 +37,10 @@
 
       async function getPdfJs() {
         if (!pdfjsPromise) {
-          pdfjsPromise = import(LOCAL_PDFJS)
-            .then((mod) => {
-              mod.GlobalWorkerOptions.workerSrc = LOCAL_WORKER;
-              return mod;
-            })
-            .catch(() =>
-              import(FALLBACK_PDFJS).then((mod) => {
-                mod.GlobalWorkerOptions.workerSrc = FALLBACK_WORKER;
-                return mod;
-              })
-            );
+          pdfjsPromise = import(PDFJS_MODULE).then((mod) => {
+            mod.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+            return mod;
+          });
         }
         return pdfjsPromise;
       }
@@ -82,10 +73,10 @@
           const copy = new Uint8Array(bytes);
           const doc = await pdfjs.getDocument({
             data: copy,
-            cMapUrl: "/pdf-assets/cmaps/",
+            cMapUrl: `${CDN_BASE}/cmaps/`,
             cMapPacked: true,
-            standardFontDataUrl: "/pdf-assets/standard_fonts/",
-            wasmUrl: "/pdf-assets/wasm/",
+            standardFontDataUrl: `${CDN_BASE}/standard_fonts/`,
+            wasmUrl: `${CDN_BASE}/wasm/`,
           }).promise;
           const handle = nextDocHandle++;
           docCache.set(handle, doc);

@@ -1,9 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "buildCommand": "npm run vercel-build",
+  "installCommand": "",
+  "buildCommand": "export PATH=\"$HOME/.cargo/bin:$PATH\"; command -v cargo >/dev/null 2>&1 || (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --target wasm32-unknown-unknown --profile minimal); cargo run --release -p pdf-studio-xtask -- build-web",
   "outputDirectory": "dist",
-  "installCommand": "npm install",
   "headers": [
     {
       "source": "/(.*)",
@@ -24,10 +24,6 @@
     },
     {
       "source": "/papers/(.*)",
-      "headers": [{ "key": "Cache-Control", "value": "public, max-age=86400, stale-while-revalidate=604800" }]
-    },
-    {
-      "source": "/pdf-assets/(.*)",
       "headers": [{ "key": "Cache-Control", "value": "public, max-age=86400, stale-while-revalidate=604800" }]
     }
   ],
