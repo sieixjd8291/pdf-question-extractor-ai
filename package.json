@@ -4,16 +4,17 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "npm run prepare:pdf && tsx watch --clear-screen=false server/server.ts",
-    "build": "npm run prepare:pdf && vite build && esbuild server/server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.mjs",
-    "vercel-build": "npm run prepare:pdf && vite build",
+    "dev": "node scripts/dev-rust.mjs",
+    "dev:rebuild": "node scripts/dev-rust.mjs --rebuild",
+    "build": "node scripts/build-rust-wasm.mjs && cargo build --release -p pdf-studio-server",
+    "vercel-build": "node scripts/build-rust-wasm.mjs",
     "start": "node scripts/start.mjs",
-    "preview": "vite preview",
-    "clean": "rm -rf dist",
-    "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/*.test.ts src/lib/handwriting/*.test.ts server/*.test.ts",
+    "preview": "node scripts/start.mjs",
+    "clean": "rm -rf dist crates/pdf-studio-web/generated-tailwind.css",
+    "lint": "cargo check --target wasm32-unknown-unknown -p pdf-studio-web",
+    "test": "cargo test --workspace --exclude pdf-studio-web",
     "prepare:pdf": "node scripts/copy-pdf-assets.mjs",
-    "check": "npm run lint && npm run build"
+    "check": "cargo check --target wasm32-unknown-unknown -p pdf-studio-web && cargo test --workspace --exclude pdf-studio-web"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.86",

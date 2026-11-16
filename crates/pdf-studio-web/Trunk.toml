@@ -1,9 +1,9 @@
 [build]
 target = "index.html"
-dist = "../../dist-wasm"
+dist = "../../dist"
 
 [watch]
-ignore = ["../../dist-wasm", "../../target"]
+ignore = ["../../dist", "../../target", "generated-tailwind.css"]
 
 [[proxy]]
-backend = "http://127.0.0.1:3001/api"
+backend = "http://127.0.0.1:3000/api"
