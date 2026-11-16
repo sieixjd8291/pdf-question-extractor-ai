@@ -20,6 +20,7 @@ use crate::pdf_interop::{
 use crate::storage::{detect_in_app_browser, load_local_workspace, load_settings, next_uid, now_ms};
 use crate::supabase::{provide_auth_context, record_and_sync_activity, use_auth};
 use crate::theme::init_theme;
+use crate::tools::assignment_maker::AssignmentMaker;
 use crate::tools::book_mapper::BookChapterMapperView;
 use crate::tools::cam_scanner::CamScanner;
 use crate::tools::latex_studio::LaTeXStudio;
@@ -411,23 +412,7 @@ pub fn App() -> impl IntoView {
                         }.into_any()
                     } else if mode == AppMode::AssignmentMaker {
                         view! {
-                            <section class="projects-page animate-fadeIn" style="padding: 32px 20px;">
-                                <div class="projects-empty" style="max-width: 560px; margin: 0 auto;">
-                                    <Icon kind=IconKind::PenLine size=32 />
-                                    <h2>"Assignment Maker"</h2>
-                                    <p>
-                                        "Pure-Rust Handwriting WASM engine is compiled and linked. Interactive canvas mounts in Milestone 6b."
-                                    </p>
-                                    <button
-                                        type="button"
-                                        class="btn secondary btn-sm"
-                                        on:click=move |_| app_mode.set(AppMode::Dashboard)
-                                    >
-                                        <Icon kind=IconKind::ArrowLeft size=14 />
-                                        <span>"Back to Dashboard"</span>
-                                    </button>
-                                </div>
-                            </section>
+                            <AssignmentMaker />
                         }.into_any()
                     } else if is_processing.get() {
                         view! {
