@@ -12,4 +12,5 @@ dist/
 .DS_Store
 
 # Rust build output (the compiled wasm is copied into src/lib/handwriting)
+/target/
 rust/*/target/
