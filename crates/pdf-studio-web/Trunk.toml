@@ -1,9 +1,0 @@
-[build]
-target = "index.html"
-dist = "../../dist-wasm"
-
-[watch]
-ignore = ["../../dist-wasm", "../../target"]
-
-[[proxy]]
-backend = "http://127.0.0.1:3001/api"
