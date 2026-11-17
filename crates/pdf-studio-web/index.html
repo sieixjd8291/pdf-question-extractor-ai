@@ -170,7 +170,7 @@
           ctx.fillStyle = "#ffffff";
           ctx.fillRect(0, 0, canvas.width, canvas.height);
           await page.render({ canvasContext: ctx, viewport: vp }).promise;
-          const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
+          const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.98));
           const ab = await blob.arrayBuffer();
           return new Uint8Array(ab);
         },

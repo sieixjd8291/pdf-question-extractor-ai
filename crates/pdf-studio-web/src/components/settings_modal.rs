@@ -454,38 +454,38 @@ pub fn SettingsModal(
 
                             <fieldset>
                                 <legend>"Export quality"</legend>
-                                <div class="setting-grid three">
-                                    {[
-                                        (ScanQualityPreset::Small, 60u8, "Small file", "60% quality · lightest to share"),
-                                        (ScanQualityPreset::Balanced, 80u8, "Balanced", "80% quality · recommended"),
-                                        (ScanQualityPreset::Best, 92u8, "Best quality", "92% quality · crisp, archival"),
-                                    ].into_iter().map(|(preset, q, title, desc)| view! {
-                                        <button
-                                            type="button"
-                                            class=move || if settings.get().scan_quality_preset == Some(preset) { "setting-choice selected" } else { "setting-choice" }
-                                            on:click=move |_| update_settings(Box::new(move |s| {
-                                                s.scan_quality_preset = Some(preset);
-                                                s.scan_quality = Some(q);
-                                            }))
-                                        >
-                                            <strong>{title}</strong>
-                                            <span>{desc}</span>
-                                        </button>
-                                    }).collect_view()}
-                                </div>
-                                <div class="settings-slider">
-                                    <div class="settings-slider-head">
-                                        <span>"Fine-tune quality"</span>
-                                        <span class="settings-slider-value">
-                                            {move || format!("{}%", settings.get().scan_quality.unwrap_or(80))}
-                                        </span>
-                                    </div>
-                                    <input
-                                        type="range"
-                                        min="40"
-                                        max="100"
-                                        step="1"
-                                        prop:value=move || settings.get().scan_quality.unwrap_or(80).to_string()
+                        <div class="setting-grid three">
+                            {[
+                                (ScanQualityPreset::Small, 68u8, "Small file", "68% quality · lightest to share"),
+                                (ScanQualityPreset::Balanced, 88u8, "Balanced", "88% quality · recommended"),
+                                (ScanQualityPreset::Best, 98u8, "Best quality", "98% quality · crisp, archival"),
+                            ].into_iter().map(|(preset, q, title, desc)| view! {
+                                <button
+                                    type="button"
+                                    class=move || if settings.get().scan_quality_preset == Some(preset) { "setting-choice selected" } else { "setting-choice" }
+                                    on:click=move |_| update_settings(Box::new(move |s| {
+                                        s.scan_quality_preset = Some(preset);
+                                        s.scan_quality = Some(q);
+                                    }))
+                                >
+                                    <strong>{title}</strong>
+                                    <span>{desc}</span>
+                                </button>
+                            }).collect_view()}
+                        </div>
+                        <div class="settings-slider">
+                            <div class="settings-slider-head">
+                                <span>"Fine-tune quality"</span>
+                                <span class="settings-slider-value">
+                                    {move || format!("{}%", settings.get().scan_quality.unwrap_or(88))}
+                                </span>
+                            </div>
+                            <input
+                                type="range"
+                                min="40"
+                                max="100"
+                                step="1"
+                                prop:value=move || settings.get().scan_quality.unwrap_or(88).to_string()
                                         on:input=move |ev| {
                                             if let Ok(q) = event_target_value(&ev).parse::<u8>() {
                                                 update_settings(Box::new(move |s| {

@@ -164,7 +164,7 @@ struct PointerSortSession {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompressionSettings {
-    pub quality: u8,     // 10..96
+    pub quality: u8,     // 10..100
     pub scale: f32,      // 0.01..1.0
     pub max_edge: u32,   // 0 = uncapped
     pub level: u8,       // 0..100
@@ -444,14 +444,14 @@ fn settings_for_level(level: u8, base_quality: u8, is_png: bool) -> CompressionS
         };
     }
     let min_q = 76.0f32;
-    let bq = (base_quality.clamp(40, 96)) as f32;
+    let bq = (base_quality.clamp(40, 100)) as f32;
     let q = (bq - ((bq - min_q).max(0.0) * (l as f32)) / 100.0)
         .round()
-        .clamp(40.0, 96.0) as u8;
+        .clamp(40.0, 100.0) as u8;
     let max_edge = if l <= 30 {
         0
     } else {
-        (4200.0 - (2400.0 * ((l - 30) as f32)) / 70.0)
+        (3600.0 - (((l - 30) as f32) / 70.0) * 2000.0)
             .round()
             .max(900.0) as u32
     };
@@ -472,7 +472,7 @@ fn target_compression_settings(level: u8, base_quality: u8, is_png: bool) -> Com
     } else {
         (((base_quality as f32) * (1.0 - 0.88 * strength))
             .round()
-            .clamp(10.0, 96.0)) as u8
+            .clamp(10.0, 100.0)) as u8
     };
     let scale = 10.0f32.powf(-2.0 * strength).clamp(0.01, 1.0);
     CompressionSettings {
@@ -752,16 +752,16 @@ fn fit_canvas_display(canvas: &web_sys::HtmlCanvasElement) {
     }
 }
 
-/// 1:1 port of `SCAN_QUALITY_PRESETS` (`scannerFilters.ts` lines 29–33).
+/// Maps user-selected scan quality preset or custom percentage (`40..=100`) 1:1 to export quality.
 fn base_jpeg_quality(settings: &ExtractionSettings) -> u8 {
     match settings
         .scan_quality_preset
         .unwrap_or(ScanQualityPreset::Balanced)
     {
-        ScanQualityPreset::Small => 72,
-        ScanQualityPreset::Balanced => 86,
-        ScanQualityPreset::Best => 96,
-        ScanQualityPreset::Custom => settings.scan_quality.unwrap_or(80).clamp(40, 96),
+        ScanQualityPreset::Small => 68,
+        ScanQualityPreset::Balanced => 88,
+        ScanQualityPreset::Best => 98,
+        ScanQualityPreset::Custom => settings.scan_quality.unwrap_or(88).clamp(40, 100),
     }
 }
 
@@ -1432,9 +1432,7 @@ pub fn CamScanner(
         } else {
             let img = image::load_from_memory(&raw_bytes).ok()?;
             let (iw, ih) = (img.width(), img.height());
-            let rgba = img.to_rgba8();
-            let jpg = encode_rgba_jpeg(rgba.as_raw(), iw, ih, 92).ok()?;
-            (jpg, iw, ih)
+            (raw_bytes, iw, ih)
         };
         let detected = detect_quad_for_bytes(&jpeg_bytes, 0);
         let initial_quad = if auto_crop {
@@ -1502,7 +1500,7 @@ pub fn CamScanner(
             return;
         };
         let raw_rgba = img_data.data().to_vec();
-        let Ok(jpg) = encode_rgba_jpeg(&raw_rgba, cw, ch, 95) else {
+        let Ok(png) = encode_rgba_png(&raw_rgba, cw, ch) else {
             return;
         };
         let st = settings.get_untracked();
@@ -1510,7 +1508,7 @@ pub fn CamScanner(
         let auto_crop = st.scan_auto_crop_on_import.unwrap_or(true);
         let next_num = pages.get_untracked().len() + 1;
         if let Some(item) =
-            ingest_raw_page_bytes(jpg, format!("Scan {next_num}"), auto_orient, auto_crop)
+            ingest_raw_page_bytes(png, format!("Scan {next_num}"), auto_orient, auto_crop)
         {
             let id = item.id.clone();
             pages.update(|list| list.push(item));
@@ -1533,6 +1531,7 @@ pub fn CamScanner(
         let st = settings.get_untracked();
         let auto_orient = st.scan_auto_orient_on_import.unwrap_or(true);
         let auto_crop = st.scan_auto_crop_on_import.unwrap_or(true);
+        let pdf_import_scale = if base_jpeg_quality(&st) >= 92 { 3.0 } else { 2.4 };
 
         if pages.get_untracked().is_empty() {
             if let Some(first) = files.first() {
@@ -1602,7 +1601,12 @@ pub fn CamScanner(
                                         }));
                                         yield_browser_paint().await;
                                         if let Ok(jpg) =
-                                            render_pdf_page_jpeg_bytes(info.handle, p, 2.0).await
+                                            render_pdf_page_jpeg_bytes(
+                                                info.handle,
+                                                p,
+                                                pdf_import_scale,
+                                            )
+                                            .await
                                         {
                                             if let Some(item) = ingest_raw_page_bytes(
                                                 jpg,
@@ -1665,7 +1669,9 @@ pub fn CamScanner(
                                 done: false,
                             }));
                             yield_browser_paint().await;
-                            if let Ok(jpg) = render_pdf_page_jpeg_bytes(info.handle, p, 2.0).await {
+                            if let Ok(jpg) =
+                                render_pdf_page_jpeg_bytes(info.handle, p, pdf_import_scale).await
+                            {
                                 // Digital PDF pages are already rectangular, so `auto_crop` is false on PDFs (`CamScanner.tsx` line 576)
                                 if let Some(item) = ingest_raw_page_bytes(
                                     jpg,
@@ -3501,8 +3507,9 @@ pub fn CamScanner(
                                         }
                                     }
                                 };
-                                let pdf_page =
-                                    PdfImagePage::from_rgba(&rgba, w, h, page_w, page_h, jpeg_q)?;
+                                let pdf_page = PdfImagePage::from_rgba_fitted(
+                                    &rgba, w, h, page_w, page_h, margin_pt, jpeg_q,
+                                )?;
                                 pdf_pages.push(pdf_page);
                             }
                             let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
@@ -3621,17 +3628,42 @@ pub fn CamScanner(
         }
         let page_num = active_page_index.get_untracked() + 1;
         let st = settings.get_untracked();
-        let jpeg_q = compression
-            .get_untracked()
+        let comp = compression.get_untracked();
+        let jpeg_q = comp
             .map(|c| c.quality)
             .unwrap_or_else(|| base_jpeg_quality(&st));
+        let page_size = st.scan_page_size.unwrap_or(ScanPageSize::Fit);
+        let margin_pt = margin_points(st.scan_margin.unwrap_or(ScanMargin::None));
         let stem = safe_file_name(&doc_name.get_untracked());
         match render_scan_page_rgba(&cur, false, 0) {
-            Ok((rgba, _, w, h)) => {
+            Ok((raw_rgba, _, rw, rh)) => {
+                let (rgba, w, h) = if let Some(c) = comp {
+                    let sc = effective_scale(&c, rw.max(rh));
+                    resize_rgba_smooth(&raw_rgba, rw, rh, sc)
+                } else {
+                    (raw_rgba, rw, rh)
+                };
                 if as_pdf {
                     let img_w_pt = ((w as f32) * 0.75).max(20.0);
                     let img_h_pt = ((h as f32) * 0.75).max(20.0);
-                    match PdfImagePage::from_rgba(&rgba, w, h, img_w_pt, img_h_pt, jpeg_q) {
+                    let (page_w, page_h) = match page_size {
+                        ScanPageSize::Fit => (img_w_pt + margin_pt * 2.0, img_h_pt + margin_pt * 2.0),
+                        ScanPageSize::A4 | ScanPageSize::Letter => {
+                            let (bw, bh) = if page_size == ScanPageSize::A4 {
+                                (595.28f32, 841.89f32)
+                            } else {
+                                (612.0f32, 792.0f32)
+                            };
+                            if img_w_pt > img_h_pt {
+                                (bh, bw)
+                            } else {
+                                (bw, bh)
+                            }
+                        }
+                    };
+                    match PdfImagePage::from_rgba_fitted(
+                        &rgba, w, h, page_w, page_h, margin_pt, jpeg_q,
+                    ) {
                         Ok(pdf_p) => {
                             let bytes = build_pdf_from_pages(&[pdf_p], &[]);
                             let fname = format!("{stem}_page_{page_num:03}.pdf");
@@ -3670,10 +3702,12 @@ pub fn CamScanner(
             return;
         }
         let st = settings.get_untracked();
-        let jpeg_q = compression
-            .get_untracked()
+        let comp = compression.get_untracked();
+        let jpeg_q = comp
             .map(|c| c.quality)
             .unwrap_or_else(|| base_jpeg_quality(&st));
+        let page_size = st.scan_page_size.unwrap_or(ScanPageSize::Fit);
+        let margin_pt = margin_points(st.scan_margin.unwrap_or(ScanMargin::None));
         let title = doc_name.get_untracked();
         let stem = safe_file_name(&title);
         wasm_bindgen_futures::spawn_local(async move {
@@ -3681,10 +3715,33 @@ pub fn CamScanner(
             yield_browser_paint().await;
             let mut pdf_pages = Vec::with_capacity(snapshot.len());
             for p in &snapshot {
-                if let Ok((rgba, _, w, h)) = render_scan_page_rgba(p, false, 0) {
-                    let pw = ((w as f32) * 0.75).max(20.0);
-                    let ph = ((h as f32) * 0.75).max(20.0);
-                    if let Ok(pp) = PdfImagePage::from_rgba(&rgba, w, h, pw, ph, jpeg_q) {
+                if let Ok((raw_rgba, _, rw, rh)) = render_scan_page_rgba(p, false, 0) {
+                    let (rgba, w, h) = if let Some(c) = comp {
+                        let sc = effective_scale(&c, rw.max(rh));
+                        resize_rgba_smooth(&raw_rgba, rw, rh, sc)
+                    } else {
+                        (raw_rgba, rw, rh)
+                    };
+                    let img_w_pt = ((w as f32) * 0.75).max(20.0);
+                    let img_h_pt = ((h as f32) * 0.75).max(20.0);
+                    let (page_w, page_h) = match page_size {
+                        ScanPageSize::Fit => (img_w_pt + margin_pt * 2.0, img_h_pt + margin_pt * 2.0),
+                        ScanPageSize::A4 | ScanPageSize::Letter => {
+                            let (bw, bh) = if page_size == ScanPageSize::A4 {
+                                (595.28f32, 841.89f32)
+                            } else {
+                                (612.0f32, 792.0f32)
+                            };
+                            if img_w_pt > img_h_pt {
+                                (bh, bw)
+                            } else {
+                                (bw, bh)
+                            }
+                        }
+                    };
+                    if let Ok(pp) = PdfImagePage::from_rgba_fitted(
+                        &rgba, w, h, page_w, page_h, margin_pt, jpeg_q,
+                    ) {
                         pdf_pages.push(pp);
                     }
                 }

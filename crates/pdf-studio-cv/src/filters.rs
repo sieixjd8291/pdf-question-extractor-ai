@@ -379,13 +379,21 @@ fn unsharp_plane(plane: &mut [f32], w: usize, h: usize, amount: f32, sigma: f32,
     }
 }
 
-/// 1:1 port of `sharpenPass` in `scannerFilters.ts` (luminance-only unsharp mask with noise floor).
+#[inline]
+fn resolution_scale(w: usize, h: usize) -> f32 {
+    ((w.max(h) as f32) / 1200.0).clamp(1.0, 4.0)
+}
+
+/// 1:1 port of `sharpenPass` in `scannerFilters.ts` (luminance-only unsharp mask with noise floor),
+/// scaled relative to the 1200px interactive preview so full-resolution exports sharpen stroke edges
+/// rather than 1px sensor/JPEG grain.
 fn sharpen_pass(d: &mut [u8], w: usize, h: usize, amount: f32) {
     if amount <= 0.0 || w < 3 || h < 3 {
         return;
     }
     let luma = luma_plane(d);
-    let blurred = box_blur_channel(&luma, w, h, 1);
+    let blur_r = (resolution_scale(w, h).round() as usize).clamp(1, 4);
+    let blurred = box_blur_channel(&luma, w, h, blur_r);
     let gain = amount * 1.8;
     const NOISE_FLOOR: f32 = 3.5;
     for i in 0..(w * h) {
@@ -433,11 +441,12 @@ fn tone_adjust(d: &mut [u8], adj: ScanAdjustments) {
 
 /// GRAYSCALE — exact 1:1 port of `applyGrayFilter` (`scannerFilters.ts` lines 823–879).
 fn apply_gray_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
+    let res_scale = resolution_scale(w, h);
     let mut y_plane = luma_plane(d);
     if user_sharpen > 0.0 {
-        unsharp_plane(&mut y_plane, w, h, user_sharpen * 0.4, 1.5, 3.0);
+        unsharp_plane(&mut y_plane, w, h, user_sharpen * 0.4, 1.5 * res_scale, 3.0);
     }
-    let sigma = ((w.min(h) as f32) / 8.0).clamp(30.0, 80.0);
+    let sigma = ((w.min(h) as f32) / 8.0).max(30.0);
     let bg = illumination_map(&y_plane, w, h, sigma);
     let inv = bg.inv;
 
@@ -488,12 +497,27 @@ fn apply_superscan_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
     }
 
     // Estimate illumination map from unsharpened luma so edge overshoot cannot leak into lighting model
+    let res_scale = resolution_scale(w, h);
     let sigma = ((w.min(h) as f32) / 10.0).max(30.0);
     let bg = illumination_map(&y_plane, w, h, sigma);
 
     // Two-scale clarity on luma only (chroma untouched -> no color fringing)
-    unsharp_plane(&mut y_plane, w, h, 0.32 + user_sharpen * 0.2, 3.2, 4.0);
-    unsharp_plane(&mut y_plane, w, h, 0.85 + user_sharpen * 0.5, 0.9, 2.5);
+    unsharp_plane(
+        &mut y_plane,
+        w,
+        h,
+        0.32 + user_sharpen * 0.2,
+        3.2 * res_scale,
+        4.0,
+    );
+    unsharp_plane(
+        &mut y_plane,
+        w,
+        h,
+        0.85 + user_sharpen * 0.5,
+        0.9 * res_scale,
+        2.5,
+    );
 
     const BG_REF: f32 = 242.0;
     let inv = bg.inv;
@@ -523,6 +547,8 @@ fn apply_superscan_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
 /// chroma-only 3x3 median denoise, global paper white-balance, per-channel cast removal,
 /// smooth paper/ink tone crossfade, vibrant mid-tone saturation boost, and crisp unsharp mask.
 fn apply_magic_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
+    let res_scale = resolution_scale(w, h);
+    let med_r = (res_scale.round() as isize).clamp(1, 3);
     let n = w * h;
     let mut ch0 = vec![0u8; n];
     let mut ch1 = vec![0u8; n];
@@ -533,9 +559,9 @@ fn apply_magic_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
         ch2[i] = d[i * 4 + 2];
     }
 
-    let med0 = median_blur(&ch0, w, h, 1);
-    let med1 = median_blur(&ch1, w, h, 1);
-    let med2 = median_blur(&ch2, w, h, 1);
+    let med0 = median_blur(&ch0, w, h, med_r);
+    let med1 = median_blur(&ch1, w, h, med_r);
+    let med2 = median_blur(&ch2, w, h, med_r);
     for i in 0..n {
         let y_orig = 0.299 * (ch0[i] as f32) + 0.587 * (ch1[i] as f32) + 0.114 * (ch2[i] as f32);
         let y_med = 0.299 * (med0[i] as f32) + 0.587 * (med1[i] as f32) + 0.114 * (med2[i] as f32);
@@ -607,11 +633,18 @@ fn apply_magic_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
     }
 
     let y_plane = luma_plane(d);
-    let sigma_c = ((w.min(h) as f32) / 8.0).clamp(35.0, 90.0);
+    let sigma_c = ((w.min(h) as f32) / 8.0).max(35.0);
     let bg = illumination_map(&y_plane, w, h, sigma_c);
 
     let mut ys = y_plane.clone();
-    unsharp_plane(&mut ys, w, h, 0.7 + user_sharpen * 0.5, 1.0, 2.5);
+    unsharp_plane(
+        &mut ys,
+        w,
+        h,
+        0.7 + user_sharpen * 0.5,
+        1.0 * res_scale,
+        2.5,
+    );
 
     let plane_of = |c: usize| -> Vec<f32> {
         let mut p = vec![0.0f32; n];

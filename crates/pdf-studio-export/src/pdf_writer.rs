@@ -18,6 +18,9 @@ pub struct PdfImagePage {
     pub pixel_width: u32,
     pub pixel_height: u32,
     pub jpeg_bytes: Vec<u8>,
+    /// Optional `[x_pt, y_pt, w_pt, h_pt]` placement box inside `(0, 0, width_pt, height_pt)`.
+    /// When `None`, the image fills the full page box.
+    pub draw_rect: Option<[f32; 4]>,
 }
 
 impl PdfImagePage {
@@ -54,7 +57,40 @@ impl PdfImagePage {
             pixel_width,
             pixel_height,
             jpeg_bytes,
+            draw_rect: None,
         })
+    }
+
+    /// Encodes `rgba` at `jpeg_quality` and centers it aspect-ratio-fitted inside
+    /// `(margin_pt, margin_pt, width_pt - 2*margin_pt, height_pt - 2*margin_pt)`.
+    pub fn from_rgba_fitted(
+        rgba: &[u8],
+        pixel_width: u32,
+        pixel_height: u32,
+        width_pt: f32,
+        height_pt: f32,
+        margin_pt: f32,
+        jpeg_quality: u8,
+    ) -> Result<Self, String> {
+        let mut page = Self::from_rgba(
+            rgba,
+            pixel_width,
+            pixel_height,
+            width_pt,
+            height_pt,
+            jpeg_quality,
+        )?;
+        let avail_w = (width_pt - margin_pt * 2.0).max(1.0);
+        let avail_h = (height_pt - margin_pt * 2.0).max(1.0);
+        let pw = (pixel_width.max(1)) as f32;
+        let ph = (pixel_height.max(1)) as f32;
+        let fit = (avail_w / pw).min(avail_h / ph);
+        let dw = (pw * fit).max(1.0);
+        let dh = (ph * fit).max(1.0);
+        let dx = (width_pt - dw) * 0.5;
+        let dy = (height_pt - dh) * 0.5;
+        page.draw_rect = Some([dx, dy, dw, dh]);
+        Ok(page)
     }
 }
 
@@ -129,9 +165,12 @@ pub fn build_pdf_from_pages(pages: &[PdfImagePage], bookmarks: &[PdfBookmark]) -
         let content_id = 4 + i * 3;
         let img_id = 5 + i * 3;
 
+        let [dx, dy, dw, dh] = page
+            .draw_rect
+            .unwrap_or([0.0, 0.0, page.width_pt, page.height_pt]);
         let content_stream = format!(
-            "q\n{:.3} 0 0 {:.3} 0 0 cm\n/Im0 Do\nQ\n",
-            page.width_pt, page.height_pt
+            "q\n{:.3} 0 0 {:.3} {:.3} {:.3} cm\n/Im0 Do\nQ\n",
+            dw, dh, dx, dy
         );
 
         offsets[page_id] = out.len();

@@ -377,12 +377,18 @@ pub fn auto_orient_image_bytes(bytes: &[u8]) -> (Vec<u8>, u32, u32, u16, String)
     if let Ok(res) = analyze_and_correct_buffer_orientation(bytes, &opts) {
         let angle = res.detected_rotation.as_u16();
         let reason = res.reason;
+        if angle == 0 || res.corrected_buffer.is_none() {
+            if let Ok(img) = image::load_from_memory(bytes) {
+                let (w, h) = img.dimensions();
+                return (bytes.to_vec(), w, h, 0, reason);
+            }
+        }
         let out_bytes = res.corrected_buffer.unwrap_or_else(|| bytes.to_vec());
         if let Ok(img) = image::load_from_memory(&out_bytes) {
             let (w, h) = img.dimensions();
             let mut jpg = Vec::new();
             let rgb = img.to_rgb8();
-            if JpegEncoder::new_with_quality(&mut jpg, 92)
+            if JpegEncoder::new_with_quality(&mut jpg, 98)
                 .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
                 .is_ok()
             {
@@ -392,21 +398,7 @@ pub fn auto_orient_image_bytes(bytes: &[u8]) -> (Vec<u8>, u32, u32, u16, String)
     }
     if let Ok(img) = image::load_from_memory(bytes) {
         let (w, h) = img.dimensions();
-        let mut jpg = Vec::new();
-        let rgb = img.to_rgb8();
-        let _ = JpegEncoder::new_with_quality(&mut jpg, 92).write_image(
-            &rgb,
-            w,
-            h,
-            image::ExtendedColorType::Rgb8,
-        );
-        return (
-            if jpg.is_empty() { bytes.to_vec() } else { jpg },
-            w,
-            h,
-            0,
-            "Upright".to_string(),
-        );
+        return (bytes.to_vec(), w, h, 0, "Upright".to_string());
     }
     (bytes.to_vec(), 800, 1000, 0, "Raw".to_string())
 }
@@ -423,7 +415,7 @@ pub fn rotate_data_url_90(data_url: &str, cw_deg: u16) -> Result<(String, u32, u
     let (w, h) = rotated.dimensions();
     let rgb = rotated.to_rgb8();
     let mut jpg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpg, 92)
+    JpegEncoder::new_with_quality(&mut jpg, 96)
         .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
         .map_err(|e| e.to_string())?;
     Ok((encode_data_url("image/jpeg", &jpg), w, h))
@@ -479,7 +471,7 @@ pub fn crop_question_from_dynamic_image(
         .map_err(|e| e.to_string())?;
 
     let mut jpg_bytes = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpg_bytes, 92)
+    JpegEncoder::new_with_quality(&mut jpg_bytes, 96)
         .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
         .map_err(|e| e.to_string())?;
 
@@ -492,6 +484,7 @@ pub fn crop_question_from_dynamic_image(
         pixel_height: h,
         width_pt: pt_w,
         height_pt: pt_h,
+        draw_rect: None,
     };
     let pdf_bytes = build_pdf_from_pages(&[pdf_page], &[]);
 
@@ -577,7 +570,7 @@ pub fn build_questions_zip_bytes(
                             let (w, h) = img.dimensions();
                             let mut jpg = Vec::new();
                             let rgb = img.to_rgb8();
-                            if JpegEncoder::new_with_quality(&mut jpg, 92)
+                            if JpegEncoder::new_with_quality(&mut jpg, 96)
                                 .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
                                 .is_ok()
                             {
@@ -590,6 +583,7 @@ pub fn build_questions_zip_bytes(
                                         pixel_height: h,
                                         width_pt: pt_w,
                                         height_pt: pt_h,
+                                        draw_rect: None,
                                     }],
                                     &[],
                                 );
@@ -883,18 +877,26 @@ pub async fn export_chapter_pdf_bytes(
 ) -> Result<Vec<u8>, String> {
     let start = chapter.start_page.clamp(1, total_pages.max(1));
     let end = chapter.end_page.clamp(start, total_pages.max(start));
+    let render_scale = crate::storage::load_settings().render_scale.clamp(2, 3) as f64;
     let mut pages = Vec::new();
     for p in start..=end {
-        let jpeg = render_pdf_page_jpeg_bytes(handle, p, 1.65).await?;
+        let jpeg = render_pdf_page_jpeg_bytes(handle, p, render_scale).await?;
         let (pw, ph) = image::load_from_memory(&jpeg)
             .map(|im| im.dimensions())
             .unwrap_or((1000, 1400));
+        let width_pt = 595.28f32;
+        let height_pt = if pw > 0 {
+            (width_pt * ((ph as f32) / (pw as f32))).max(72.0)
+        } else {
+            841.89
+        };
         pages.push(PdfImagePage {
             jpeg_bytes: jpeg,
             pixel_width: pw,
             pixel_height: ph,
-            width_pt: 595.28,
-            height_pt: 841.89,
+            width_pt,
+            height_pt,
+            draw_rect: None,
         });
     }
     Ok(build_pdf_from_pages(
