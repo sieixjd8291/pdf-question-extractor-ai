@@ -642,12 +642,12 @@ fn make_thumbnail_data_url(jpeg_bytes: &[u8], max_edge: u32) -> String {
 }
 
 fn detect_quad_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<ScanQuad> {
-    let (rgba, w, h) = decode_rotated_rgba(jpeg_bytes, rotation, 720).ok()?;
+    let (rgba, w, h) = decode_rotated_rgba(jpeg_bytes, rotation, 840).ok()?;
     let spread = detect_document_quad_rgba(&rgba, w as usize, h as usize);
-    if is_sane_quad(&spread.full_quad) {
+    if spread.confident && pdf_studio_cv::warp::is_sane_auto_quad(&spread.full_quad) {
         Some(spread.full_quad)
     } else {
-        None
+        Some(FULL_IMAGE_QUAD)
     }
 }
 

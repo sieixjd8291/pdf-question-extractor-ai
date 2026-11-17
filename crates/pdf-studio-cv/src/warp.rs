@@ -14,6 +14,13 @@ pub struct ScanQuad {
     pub bl: Pt2,
 }
 
+pub const FULL_IMAGE_QUAD: ScanQuad = ScanQuad {
+    tl: Pt2 { x: 0.0, y: 0.0 },
+    tr: Pt2 { x: 1.0, y: 0.0 },
+    br: Pt2 { x: 1.0, y: 1.0 },
+    bl: Pt2 { x: 0.0, y: 1.0 },
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScanHexagon {
     pub tl: Pt2,
@@ -24,17 +31,58 @@ pub struct ScanHexagon {
     pub bl: Pt2,
 }
 
+fn quad_area_norm(p: &[Pt2; 4]) -> f32 {
+    let mut a = 0.0f32;
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        a += p[i].x * p[j].y - p[j].x * p[i].y;
+    }
+    a.abs() * 0.5
+}
+
+fn quad_interior_angles_in_range(p: &[Pt2; 4], min_deg: f32, max_deg: f32) -> bool {
+    for i in 0..4 {
+        let prev = p[(i + 3) % 4];
+        let curr = p[i];
+        let next = p[(i + 1) % 4];
+        let v1x = prev.x - curr.x;
+        let v1y = prev.y - curr.y;
+        let v2x = next.x - curr.x;
+        let v2y = next.y - curr.y;
+        let len1 = v1x.hypot(v1y);
+        let len2 = v2x.hypot(v2y);
+        if len1 < 1e-4 || len2 < 1e-4 {
+            return false;
+        }
+        let cos_t = ((v1x * v2x + v1y * v2y) / (len1 * len2)).clamp(-1.0, 1.0);
+        let deg = cos_t.acos().to_degrees();
+        if !deg.is_finite() || deg < min_deg || deg > max_deg {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates a normalized quadrilateral for interactive cropping and de-warping.
 pub fn is_sane_quad(quad: &ScanQuad) -> bool {
     let p = [quad.tl, quad.tr, quad.br, quad.bl];
+    if !p.iter().all(|pt| {
+        pt.x.is_finite()
+            && pt.y.is_finite()
+            && (-0.02..=1.02).contains(&pt.x)
+            && (-0.02..=1.02).contains(&pt.y)
+    }) {
+        return false;
+    }
     let mut sign = 0i32;
     for i in 0..4 {
         let a = p[i];
         let b = p[(i + 1) % 4];
         let c = p[(i + 2) % 4];
         let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
-        let s = if cross > 0.0 {
+        let s = if cross > 1e-5 {
             1
-        } else if cross < 0.0 {
+        } else if cross < -1e-5 {
             -1
         } else {
             0
@@ -54,7 +102,50 @@ pub fn is_sane_quad(quad: &ScanQuad) -> bool {
         (p[3].x - p[2].x).hypot(p[3].y - p[2].y),
         (p[0].x - p[3].x).hypot(p[0].y - p[3].y),
     ];
-    sides.into_iter().fold(f32::INFINITY, f32::min) >= 0.15
+    let min_side = sides.into_iter().fold(f32::INFINITY, f32::min);
+    if min_side < 0.12 || quad_area_norm(&p) < 0.035 {
+        return false;
+    }
+    quad_interior_angles_in_range(&p, 25.0, 155.0)
+}
+
+/// Strict geometric sanity check for automatic document edge detection.
+pub fn is_sane_auto_quad(quad: &ScanQuad) -> bool {
+    if !is_sane_quad(quad) {
+        return false;
+    }
+    let p = [quad.tl, quad.tr, quad.br, quad.bl];
+    if !p
+        .iter()
+        .all(|pt| (0.0..=1.0).contains(&pt.x) && (0.0..=1.0).contains(&pt.y))
+    {
+        return false;
+    }
+    if quad.tl.x >= quad.br.x || quad.tl.y >= quad.br.y || quad.tr.x <= quad.bl.x {
+        return false;
+    }
+    let area = quad_area_norm(&p);
+    if !(0.10..=0.985).contains(&area) {
+        return false;
+    }
+    let top = (p[1].x - p[0].x).hypot(p[1].y - p[0].y);
+    let right = (p[2].x - p[1].x).hypot(p[2].y - p[1].y);
+    let bottom = (p[3].x - p[2].x).hypot(p[3].y - p[2].y);
+    let left = (p[0].x - p[3].x).hypot(p[0].y - p[3].y);
+    let min_side = top.min(right).min(bottom).min(left);
+    if min_side < 0.18 {
+        return false;
+    }
+    let horiz_ratio = top.max(bottom) / top.min(bottom).max(1e-4);
+    let vert_ratio = left.max(right) / left.min(right).max(1e-4);
+    if horiz_ratio > 2.25 || vert_ratio > 2.25 {
+        return false;
+    }
+    let aspect = ((top + bottom) * 0.5) / ((left + right) * 0.5).max(1e-4);
+    if !(0.25..=4.0).contains(&aspect) {
+        return false;
+    }
+    quad_interior_angles_in_range(&p, 45.0, 135.0)
 }
 
 #[inline]
@@ -83,7 +174,56 @@ fn sample_bilinear_rgba(src: &[u8], w: usize, h: usize, fx: f32, fy: f32) -> [u8
     out
 }
 
-/// Bilinear/coons perspective de-warp of an RGBA buffer for both 4-point quads
+/// Computes exact 3x3 projective homography mapping unit square `(u, v) in [0, 1]^2`
+/// onto quadrilateral `(p0=tl, p1=tr, p2=br, p3=bl)`.
+fn compute_unit_to_quad_homography(p0: Pt2, p1: Pt2, p2: Pt2, p3: Pt2) -> Option<[f32; 9]> {
+    let sx = p0.x - p1.x + p2.x - p3.x;
+    let sy = p0.y - p1.y + p2.y - p3.y;
+    if sx.abs() < 1e-4 && sy.abs() < 1e-4 {
+        return Some([
+            p1.x - p0.x,
+            p2.x - p1.x,
+            p0.x,
+            p1.y - p0.y,
+            p2.y - p1.y,
+            p0.y,
+            0.0,
+            0.0,
+            1.0,
+        ]);
+    }
+    let dx1 = p1.x - p2.x;
+    let dx2 = p3.x - p2.x;
+    let dy1 = p1.y - p2.y;
+    let dy2 = p3.y - p2.y;
+    let det = dx1 * dy2 - dx2 * dy1;
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let g = (sx * dy2 - sy * dx2) / det;
+    let h = (dx1 * sy - dy1 * sx) / det;
+    if !g.is_finite()
+        || !h.is_finite()
+        || (1.0 + g) <= 0.05
+        || (1.0 + h) <= 0.05
+        || (1.0 + g + h) <= 0.05
+    {
+        return None;
+    }
+    Some([
+        p1.x - p0.x + g * p1.x,
+        p3.x - p0.x + h * p3.x,
+        p0.x,
+        p1.y - p0.y + g * p1.y,
+        p3.y - p0.y + h * p3.y,
+        p0.y,
+        g,
+        h,
+        1.0,
+    ])
+}
+
+/// Projective homography / Coons perspective de-warp of an RGBA buffer for both 4-point quads
 /// and 6-point curved book-gutter hexagons.
 pub fn warp_quad_rgba(
     src: &[u8],
@@ -142,6 +282,22 @@ pub fn warp_quad_rgba(
                 let bot = edge_pt(s_bl, s_bc, s_br, bot_split, u);
                 let sx = top.x * (1.0 - v) + bot.x * v;
                 let sy = top.y * (1.0 - v) + bot.y * v;
+                let rgba = sample_bilinear_rgba(src, src_w, src_h, sx, sy);
+                let idx = (y * out_w + x) * 4;
+                out[idx..idx + 4].copy_from_slice(&rgba);
+            }
+        }
+        return (out, out_w, out_h);
+    }
+
+    if let Some(hm) = compute_unit_to_quad_homography(p0, p1, p2, p3) {
+        for y in 0..out_h {
+            let v = (y as f32) / ((out_h - 1).max(1) as f32);
+            for x in 0..out_w {
+                let u = (x as f32) / ((out_w - 1).max(1) as f32);
+                let den = (hm[6] * u + hm[7] * v + hm[8]).max(1e-6);
+                let sx = (hm[0] * u + hm[1] * v + hm[2]) / den;
+                let sy = (hm[3] * u + hm[4] * v + hm[5]) / den;
                 let rgba = sample_bilinear_rgba(src, src_w, src_h, sx, sy);
                 let idx = (y * out_w + x) * 4;
                 out[idx..idx + 4].copy_from_slice(&rgba);

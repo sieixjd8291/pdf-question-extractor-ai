@@ -1,6 +1,9 @@
 use crate::filters::box_blur_channel;
-use crate::warp::{Pt2, ScanQuad};
+use crate::warp::{is_sane_auto_quad, Pt2, ScanQuad, FULL_IMAGE_QUAD};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+const MAX_DETECT_DIM: usize = 768;
 
 #[derive(Debug, Clone, Copy)]
 struct Line2D {
@@ -15,6 +18,8 @@ pub struct DetectedDocumentSpread {
     pub is_two_page: bool,
     pub side_a_quad: Option<ScanQuad>,
     pub side_b_quad: Option<ScanQuad>,
+    #[serde(default)]
+    pub confident: bool,
 }
 
 struct Mulberry32 {
@@ -31,6 +36,29 @@ impl Mulberry32 {
         t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
         ((t ^ (t >> 14)) as f32) / 4_294_967_296.0
     }
+}
+
+#[inline]
+fn color_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dr = a[0] - b[0];
+    let dg = a[1] - b[1];
+    let db = a[2] - b[2];
+    let dy = 0.299 * dr + 0.587 * dg + 0.114 * db;
+    (0.55 * (dr * dr + dg * dg + db * db) / 3.0 + 0.45 * dy * dy).sqrt()
+}
+
+#[inline]
+fn chroma_paper_dist(rgb: [f32; 3], norm_luma: f32, paper_rgb: [f32; 3]) -> f32 {
+    let py = (0.299 * paper_rgb[0] + 0.587 * paper_rgb[1] + 0.114 * paper_rgb[2]).max(24.0);
+    let y = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]).max(24.0);
+    let scale = (py / y).clamp(0.45, 2.2);
+    let cr = rgb[0] * scale - paper_rgb[0];
+    let cg = rgb[1] * scale - paper_rgb[1];
+    let cb = rgb[2] * scale - paper_rgb[2];
+    let chroma = ((cr * cr + cg * cg + cb * cb) / 3.0).sqrt();
+    let dy = (norm_luma - py).abs();
+    let raw = color_dist(rgb, paper_rgb);
+    raw.min(0.62 * dy + 0.78 * chroma)
 }
 
 pub fn polygon_area(pts: &[Pt2]) -> f32 {
@@ -114,9 +142,9 @@ fn is_convex_quad(q: &[Pt2; 4]) -> bool {
         let b = q[(i + 1) % 4];
         let c = q[(i + 2) % 4];
         let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
-        let s = if cross > 1e-4 {
+        let s = if cross > 1e-3 {
             1
-        } else if cross < -1e-4 {
+        } else if cross < -1e-3 {
             -1
         } else {
             0
@@ -150,7 +178,7 @@ fn quad_angles_score(q: &[Pt2; 4]) -> f32 {
         }
         let cos_t = ((v1x * v2x + v1y * v2y) / (len1 * len2)).clamp(-1.0, 1.0);
         let deg = cos_t.acos().to_degrees();
-        if !(35.0..=145.0).contains(&deg) {
+        if !(45.0..=135.0).contains(&deg) {
             return 0.0;
         }
         score *= deg.to_radians().sin();
@@ -167,6 +195,19 @@ fn intersect_lines(l1: Line2D, l2: Line2D) -> Option<Pt2> {
         x: (l1.b * l2.c - l2.b * l1.c) / det,
         y: (l2.a * l1.c - l1.a * l2.c) / det,
     })
+}
+
+fn line_from_two_points(p1: Pt2, p2: Pt2) -> Option<Line2D> {
+    let dx = p2.x - p1.x;
+    let dy = p2.y - p1.y;
+    let len = dx.hypot(dy);
+    if len < 1e-3 {
+        return None;
+    }
+    let a = -dy / len;
+    let b = dx / len;
+    let c = -(a * p1.x + b * p1.y);
+    Some(Line2D { a, b, c })
 }
 
 fn fit_line_least_squares(pts: &[Pt2]) -> Option<Line2D> {
@@ -193,9 +234,9 @@ fn fit_line_least_squares(pts: &[Pt2]) -> Option<Line2D> {
     Some(Line2D { a, b, c })
 }
 
-fn fit_line_ransac(
+fn fit_line_ransac_impl(
     pts: &[Pt2],
-    is_horizontal: bool,
+    axis_constraint: Option<bool>,
     dist_threshold: f32,
     rng: &mut Mulberry32,
 ) -> Option<Line2D> {
@@ -206,7 +247,7 @@ fn fit_line_ransac(
     let mut best_inliers = 0usize;
     let mut best_line: Option<Line2D> = None;
 
-    for _ in 0..220 {
+    for _ in 0..240 {
         let idx1 = ((rng.next_f32() * (n as f32)).floor() as usize).min(n - 1);
         let mut idx2 = ((rng.next_f32() * (n as f32)).floor() as usize).min(n - 1);
         if idx1 == idx2 {
@@ -217,14 +258,16 @@ fn fit_line_ransac(
         let dx = p2.x - p1.x;
         let dy = p2.y - p1.y;
         let len = dx.hypot(dy);
-        if len < 10.0 {
+        if len < 8.0 {
             continue;
         }
-        if is_horizontal && (dy / len).abs() > 0.6 {
-            continue;
-        }
-        if !is_horizontal && (dx / len).abs() > 0.6 {
-            continue;
+        if let Some(is_horizontal) = axis_constraint {
+            if is_horizontal && (dy / len).abs() > 0.68 {
+                continue;
+            }
+            if !is_horizontal && (dx / len).abs() > 0.68 {
+                continue;
+            }
         }
         let la = -dy / len;
         let lb = dx / len;
@@ -244,11 +287,11 @@ fn fit_line_ransac(
     }
 
     if let Some(bl) = best_line {
-        if best_inliers >= (((n as f32) * 0.22).round() as usize).max(5) {
+        if best_inliers >= (((n as f32) * 0.20).round() as usize).max(5) {
             let inlier_pts: Vec<Pt2> = pts
                 .iter()
                 .copied()
-                .filter(|p| (bl.a * p.x + bl.b * p.y + bl.c).abs() <= dist_threshold * 1.5)
+                .filter(|p| (bl.a * p.x + bl.b * p.y + bl.c).abs() <= dist_threshold * 1.45)
                 .collect();
             return fit_line_least_squares(&inlier_pts);
         }
@@ -273,6 +316,52 @@ fn quad_from_4_lines(
     Some(q)
 }
 
+fn downsample_rgba_max_edge(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    max_dim: usize,
+) -> Option<(Vec<u8>, usize, usize)> {
+    let longest = w.max(h);
+    if longest <= max_dim || max_dim < 24 {
+        return None;
+    }
+    let scale = (max_dim as f32) / (longest as f32);
+    let nw = (((w as f32) * scale).round() as usize).max(24);
+    let nh = (((h as f32) * scale).round() as usize).max(24);
+    let mut out = vec![255u8; nw * nh * 4];
+
+    for ny in 0..nh {
+        let y0 = (ny * h) / nh;
+        let y1 = (((ny + 1) * h) / nh).max(y0 + 1).min(h);
+        for nx in 0..nw {
+            let x0 = (nx * w) / nw;
+            let x1 = (((nx + 1) * w) / nw).max(x0 + 1).min(w);
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            let mut cnt = 0u32;
+            for sy in y0..y1 {
+                let row = sy * w;
+                for sx in x0..x1 {
+                    let p = (row + sx) * 4;
+                    sr += rgba[p] as u32;
+                    sg += rgba[p + 1] as u32;
+                    sb += rgba[p + 2] as u32;
+                    cnt += 1;
+                }
+            }
+            let dst = (ny * nw + nx) * 4;
+            if cnt > 0 {
+                out[dst] = ((sr + cnt / 2) / cnt) as u8;
+                out[dst + 1] = ((sg + cnt / 2) / cnt) as u8;
+                out[dst + 2] = ((sb + cnt / 2) / cnt) as u8;
+            }
+        }
+    }
+    Some((out, nw, nh))
+}
+
 pub struct EdgeField {
     pub w: usize,
     pub h: usize,
@@ -283,6 +372,16 @@ pub struct EdgeField {
     pub horiz_mag_ref: f32,
     pub vert_mag_ref: f32,
     pub border_luma: f32,
+    sm_r: Vec<f32>,
+    sm_g: Vec<f32>,
+    sm_b: Vec<f32>,
+    norm_y: Vec<f32>,
+    grad_x: Vec<f32>,
+    grad_y: Vec<f32>,
+    grad_mag_ref: f32,
+    paper_rgb: [f32; 3],
+    side_border_rgb: [[f32; 3]; 4],
+    paper_border_dist: f32,
 }
 
 impl EdgeField {
@@ -303,32 +402,171 @@ impl EdgeField {
             gray[i] = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
         }
 
+        // Edge-preserving bilateral-weighted 3x3 smoothing suppresses desk grain & sensor noise
+        // while keeping paper boundary step transitions crisp.
+        let mut sm_r = r_ch.clone();
+        let mut sm_g = g_ch.clone();
+        let mut sm_b = b_ch.clone();
         let mut smooth = vec![0.0f32; n];
+        for i in 0..n {
+            smooth[i] = gray[i] as f32;
+        }
+        let k_weights = [1.0f32, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0];
         for y in 1..h.saturating_sub(1) {
-            let rp = (y - 1) * w;
             let rc = y * w;
-            let rn = (y + 1) * w;
             for x in 1..w.saturating_sub(1) {
-                smooth[rc + x] = ((gray[rp + x - 1] as u32)
-                    + 2 * (gray[rp + x] as u32)
-                    + (gray[rp + x + 1] as u32)
-                    + 2 * (gray[rc + x - 1] as u32)
-                    + 4 * (gray[rc + x] as u32)
-                    + 2 * (gray[rc + x + 1] as u32)
-                    + (gray[rn + x - 1] as u32)
-                    + 2 * (gray[rn + x] as u32)
-                    + (gray[rn + x + 1] as u32)) as f32
-                    / 16.0;
+                let c_idx = rc + x;
+                let cy = gray[c_idx] as f32;
+                let mut wr_sum = 0.0f32;
+                let mut wg_sum = 0.0f32;
+                let mut wb_sum = 0.0f32;
+                let mut wy_sum = 0.0f32;
+                let mut w_tot = 0.0f32;
+                let mut ki = 0usize;
+                for dy in -1isize..=1 {
+                    let row = ((y as isize + dy) as usize) * w;
+                    for dx in -1isize..=1 {
+                        let idx = row + ((x as isize + dx) as usize);
+                        let ny = gray[idx] as f32;
+                        let diff = (ny - cy).abs();
+                        let range_w = if diff <= 18.0 {
+                            1.0
+                        } else if diff <= 48.0 {
+                            0.35
+                        } else {
+                            0.08
+                        };
+                        let kw = k_weights[ki] * range_w;
+                        ki += 1;
+                        wr_sum += r_ch[idx] * kw;
+                        wg_sum += g_ch[idx] * kw;
+                        wb_sum += b_ch[idx] * kw;
+                        wy_sum += ny * kw;
+                        w_tot += kw;
+                    }
+                }
+                let inv = 1.0 / w_tot.max(1e-4);
+                sm_r[c_idx] = wr_sum * inv;
+                sm_g[c_idx] = wg_sum * inv;
+                sm_b[c_idx] = wb_sum * inv;
+                smooth[c_idx] = wy_sum * inv;
             }
         }
 
-        let bg_r = (((w.min(h) as f32) / 24.0).round() as usize).max(4);
+        let bg_r = (((w.min(h) as f32) / 16.0).round() as usize).max(6);
         let blur_bg = box_blur_channel(&smooth, w, h, bg_r);
+
+        // Estimate interior paper RGB from the 65th..90th luma percentile of the central region
+        // so dark ink/text and specular glare do not bias the paper substrate color.
+        let ix0 = ((w as f32) * 0.22).round() as usize;
+        let ix1 = (((w as f32) * 0.78).round() as usize).max(ix0 + 1).min(w);
+        let iy0 = ((h as f32) * 0.22).round() as usize;
+        let iy1 = (((h as f32) * 0.78).round() as usize).max(iy0 + 1).min(h);
+        let mut interior_samples: Vec<(f32, [f32; 3])> = Vec::new();
+        for y in (iy0..iy1).step_by(3) {
+            for x in (ix0..ix1).step_by(3) {
+                let idx = y * w + x;
+                interior_samples.push((smooth[idx], [sm_r[idx], sm_g[idx], sm_b[idx]]));
+            }
+        }
+        interior_samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let paper_rgb = if interior_samples.is_empty() {
+            [220.0, 220.0, 220.0]
+        } else {
+            let s0 = (interior_samples.len() * 62) / 100;
+            let s1 = ((interior_samples.len() * 90) / 100)
+                .max(s0 + 1)
+                .min(interior_samples.len());
+            let mut acc = [0.0f64; 3];
+            for &(_, rgb) in &interior_samples[s0..s1] {
+                acc[0] += rgb[0] as f64;
+                acc[1] += rgb[1] as f64;
+                acc[2] += rgb[2] as f64;
+            }
+            let cnt = (s1 - s0) as f64;
+            [
+                (acc[0] / cnt) as f32,
+                (acc[1] / cnt) as f32,
+                (acc[2] / cnt) as f32,
+            ]
+        };
+        let paper_y = (0.299 * paper_rgb[0] + 0.587 * paper_rgb[1] + 0.114 * paper_rgb[2]).max(32.0);
+
+        let broad_r = (((w.min(h) as f32) / 7.0).round() as usize).max(12);
+        let broad_bg = box_blur_channel(&smooth, w, h, broad_r);
+        let mut norm_y = vec![0.0f32; n];
+        for i in 0..n {
+            let local_env = broad_bg[i].max(40.0);
+            let leveled = (smooth[i] / local_env) * paper_y;
+            norm_y[i] = (0.55 * smooth[i] + 0.45 * leveled).clamp(0.0, 255.0);
+        }
+
+        // Per-side outer border color model (top=0, right=1, bottom=2, left=3)
+        let strip_x = (((w as f32) * 0.025).round() as usize).clamp(2, 10).min(w / 4);
+        let strip_y = (((h as f32) * 0.025).round() as usize).clamp(2, 10).min(h / 4);
+        let median_rgb = |coords: &[(usize, usize)]| -> [f32; 3] {
+            if coords.is_empty() {
+                return [128.0, 128.0, 128.0];
+            }
+            let mut v: Vec<(f32, [f32; 3])> = coords
+                .iter()
+                .map(|&(x, y)| {
+                    let idx = y * w + x;
+                    (smooth[idx], [sm_r[idx], sm_g[idx], sm_b[idx]])
+                })
+                .collect();
+            v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let lo = v.len() / 4;
+            let hi = ((v.len() * 3) / 4).max(lo + 1).min(v.len());
+            let mut acc = [0.0f64; 3];
+            for &(_, rgb) in &v[lo..hi] {
+                acc[0] += rgb[0] as f64;
+                acc[1] += rgb[1] as f64;
+                acc[2] += rgb[2] as f64;
+            }
+            let c = (hi - lo) as f64;
+            [(acc[0] / c) as f32, (acc[1] / c) as f32, (acc[2] / c) as f32]
+        };
+
+        let mut top_c = Vec::new();
+        let mut btm_c = Vec::new();
+        for y in 0..strip_y {
+            for x in (0..w).step_by(2) {
+                top_c.push((x, y));
+                btm_c.push((x, h - 1 - y));
+            }
+        }
+        let mut left_c = Vec::new();
+        let mut right_c = Vec::new();
+        for y in (0..h).step_by(2) {
+            for x in 0..strip_x {
+                left_c.push((x, y));
+                right_c.push((w - 1 - x, y));
+            }
+        }
+        let side_border_rgb = [
+            median_rgb(&top_c),
+            median_rgb(&right_c),
+            median_rgb(&btm_c),
+            median_rgb(&left_c),
+        ];
+        // Measure separation against the most distinct outer borders (robust when 1 side touches frame)
+        let mut side_dists = [
+            color_dist(paper_rgb, side_border_rgb[0]),
+            color_dist(paper_rgb, side_border_rgb[1]),
+            color_dist(paper_rgb, side_border_rgb[2]),
+            color_dist(paper_rgb, side_border_rgb[3]),
+        ];
+        side_dists.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let paper_border_dist = (side_dists[1] + side_dists[2] + side_dists[3]) / 3.0;
 
         let mut horiz_edge_grad = vec![0.0f32; n];
         let mut vert_edge_grad = vec![0.0f32; n];
+        let mut grad_x = vec![0.0f32; n];
+        let mut grad_y = vec![0.0f32; n];
         let mut h_sum = 0.0f64;
         let mut v_sum = 0.0f64;
+        let mut m_sum = 0.0f64;
         let mut cnt = 0usize;
 
         let sobel = |plane: &[f32], rp: usize, rc: usize, rn: usize, x: usize| -> (f32, f32) {
@@ -350,39 +588,45 @@ impl EdgeField {
             let rn = (y + 1) * w;
             for x in 1..w.saturating_sub(1) {
                 let (gxl, gyl) = sobel(&smooth, rp, rc, rn, x);
-                let (gxr, gyr) = sobel(&r_ch, rp, rc, rn, x);
-                let (gxg, gyg) = sobel(&g_ch, rp, rc, rn, x);
-                let (gxb, gyb) = sobel(&b_ch, rp, rc, rn, x);
+                let (gxr, gyr) = sobel(&sm_r, rp, rc, rn, x);
+                let (gxg, gyg) = sobel(&sm_g, rp, rc, rn, x);
+                let (gxb, gyb) = sobel(&sm_b, rp, rc, rn, x);
 
-                let abs_gx = gxl.abs().max(gxr.abs()).max(gxg.abs()).max(gxb.abs());
-                let abs_gy = gyl.abs().max(gyr.abs()).max(gyg.abs()).max(gyb.abs());
+                let best_gx = [gxl, gxr, gxg, gxb]
+                    .into_iter()
+                    .max_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap_or(std::cmp::Ordering::Equal))
+                    .unwrap_or(gxl);
+                let best_gy = [gyl, gyr, gyg, gyb]
+                    .into_iter()
+                    .max_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap_or(std::cmp::Ordering::Equal))
+                    .unwrap_or(gyl);
+
+                let abs_gx = best_gx.abs();
+                let abs_gy = best_gy.abs();
 
                 let h_factor = abs_gy / (abs_gy.hypot(abs_gx * 0.65) + 1e-4);
                 let h_grad = abs_gy * (0.35 + 0.65 * h_factor);
                 let v_factor = abs_gx / (abs_gx.hypot(abs_gy * 0.65) + 1e-4);
                 let v_grad = abs_gx * (0.35 + 0.65 * v_factor);
 
-                horiz_edge_grad[rc + x] = h_grad;
-                vert_edge_grad[rc + x] = v_grad;
+                let idx = rc + x;
+                horiz_edge_grad[idx] = h_grad;
+                vert_edge_grad[idx] = v_grad;
+                grad_x[idx] = best_gx;
+                grad_y[idx] = best_gy;
 
                 if x > 8 && x + 8 < w && y > 8 && y + 8 < h {
                     h_sum += h_grad as f64;
                     v_sum += v_grad as f64;
+                    m_sum += best_gx.hypot(best_gy) as f64;
                     cnt += 1;
                 }
             }
         }
 
-        let avg_h = if cnt > 0 {
-            (h_sum / (cnt as f64)) as f32
-        } else {
-            20.0
-        };
-        let avg_v = if cnt > 0 {
-            (v_sum / (cnt as f64)) as f32
-        } else {
-            20.0
-        };
+        let avg_h = if cnt > 0 { (h_sum / (cnt as f64)) as f32 } else { 20.0 };
+        let avg_v = if cnt > 0 { (v_sum / (cnt as f64)) as f32 } else { 20.0 };
+        let avg_m = if cnt > 0 { (m_sum / (cnt as f64)) as f32 } else { 24.0 };
 
         let mut b_luma = 0.0f64;
         let mut b_cnt = 0usize;
@@ -402,405 +646,579 @@ impl EdgeField {
             horiz_edge_grad,
             vert_edge_grad,
             blur_bg,
-            horiz_mag_ref: (avg_h * 2.2).max(22.0),
-            vert_mag_ref: (avg_v * 2.2).max(22.0),
+            horiz_mag_ref: (avg_h * 2.1).clamp(20.0, 95.0),
+            vert_mag_ref: (avg_v * 2.1).clamp(20.0, 95.0),
             border_luma: if b_cnt > 0 {
                 (b_luma / (b_cnt as f64)) as f32
             } else {
                 128.0
             },
+            sm_r,
+            sm_g,
+            sm_b,
+            norm_y,
+            grad_x,
+            grad_y,
+            grad_mag_ref: (avg_m * 2.0).clamp(24.0, 110.0),
+            paper_rgb,
+            side_border_rgb,
+            paper_border_dist,
         }
     }
 
-    fn compute_page_polarity(&self) -> f32 {
-        let probes = [
-            (0.40, 0.60, 0.40, 0.60),
-            (0.18, 0.38, 0.35, 0.65),
-            (0.62, 0.82, 0.35, 0.65),
-            (0.35, 0.65, 0.18, 0.38),
-            (0.35, 0.65, 0.62, 0.82),
-        ];
-        let mut best_pol = 0.0f32;
-        let mut max_abs = 0.0f32;
-        for (x0f, x1f, y0f, y1f) in probes {
-            let x0 = ((self.w as f32) * x0f).round() as usize;
-            let x1 = (((self.w as f32) * x1f).round() as usize).min(self.w);
-            let y0 = ((self.h as f32) * y0f).round() as usize;
-            let y1 = (((self.h as f32) * y1f).round() as usize).min(self.h);
-            let mut sum = 0u64;
-            let mut cnt = 0usize;
-            for yy in y0..y1 {
-                for xx in x0..x1 {
-                    sum += self.gray[yy * self.w + xx] as u64;
-                    cnt += 1;
-                }
-            }
-            if cnt > 0 {
-                let pol = (sum as f32) / (cnt as f32) - self.border_luma;
-                if pol.abs() > max_abs {
-                    max_abs = pol.abs();
-                    best_pol = pol;
-                }
-            }
+    #[inline]
+    fn sample_rgb_clamped(&self, fx: f32, fy: f32) -> ([f32; 3], f32) {
+        let x = (fx.round() as isize).clamp(0, (self.w as isize) - 1) as usize;
+        let y = (fy.round() as isize).clamp(0, (self.h as isize) - 1) as usize;
+        let idx = y * self.w + x;
+        ([self.sm_r[idx], self.sm_g[idx], self.sm_b[idx]], self.norm_y[idx])
+    }
+
+    #[inline]
+    fn sample_macro_patch(&self, sx: f32, sy: f32, dx: f32, dy: f32) -> ([f32; 3], f32) {
+        let mut r = 0.0f32;
+        let mut g = 0.0f32;
+        let mut b = 0.0f32;
+        let mut ny = 0.0f32;
+        let offsets = [5.0f32, 9.0, 13.0];
+        for &d in &offsets {
+            let (rgb, l) = self.sample_rgb_clamped(sx + dx * d, sy + dy * d);
+            r += rgb[0];
+            g += rgb[1];
+            b += rgb[2];
+            ny += l;
         }
-        best_pol
+        let inv = 1.0 / (offsets.len() as f32);
+        ([r * inv, g * inv, b * inv], ny * inv)
     }
 }
 
-fn run_directional_inward_scan(
-    f: &EdgeField,
-    min_grad_fraction: f32,
-    rng: &mut Mulberry32,
-) -> Option<[Pt2; 4]> {
-    let w = f.w;
-    let h = f.h;
-    if w < 24 || h < 24 {
+fn morph_dilate_3x3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut dst = src.to_vec();
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let mut on = 0u8;
+            'outer: for dy in -1isize..=1 {
+                let row = ((y as isize + dy) as usize) * w;
+                for dx in -1isize..=1 {
+                    if src[row + ((x as isize + dx) as usize)] != 0 {
+                        on = 1;
+                        break 'outer;
+                    }
+                }
+            }
+            dst[y * w + x] = on;
+        }
+    }
+    dst
+}
+
+fn morph_erode_3x3(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut dst = vec![0u8; w * h];
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            let mut all = 1u8;
+            'outer: for dy in -1isize..=1 {
+                let row = ((y as isize + dy) as usize) * w;
+                for dx in -1isize..=1 {
+                    if src[row + ((x as isize + dx) as usize)] == 0 {
+                        all = 0;
+                        break 'outer;
+                    }
+                }
+            }
+            dst[y * w + x] = all;
+        }
+    }
+    dst
+}
+
+fn max_area_quad_from_hull(hull: &[Pt2]) -> Option<[Pt2; 4]> {
+    if hull.len() < 4 {
         return None;
     }
-    let top_t = (f.horiz_mag_ref * min_grad_fraction).max(12.0);
-    let left_t = (f.vert_mag_ref * min_grad_fraction).max(12.0);
-    let pol = f.compute_page_polarity();
-
-    let pad_x = (((w as f32) * 0.02).round() as usize).max(4);
-    let pad_y = (((h as f32) * 0.02).round() as usize).max(4);
-
-    let check_into = |step_diff: f32, mag: f32, thresh: f32| -> bool {
-        if pol > 8.0 {
-            step_diff >= 7.0 || (mag >= thresh && step_diff >= 3.0)
-        } else if pol < -8.0 {
-            step_diff <= -7.0 || (mag >= thresh && step_diff <= -3.0)
-        } else {
-            step_diff.abs() >= 7.0 || mag >= thresh
-        }
-    };
-
-    let mut top_pts = Vec::new();
-    let max_top_y = (((h as f32) * 0.55).round() as usize).min(h - pad_y - 2);
-    for x in (pad_x..(w - pad_x)).step_by(2) {
-        let mut best_y: Option<usize> = None;
-        let mut best_score = 0.0f32;
-        for y in (pad_y + 4)..max_top_y {
-            let idx = y * w + x;
-            let mag = f.horiz_edge_grad[idx];
-            if mag < (top_t * 0.35).max(10.0) {
-                continue;
+    let step = (hull.len() / 28).max(1);
+    let pts: Vec<Pt2> = hull.iter().copied().step_by(step).collect();
+    let m = pts.len();
+    if m < 4 {
+        return None;
+    }
+    let mut best_area = 0.0f32;
+    let mut best = [pts[0], pts[1], pts[2], pts[3]];
+    for i in 0..m {
+        for j in (i + 1)..m {
+            for k in (j + 1)..m {
+                for l in (k + 1)..m {
+                    let cand = [pts[i], pts[j], pts[k], pts[l]];
+                    let a = polygon_area(&cand);
+                    if a > best_area {
+                        best_area = a;
+                        best = cand;
+                    }
+                }
             }
-            if mag < f.horiz_edge_grad[(y - 1) * w + x] || mag < f.horiz_edge_grad[(y + 1) * w + x]
-            {
-                continue;
-            }
-            let out_l = (2..=5usize)
-                .filter_map(|k| y.checked_sub(k).filter(|&ny| ny >= pad_y))
-                .map(|ny| f.gray[ny * w + x] as f32)
-                .fold((0.0f32, 0usize), |(s, c), v| (s + v, c + 1));
-            let in_l = (2..=5usize)
-                .map(|k| y + k)
-                .filter(|&ny| ny < h - pad_y)
-                .map(|ny| f.gray[ny * w + x] as f32)
-                .fold((0.0f32, 0usize), |(s, c), v| (s + v, c + 1));
-            let step = (if in_l.1 > 0 { in_l.0 / (in_l.1 as f32) } else { f.gray[idx] as f32 })
-                - (if out_l.1 > 0 { out_l.0 / (out_l.1 as f32) } else { f.gray[idx] as f32 });
-            if !check_into(step, mag, top_t) {
-                continue;
-            }
-            let score = mag * (1.0 + (step.abs() / 14.0).min(2.5));
-            if score > best_score {
-                best_score = score;
-                best_y = Some(y);
-            }
-        }
-        if let Some(by) = best_y {
-            top_pts.push(Pt2 {
-                x: x as f32,
-                y: by as f32,
-            });
         }
     }
-
-    let mut btm_pts = Vec::new();
-    let min_btm_y = (((h as f32) * 0.45).round() as usize).max(pad_y + 2);
-    for x in (pad_x..(w - pad_x)).step_by(2) {
-        let mut best_y: Option<usize> = None;
-        let mut best_score = 0.0f32;
-        for y in (min_btm_y..(h - pad_y - 4)).rev() {
-            let idx = y * w + x;
-            let mag = f.horiz_edge_grad[idx];
-            if mag < (top_t * 0.35).max(10.0) {
-                continue;
-            }
-            if mag < f.horiz_edge_grad[(y - 1) * w + x] || mag < f.horiz_edge_grad[(y + 1) * w + x]
-            {
-                continue;
-            }
-            let out_l = (2..=5usize)
-                .map(|k| y + k)
-                .filter(|&ny| ny < h - pad_y)
-                .map(|ny| f.gray[ny * w + x] as f32)
-                .fold((0.0f32, 0usize), |(s, c), v| (s + v, c + 1));
-            let in_l = (2..=5usize)
-                .filter_map(|k| y.checked_sub(k).filter(|&ny| ny >= pad_y))
-                .map(|ny| f.gray[ny * w + x] as f32)
-                .fold((0.0f32, 0usize), |(s, c), v| (s + v, c + 1));
-            let step = (if in_l.1 > 0 { in_l.0 / (in_l.1 as f32) } else { f.gray[idx] as f32 })
-                - (if out_l.1 > 0 { out_l.0 / (out_l.1 as f32) } else { f.gray[idx] as f32 });
-            if !check_into(step, mag, top_t) {
-                continue;
-            }
-            let score = mag * (1.0 + (step.abs() / 14.0).min(2.5));
-            if score > best_score {
-                best_score = score;
-                best_y = Some(y);
-            }
-        }
-        if let Some(by) = best_y {
-            btm_pts.push(Pt2 {
-                x: x as f32,
-                y: by as f32,
-            });
-        }
+    if best_area <= 1.0 {
+        return None;
     }
-
-    let mut left_pts = Vec::new();
-    let max_left_x = (((w as f32) * 0.55).round() as usize).min(w - pad_x - 2);
-    for y in (pad_y..(h - pad_y)).step_by(2) {
-        let mut best_x: Option<usize> = None;
-        let mut best_score = 0.0f32;
-        for x in (pad_x + 4)..max_left_x {
-            let idx = y * w + x;
-            let mag = f.vert_edge_grad[idx];
-            if mag < (left_t * 0.35).max(10.0) {
-                continue;
-            }
-            if mag < f.vert_edge_grad[y * w + x - 1] || mag < f.vert_edge_grad[y * w + x + 1] {
-                continue;
-            }
-            let out_l = (2..=5usize)
-                .filter_map(|k| x.checked_sub(k).filter(|&nx| nx >= pad_x))
-                .map(|nx| f.gray[y * w + nx] as f32)
-                .fold((0.0f32, 0usize), |(s, c), v| (s + v, c + 1));
-            let in_l = (2..=5usize)
-                .map(|k| x + k)
-                .filter(|&nx| nx < w - pad_x)
-                .map(|nx| f.gray[y * w + nx] as f32)
-                .fold((0.0f32, 0usize), |(s, c), v| (s + v, c + 1));
-            let step = (if in_l.1 > 0 { in_l.0 / (in_l.1 as f32) } else { f.gray[idx] as f32 })
-                - (if out_l.1 > 0 { out_l.0 / (out_l.1 as f32) } else { f.gray[idx] as f32 });
-            if !check_into(step, mag, left_t) {
-                continue;
-            }
-            let score = mag * (1.0 + (step.abs() / 14.0).min(2.5));
-            if score > best_score {
-                best_score = score;
-                best_x = Some(x);
-            }
-        }
-        if let Some(bx) = best_x {
-            left_pts.push(Pt2 {
-                x: bx as f32,
-                y: y as f32,
-            });
-        }
-    }
-
-    let mut right_pts = Vec::new();
-    let min_right_x = (((w as f32) * 0.45).round() as usize).max(pad_x + 2);
-    for y in (pad_y..(h - pad_y)).step_by(2) {
-        let mut best_x: Option<usize> = None;
-        let mut best_score = 0.0f32;
-        for x in (min_right_x..(w - pad_x - 4)).rev() {
-            let idx = y * w + x;
-            let mag = f.vert_edge_grad[idx];
-            if mag < (left_t * 0.35).max(10.0) {
-                continue;
-            }
-            if mag < f.vert_edge_grad[y * w + x - 1] || mag < f.vert_edge_grad[y * w + x + 1] {
-                continue;
-            }
-            let out_l = (2..=5usize)
-                .map(|k| x + k)
-                .filter(|&nx| nx < w - pad_x)
-                .map(|nx| f.gray[y * w + nx] as f32)
-                .fold((0.0f32, 0usize), |(s, c), v| (s + v, c + 1));
-            let in_l = (2..=5usize)
-                .filter_map(|k| x.checked_sub(k).filter(|&nx| nx >= pad_x))
-                .map(|nx| f.gray[y * w + nx] as f32)
-                .fold((0.0f32, 0usize), |(s, c), v| (s + v, c + 1));
-            let step = (if in_l.1 > 0 { in_l.0 / (in_l.1 as f32) } else { f.gray[idx] as f32 })
-                - (if out_l.1 > 0 { out_l.0 / (out_l.1 as f32) } else { f.gray[idx] as f32 });
-            if !check_into(step, mag, left_t) {
-                continue;
-            }
-            let score = mag * (1.0 + (step.abs() / 14.0).min(2.5));
-            if score > best_score {
-                best_score = score;
-                best_x = Some(x);
-            }
-        }
-        if let Some(bx) = best_x {
-            right_pts.push(Pt2 {
-                x: bx as f32,
-                y: y as f32,
-            });
-        }
-    }
-
-    let top_l = fit_line_ransac(&top_pts, true, 4.5, rng)?;
-    let btm_l = fit_line_ransac(&btm_pts, true, 4.5, rng)?;
-    let left_l = fit_line_ransac(&left_pts, false, 4.5, rng)?;
-    let right_l = fit_line_ransac(&right_pts, false, 4.5, rng)?;
-    quad_from_4_lines(top_l, right_l, btm_l, left_l)
+    Some(order_quad_corners(best))
 }
 
-fn score_quad(q: &[Pt2; 4], f: &EdgeField) -> f32 {
+fn refine_seed_quad_with_contour(
+    seed: [Pt2; 4],
+    contour: &[Pt2],
+    rng: &mut Mulberry32,
+) -> Option<[Pt2; 4]> {
+    let mut fitted: [Option<Line2D>; 4] = [None; 4];
+    for e in 0..4 {
+        let a = seed[e];
+        let b = seed[(e + 1) % 4];
+        let chord = line_from_two_points(a, b)?;
+        let seg_len = (b.x - a.x).hypot(b.y - a.y).max(1.0);
+        let ux = (b.x - a.x) / seg_len;
+        let uy = (b.y - a.y) / seg_len;
+        let near: Vec<Pt2> = contour
+            .iter()
+            .copied()
+            .filter(|p| {
+                let dist = (chord.a * p.x + chord.b * p.y + chord.c).abs();
+                let proj = (p.x - a.x) * ux + (p.y - a.y) * uy;
+                dist <= 7.0 && proj >= -seg_len * 0.08 && proj <= seg_len * 1.08
+            })
+            .collect();
+        fitted[e] = fit_line_ransac_impl(&near, None, 3.5, rng).or(Some(chord));
+    }
+    quad_from_4_lines(fitted[0]?, fitted[1]?, fitted[2]?, fitted[3]?)
+}
+
+/// Candidate Generator A: Paper-substrate segmentation + largest central connected component
+/// + convex-hull / contour RANSAC line fitting (handles rotated, perspective, and shadowed sheets).
+fn generate_segmentation_candidates(f: &EdgeField, rng: &mut Mulberry32) -> Vec<[Pt2; 4]> {
+    let mut out = Vec::new();
+    if f.paper_border_dist < 11.5 {
+        return out;
+    }
+    let cw = f.w / 2;
+    let ch = f.h / 2;
+    if cw < 20 || ch < 20 {
+        return out;
+    }
+
+    let mut mask = vec![0u8; cw * ch];
+    let max_paper_d = (f.paper_border_dist * 0.72).clamp(18.0, 58.0);
+    for cy in 0..ch {
+        let sy = (cy * 2 + 1).min(f.h - 1);
+        for cx in 0..cw {
+            let sx = (cx * 2 + 1).min(f.w - 1);
+            let idx = sy * f.w + sx;
+            let rgb = [f.sm_r[idx], f.sm_g[idx], f.sm_b[idx]];
+            let ny = f.norm_y[idx];
+            let dp = chroma_paper_dist(rgb, ny, f.paper_rgb);
+            let dbg = f
+                .side_border_rgb
+                .iter()
+                .map(|&b| color_dist(rgb, b))
+                .fold(f32::INFINITY, f32::min);
+            if dp <= max_paper_d && dp < dbg * 0.94 {
+                mask[cy * cw + cx] = 1;
+            }
+        }
+    }
+
+    // Morphological close (fills dark ink/headers near page margins) + open (removes thin desk streaks)
+    let closed = morph_erode_3x3(
+        &morph_erode_3x3(&morph_dilate_3x3(&morph_dilate_3x3(&mask, cw, ch), cw, ch), cw, ch),
+        cw,
+        ch,
+    );
+    let cleaned = morph_dilate_3x3(&morph_erode_3x3(&closed, cw, ch), cw, ch);
+
+    let mut labels = vec![0u32; cw * ch];
+    let mut cur_label = 0u32;
+    let mut best_label = 0u32;
+    let mut best_weight = 0.0f32;
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+
+    let cx0 = cw / 4;
+    let cx1 = (cw * 3) / 4;
+    let cy0 = ch / 4;
+    let cy1 = (ch * 3) / 4;
+    let total_cells = (cw * ch) as f32;
+
+    for y in 0..ch {
+        for x in 0..cw {
+            let i = y * cw + x;
+            if cleaned[i] == 0 || labels[i] != 0 {
+                continue;
+            }
+            cur_label += 1;
+            labels[i] = cur_label;
+            queue.push_back((x, y));
+            let mut area = 0usize;
+            let mut central = 0usize;
+            while let Some((px, py)) = queue.pop_front() {
+                area += 1;
+                if (cx0..cx1).contains(&px) && (cy0..cy1).contains(&py) {
+                    central += 1;
+                }
+                for (nx, ny) in [
+                    (px.wrapping_sub(1), py),
+                    (px + 1, py),
+                    (px, py.wrapping_sub(1)),
+                    (px, py + 1),
+                ] {
+                    if nx < cw && ny < ch {
+                        let ni = ny * cw + nx;
+                        if cleaned[ni] != 0 && labels[ni] == 0 {
+                            labels[ni] = cur_label;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+            let area_frac = (area as f32) / total_cells;
+            if !(0.08..=0.985).contains(&area_frac) || central < 16 {
+                continue;
+            }
+            let central_frac = (central as f32) / (((cx1 - cx0) * (cy1 - cy0)).max(1) as f32);
+            let weight = (area as f32) * (0.35 + 0.65 * central_frac);
+            if weight > best_weight {
+                best_weight = weight;
+                best_label = cur_label;
+            }
+        }
+    }
+
+    if best_label == 0 {
+        return out;
+    }
+
+    let mut contour = Vec::new();
+    for y in 0..ch {
+        for x in 0..cw {
+            if labels[y * cw + x] != best_label {
+                continue;
+            }
+            let is_boundary = x == 0
+                || y == 0
+                || x + 1 == cw
+                || y + 1 == ch
+                || labels[y * cw + x - 1] != best_label
+                || labels[y * cw + x + 1] != best_label
+                || labels[(y - 1) * cw + x] != best_label
+                || labels[(y + 1) * cw + x] != best_label;
+            if is_boundary {
+                contour.push(Pt2 {
+                    x: ((x * 2 + 1).min(f.w - 1)) as f32,
+                    y: ((y * 2 + 1).min(f.h - 1)) as f32,
+                });
+            }
+        }
+    }
+
+    let hull = convex_hull(&contour);
+    if hull.len() < 4 {
+        return out;
+    }
+
+    if let Some(seed) = max_area_quad_from_hull(&hull) {
+        if let Some(refined) = refine_seed_quad_with_contour(seed, &contour, rng) {
+            out.push(refined);
+        }
+        if is_convex_quad(&seed) && quad_angles_score(&seed) > 0.0 {
+            out.push(seed);
+        }
+    }
+
+    // Diagonal hull extremum seed
+    let mut tl = hull[0];
+    let mut tr = hull[0];
+    let mut br = hull[0];
+    let mut bl = hull[0];
+    let mut min_s = f32::INFINITY;
+    let mut max_s = f32::NEG_INFINITY;
+    let mut max_d = f32::NEG_INFINITY;
+    let mut min_d = f32::INFINITY;
+    for &p in &hull {
+        let s = p.x + p.y;
+        let d = p.x - p.y;
+        if s < min_s {
+            min_s = s;
+            tl = p;
+        }
+        if s > max_s {
+            max_s = s;
+            br = p;
+        }
+        if d > max_d {
+            max_d = d;
+            tr = p;
+        }
+        if d < min_d {
+            min_d = d;
+            bl = p;
+        }
+    }
+    let diag_seed = order_quad_corners([tl, tr, br, bl]);
+    if is_convex_quad(&diag_seed) && quad_angles_score(&diag_seed) > 0.0 {
+        if let Some(refined) = refine_seed_quad_with_contour(diag_seed, &contour, rng) {
+            out.push(refined);
+        }
+    }
+
+    out
+}
+
+/// Scans inward from side (`0=Top, 1=Right, 2=Bottom, 3=Left`) with macro-step paper validation
+/// and outward-first stopping so internal headers, tables, and text lines are never mistaken for sheet edges.
+fn scan_side_boundary_points(f: &EdgeField, side: usize, min_grad_fraction: f32) -> Vec<Pt2> {
+    let w = f.w;
+    let h = f.h;
+    let pad_x = (((w as f32) * 0.015).round() as usize).max(3);
+    let pad_y = (((h as f32) * 0.015).round() as usize).max(3);
+    let is_horiz = side == 0 || side == 2;
+    let mag_ref = if is_horiz {
+        f.horiz_mag_ref
+    } else {
+        f.vert_mag_ref
+    };
+    let min_mag = (mag_ref * min_grad_fraction * 0.45).max(11.0);
+    let strong_mag = (mag_ref * min_grad_fraction).max(18.0);
+    let min_macro_step = if f.paper_border_dist >= 22.0 {
+        9.5
+    } else {
+        11.5
+    };
+
+    let (in_dx, in_dy) = match side {
+        0 => (0.0f32, 1.0f32),
+        1 => (-1.0f32, 0.0f32),
+        2 => (0.0f32, -1.0f32),
+        _ => (1.0f32, 0.0f32),
+    };
+
+    let mut pts = Vec::new();
+    let outer_count = if is_horiz { w } else { h };
+    let outer_pad = if is_horiz { pad_x } else { pad_y };
+    let inner_dim = if is_horiz { h } else { w };
+    let inner_pad = if is_horiz { pad_y } else { pad_x };
+    let max_depth = (((inner_dim as f32) * 0.46).round() as usize)
+        .min(inner_dim.saturating_sub(inner_pad + 5));
+
+    if outer_pad + 4 >= outer_count.saturating_sub(outer_pad) || inner_pad + 4 >= max_depth {
+        return pts;
+    }
+
+    for u in (outer_pad..(outer_count - outer_pad)).step_by(2) {
+        let mut best_pos: Option<(usize, usize)> = None;
+        let mut best_score = 0.0f32;
+        let mut stop_depth: Option<usize> = None;
+
+        for d in (inner_pad + 2)..max_depth {
+            if let Some(limit) = stop_depth {
+                if d > limit {
+                    break;
+                }
+            }
+            let (x, y) = match side {
+                0 => (u, d),
+                1 => (w - 1 - d, u),
+                2 => (u, h - 1 - d),
+                _ => (d, u),
+            };
+            let idx = y * w + x;
+            let mag = if is_horiz {
+                let m = f.horiz_edge_grad[idx];
+                if m < f.horiz_edge_grad[(y - 1) * w + x] || m < f.horiz_edge_grad[(y + 1) * w + x]
+                {
+                    continue;
+                }
+                m
+            } else {
+                let m = f.vert_edge_grad[idx];
+                if m < f.vert_edge_grad[y * w + x - 1] || m < f.vert_edge_grad[y * w + x + 1] {
+                    continue;
+                }
+                m
+            };
+            if mag < min_mag {
+                continue;
+            }
+
+            let sx = x as f32;
+            let sy = y as f32;
+            let (out_rgb, out_ny) = f.sample_macro_patch(sx, sy, -in_dx, -in_dy);
+            let (in_rgb, in_ny) = f.sample_macro_patch(sx, sy, in_dx, in_dy);
+            let macro_step = color_dist(in_rgb, out_rgb);
+            if macro_step < min_macro_step {
+                continue;
+            }
+
+            let out_paper = chroma_paper_dist(out_rgb, out_ny, f.paper_rgb);
+            let in_paper = chroma_paper_dist(in_rgb, in_ny, f.paper_rgb);
+
+            // Reject internal dark ink/lines sitting on uniform paper substrate
+            if out_paper < 19.0 && in_paper < 19.0 && f.paper_border_dist >= 15.0 {
+                continue;
+            }
+            // Require transition moving closer to paper substrate (unless background contrast is ambiguous)
+            if f.paper_border_dist >= 15.0 && in_paper > out_paper + 4.5 {
+                continue;
+            }
+            if macro_step < 14.0 && mag < strong_mag {
+                continue;
+            }
+
+            let depth_frac = (d as f32) / (max_depth.max(1) as f32);
+            let paper_gain = ((out_paper - in_paper).max(0.0) / 18.0).min(1.6);
+            let outward_weight = 1.0 / (1.0 + 0.75 * depth_frac);
+            let score =
+                mag * (1.0 + (macro_step / 16.0).min(2.4) + 0.45 * paper_gain) * outward_weight;
+
+            if score > best_score {
+                best_score = score;
+                best_pos = Some((x, y));
+            }
+
+            // Once we enter confirmed paper substrate across a crisp boundary, only allow a narrow
+            // 12px window deeper (e.g. inner edge of a notebook bezel) and never scan into page text.
+            if stop_depth.is_none() && macro_step >= 20.0 && mag >= strong_mag && in_paper <= 22.0 {
+                stop_depth = Some(d + 12);
+            }
+        }
+
+        if let Some((bx, by)) = best_pos {
+            pts.push(Pt2 {
+                x: bx as f32,
+                y: by as f32,
+            });
+        }
+    }
+
+    pts
+}
+
+fn extract_side_lines(
+    f: &EdgeField,
+    pts: &[Pt2],
+    side: usize,
+    rng: &mut Mulberry32,
+) -> Vec<Line2D> {
+    let is_horiz = side == 0 || side == 2;
+    let mut lines = Vec::new();
+    if let Some(l1) = fit_line_ransac_impl(pts, Some(is_horiz), 4.0, rng) {
+        lines.push(l1);
+        let outliers: Vec<Pt2> = pts
+            .iter()
+            .copied()
+            .filter(|p| (l1.a * p.x + l1.b * p.y + l1.c).abs() > 8.5)
+            .collect();
+        if outliers.len() >= 12 {
+            if let Some(l2) = fit_line_ransac_impl(&outliers, Some(is_horiz), 4.0, rng) {
+                lines.push(l2);
+            }
+        }
+    }
+
+    // Partial-capture support: if a sheet edge extends cleanly off one side of the camera frame,
+    // allow that exact frame edge as a fallback candidate line when that border matches paper color.
+    let side_matches_paper =
+        color_dist(f.side_border_rgb[side], f.paper_rgb) < 18.0 && f.paper_border_dist >= 16.0;
+    if (lines.is_empty() || pts.len() < 12) && side_matches_paper {
+        let wf = (f.w - 1) as f32;
+        let hf = (f.h - 1) as f32;
+        let border_line = match side {
+            0 => Line2D {
+                a: 0.0,
+                b: 1.0,
+                c: -0.5,
+            },
+            1 => Line2D {
+                a: 1.0,
+                b: 0.0,
+                c: -(wf - 0.5),
+            },
+            2 => Line2D {
+                a: 0.0,
+                b: 1.0,
+                c: -(hf - 0.5),
+            },
+            _ => Line2D {
+                a: 1.0,
+                b: 0.0,
+                c: -0.5,
+            },
+        };
+        lines.push(border_line);
+    }
+
+    lines
+}
+
+/// Candidate Generator B: Multi-threshold macro-step inward ray scan + 2-line RANSAC peeling.
+fn generate_inward_ransac_candidates(f: &EdgeField, rng: &mut Mulberry32) -> Vec<[Pt2; 4]> {
+    let mut out = Vec::new();
+    for frac in [0.55f32, 0.34, 0.20] {
+        let top_pts = scan_side_boundary_points(f, 0, frac);
+        let right_pts = scan_side_boundary_points(f, 1, frac);
+        let btm_pts = scan_side_boundary_points(f, 2, frac);
+        let left_pts = scan_side_boundary_points(f, 3, frac);
+
+        let top_lines = extract_side_lines(f, &top_pts, 0, rng);
+        let right_lines = extract_side_lines(f, &right_pts, 1, rng);
+        let btm_lines = extract_side_lines(f, &btm_pts, 2, rng);
+        let left_lines = extract_side_lines(f, &left_pts, 3, rng);
+
+        for &tl in &top_lines {
+            for &rl in &right_lines {
+                for &bl in &btm_lines {
+                    for &ll in &left_lines {
+                        if let Some(q) = quad_from_4_lines(tl, rl, bl, ll) {
+                            out.push(q);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn edge_lies_on_frame_border(p1: Pt2, p2: Pt2, w: f32, h: f32) -> Option<usize> {
+    let tx = w * 0.022;
+    let ty = h * 0.022;
+    if p1.y <= ty && p2.y <= ty {
+        Some(0)
+    } else if p1.x >= w - tx && p2.x >= w - tx {
+        Some(1)
+    } else if p1.y >= h - ty && p2.y >= h - ty {
+        Some(2)
+    } else if p1.x <= tx && p2.x <= tx {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Evaluates physical boundary support, macro outer-vs-inner step consistency, and strict geometric sanity.
+/// Returns `None` if ANY interior edge slices across uniform paper/text or lacks real edge support.
+fn evaluate_quad_candidate(q: &[Pt2; 4], f: &EdgeField) -> Option<(ScanQuad, f32)> {
     let wf = f.w as f32;
     let hf = f.h as f32;
     for p in q {
-        if p.x < -wf * 0.05 || p.x > wf * 1.05 || p.y < -hf * 0.05 || p.y > hf * 1.05 {
-            return 0.0;
-        }
-    }
-    let area = polygon_area(q);
-    let area_ratio = area / (wf * hf).max(1.0);
-    if !(0.05..=0.995).contains(&area_ratio) {
-        return 0.0;
-    }
-    let ang_score = quad_angles_score(q);
-    if ang_score <= 0.0 {
-        return 0.0;
-    }
-
-    let mut edge_support = 0.0f32;
-    let samples = 32usize;
-    for e in 0..4 {
-        let p1 = q[e];
-        let p2 = q[(e + 1) % 4];
-        let is_h = (p2.x - p1.x).abs() >= (p2.y - p1.y).abs();
-        let field = if is_h {
-            &f.horiz_edge_grad
-        } else {
-            &f.vert_edge_grad
-        };
-        let mag_ref = if is_h { f.horiz_mag_ref } else { f.vert_mag_ref };
-        let mut hits = 0.0f32;
-        for s in 1..=samples {
-            let t = (s as f32) / ((samples + 1) as f32);
-            let sx = ((p1.x + (p2.x - p1.x) * t).round() as isize).clamp(1, (f.w as isize) - 2)
-                as usize;
-            let sy = ((p1.y + (p2.y - p1.y) * t).round() as isize).clamp(1, (f.h as isize) - 2)
-                as usize;
-            let mut local_max = 0.0f32;
-            for dy in -2isize..=2 {
-                for dx in -2isize..=2 {
-                    let nx = ((sx as isize) + dx).clamp(0, (f.w as isize) - 1) as usize;
-                    let ny = ((sy as isize) + dy).clamp(0, (f.h as isize) - 1) as usize;
-                    local_max = local_max.max(field[ny * f.w + nx]);
-                }
-            }
-            hits += (local_max / mag_ref.max(12.0)).min(1.25);
-        }
-        edge_support += hits / (samples as f32);
-    }
-    let edge_norm = edge_support * 0.25;
-    edge_norm * 0.72 + ang_score * 0.16 + area_ratio.sqrt() * 0.12
-}
-
-/// Detects the primary document quadrilateral (and optional 2-page spread split)
-/// from an RGBA pixel buffer in 100% pure Rust.
-pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocumentSpread {
-    let fallback = ScanQuad {
-        tl: Pt2 { x: 0.015, y: 0.015 },
-        tr: Pt2 { x: 0.985, y: 0.015 },
-        br: Pt2 { x: 0.985, y: 0.985 },
-        bl: Pt2 { x: 0.015, y: 0.985 },
-    };
-    if w < 24 || h < 24 || rgba.len() < w * h * 4 {
-        return DetectedDocumentSpread {
-            full_quad: fallback,
-            is_two_page: false,
-            side_a_quad: None,
-            side_b_quad: None,
-        };
-    }
-
-    let field = EdgeField::from_rgba(rgba, w, h);
-    let mut rng = Mulberry32::new();
-    let mut best_q: Option<([Pt2; 4], f32)> = None;
-
-    for frac in [0.55f32, 0.35, 0.20] {
-        if let Some(q) = run_directional_inward_scan(&field, frac, &mut rng) {
-            let s = score_quad(&q, &field);
-            if best_q.map(|(_, bs)| s > bs).unwrap_or(true) && s > 0.08 {
-                best_q = Some((q, s));
-            }
+        if !p.x.is_finite()
+            || !p.y.is_finite()
+            || p.x < -wf * 0.025
+            || p.x > wf * 1.025
+            || p.y < -hf * 0.025
+            || p.y > hf * 1.025
+        {
+            return None;
         }
     }
 
-    // Local background contrast hull fallback when inward RANSAC finds no valid quad
-    if best_q.is_none() {
-        let mut fg_pts = Vec::new();
-        for y in (2..h - 2).step_by(2) {
-            for x in (2..w - 2).step_by(2) {
-                let idx = y * w + x;
-                if ((field.gray[idx] as f32) - field.border_luma).abs() > 14.0
-                    || (field.gray[idx] as f32) - field.blur_bg[idx] > 6.0
-                {
-                    fg_pts.push(Pt2 {
-                        x: x as f32,
-                        y: y as f32,
-                    });
-                }
-            }
-        }
-        let hull = convex_hull(&fg_pts);
-        if hull.len() >= 4 {
-            let mut min_uv = f32::INFINITY;
-            let mut max_uv = f32::NEG_INFINITY;
-            let mut min_umv = f32::INFINITY;
-            let mut max_umv = f32::NEG_INFINITY;
-            let mut tl = hull[0];
-            let mut br = hull[0];
-            let mut tr = hull[0];
-            let mut bl = hull[0];
-            for &p in &hull {
-                let s = p.x + p.y;
-                let d = p.x - p.y;
-                if s < min_uv {
-                    min_uv = s;
-                    tl = p;
-                }
-                if s > max_uv {
-                    max_uv = s;
-                    br = p;
-                }
-                if d > max_umv {
-                    max_umv = d;
-                    tr = p;
-                }
-                if d < min_umv {
-                    min_umv = d;
-                    bl = p;
-                }
-            }
-            let q = order_quad_corners([tl, tr, br, bl]);
-            let s = score_quad(&q, &field);
-            if s > 0.10 {
-                best_q = Some((q, s));
-            }
-        }
-    }
-
-    let Some((q, score)) = best_q else {
-        return DetectedDocumentSpread {
-            full_quad: fallback,
-            is_two_page: false,
-            side_a_quad: None,
-            side_b_quad: None,
-        };
-    };
-
-    let wf = w as f32;
-    let hf = h as f32;
-    let full_quad = ScanQuad {
+    let norm_quad = ScanQuad {
         tl: Pt2 {
             x: (q[0].x / wf).clamp(0.0, 1.0),
             y: (q[0].y / hf).clamp(0.0, 1.0),
@@ -818,14 +1236,315 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
             y: (q[3].y / hf).clamp(0.0, 1.0),
         },
     };
+    if !is_sane_auto_quad(&norm_quad) {
+        return None;
+    }
 
-    let qw = ((q[1].x - q[0].x).hypot(q[1].y - q[0].y)
-        + (q[2].x - q[3].x).hypot(q[2].y - q[3].y))
+    let clamped_px = [
+        Pt2 {
+            x: norm_quad.tl.x * wf,
+            y: norm_quad.tl.y * hf,
+        },
+        Pt2 {
+            x: norm_quad.tr.x * wf,
+            y: norm_quad.tr.y * hf,
+        },
+        Pt2 {
+            x: norm_quad.br.x * wf,
+            y: norm_quad.br.y * hf,
+        },
+        Pt2 {
+            x: norm_quad.bl.x * wf,
+            y: norm_quad.bl.y * hf,
+        },
+    ];
+    let cx = (clamped_px[0].x + clamped_px[1].x + clamped_px[2].x + clamped_px[3].x) * 0.25;
+    let cy = (clamped_px[0].y + clamped_px[1].y + clamped_px[2].y + clamped_px[3].y) * 0.25;
+
+    let mut interior_edges = 0usize;
+    let mut cov_sum = 0.0f32;
+    let mut strength_sum = 0.0f32;
+    let samples = 36usize;
+    let min_grad = (f.grad_mag_ref * 0.28).max(12.0);
+    let strong_grad = (f.grad_mag_ref * 0.62).max(24.0);
+
+    for e in 0..4 {
+        let p1 = clamped_px[e];
+        let p2 = clamped_px[(e + 1) % 4];
+        if let Some(border_side) = edge_lies_on_frame_border(p1, p2, wf, hf) {
+            // An uncropped border side is valid only if that frame border is already paper-colored
+            if f.paper_border_dist >= 20.0
+                && color_dist(f.side_border_rgb[border_side], f.paper_rgb) > 26.0
+            {
+                return None;
+            }
+            continue;
+        }
+
+        interior_edges += 1;
+        let dx = p2.x - p1.x;
+        let dy = p2.y - p1.y;
+        let seg_len = dx.hypot(dy).max(1.0);
+        let ux = dx / seg_len;
+        let uy = dy / seg_len;
+        let mut nx = -uy;
+        let mut ny = ux;
+        let mx = (p1.x + p2.x) * 0.5;
+        let my = (p1.y + p2.y) * 0.5;
+        // Ensure `(nx, ny)` points outward from the quad centroid
+        if (mx - cx) * nx + (my - cy) * ny < 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+
+        let mut supported = 0usize;
+        let mut slices_paper = 0usize;
+        let mut edge_energy = 0.0f32;
+
+        for s in 0..samples {
+            let t = 0.07 + 0.86 * ((s as f32) / ((samples - 1) as f32));
+            let sx = p1.x + dx * t;
+            let sy = p1.y + dy * t;
+
+            let mut peak_g = 0.0f32;
+            for k in -2isize..=2 {
+                let px = ((sx + nx * (k as f32)).round() as isize).clamp(1, (f.w as isize) - 2)
+                    as usize;
+                let py = ((sy + ny * (k as f32)).round() as isize).clamp(1, (f.h as isize) - 2)
+                    as usize;
+                let idx = py * f.w + px;
+                let g_norm = (f.grad_x[idx] * nx + f.grad_y[idx] * ny).abs();
+                peak_g = peak_g.max(g_norm);
+            }
+
+            let (out_rgb, out_ny) = f.sample_macro_patch(sx, sy, nx, ny);
+            let (in_rgb, in_ny) = f.sample_macro_patch(sx, sy, -nx, -ny);
+            let step_c = color_dist(in_rgb, out_rgb);
+            let out_p = chroma_paper_dist(out_rgb, out_ny, f.paper_rgb);
+            let in_p = chroma_paper_dist(in_rgb, in_ny, f.paper_rgb);
+
+            if out_p < 16.5 && in_p < 16.5 && step_c < 11.0 {
+                slices_paper += 1;
+                continue;
+            }
+
+            let dir_ok = f.paper_border_dist < 14.0 || in_p <= out_p + 5.0;
+            if dir_ok && peak_g >= min_grad && (step_c >= 9.5 || (peak_g >= strong_grad && step_c >= 6.5))
+            {
+                supported += 1;
+                let step_bonus = (step_c / 24.0).min(1.4);
+                let g_bonus = (peak_g / f.grad_mag_ref.max(18.0)).min(1.4);
+                edge_energy += 0.55 * g_bonus + 0.45 * step_bonus;
+            }
+        }
+
+        let cov = (supported as f32) / (samples as f32);
+        let slice_ratio = (slices_paper as f32) / (samples as f32);
+        if cov < 0.38 || slice_ratio > 0.42 {
+            return None;
+        }
+        cov_sum += cov;
+        strength_sum += edge_energy / (samples as f32);
+    }
+
+    if interior_edges == 0 {
+        return None;
+    }
+
+    let mean_cov = cov_sum / (interior_edges as f32);
+    let mean_strength = strength_sum / (interior_edges as f32);
+    if mean_cov < 0.52 {
+        return None;
+    }
+
+    let area_ratio = polygon_area(&clamped_px) / (wf * hf).max(1.0);
+    let ang_score = quad_angles_score(&clamped_px);
+    let total_score =
+        mean_cov * 0.44 + mean_strength * 0.34 + ang_score * 0.12 + area_ratio.sqrt() * 0.10;
+
+    if total_score < 0.48 {
+        return None;
+    }
+    Some((norm_quad, total_score))
+}
+
+/// Snaps each interior edge of a validated quad within `±3 px` normal / `±1.5°` tilt onto the
+/// sharpest macro-supported gradient ridge so corners align tightly with the physical sheet edge.
+fn refine_quad_to_ridges(q: &ScanQuad, f: &EdgeField) -> Option<ScanQuad> {
+    let wf = f.w as f32;
+    let hf = f.h as f32;
+    let pts = [
+        Pt2 {
+            x: q.tl.x * wf,
+            y: q.tl.y * hf,
+        },
+        Pt2 {
+            x: q.tr.x * wf,
+            y: q.tr.y * hf,
+        },
+        Pt2 {
+            x: q.br.x * wf,
+            y: q.br.y * hf,
+        },
+        Pt2 {
+            x: q.bl.x * wf,
+            y: q.bl.y * hf,
+        },
+    ];
+    let cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25;
+    let cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25;
+
+    let mut refined_lines: [Line2D; 4] = [Line2D {
+        a: 0.0,
+        b: 1.0,
+        c: 0.0,
+    }; 4];
+
+    for e in 0..4 {
+        let p1 = pts[e];
+        let p2 = pts[(e + 1) % 4];
+        let base_line = line_from_two_points(p1, p2)?;
+        if edge_lies_on_frame_border(p1, p2, wf, hf).is_some() {
+            refined_lines[e] = base_line;
+            continue;
+        }
+        let dx = p2.x - p1.x;
+        let dy = p2.y - p1.y;
+        let len = dx.hypot(dy).max(1.0);
+        let mx = (p1.x + p2.x) * 0.5;
+        let my = (p1.y + p2.y) * 0.5;
+
+        let mut best_line = base_line;
+        let mut best_resp = -1.0f32;
+
+        for deg in [-1.5f32, -0.75, 0.0, 0.75, 1.5] {
+            let rad = deg.to_radians();
+            let ux = (dx * rad.cos() - dy * rad.sin()) / len;
+            let uy = (dx * rad.sin() + dy * rad.cos()) / len;
+            let mut nx = -uy;
+            let mut ny = ux;
+            if (mx - cx) * nx + (my - cy) * ny < 0.0 {
+                nx = -nx;
+                ny = -ny;
+            }
+            for off_i in -3i32..=3 {
+                let off = off_i as f32;
+                let cmx = mx + nx * off;
+                let cmy = my + ny * off;
+                let mut resp = 0.0f32;
+                for s in 0..24 {
+                    let u_pos = (-0.42 + 0.84 * ((s as f32) / 23.0)) * len;
+                    let sx = cmx + ux * u_pos;
+                    let sy = cmy + uy * u_pos;
+                    let px = (sx.round() as isize).clamp(1, (f.w as isize) - 2) as usize;
+                    let py = (sy.round() as isize).clamp(1, (f.h as isize) - 2) as usize;
+                    let idx = py * f.w + px;
+                    let g = (f.grad_x[idx] * nx + f.grad_y[idx] * ny).abs();
+                    let (out_rgb, _) = f.sample_macro_patch(sx, sy, nx, ny);
+                    let (in_rgb, _) = f.sample_macro_patch(sx, sy, -nx, -ny);
+                    let step = color_dist(in_rgb, out_rgb);
+                    resp += g.min(140.0) * (0.4 + 0.6 * (step / 20.0).min(1.5));
+                }
+                let penalty = 1.0 + 0.015 * off * off + 0.02 * deg * deg;
+                let score = resp / penalty;
+                if score > best_resp {
+                    best_resp = score;
+                    let la = -uy;
+                    let lb = ux;
+                    let lc = -(la * cmx + lb * cmy);
+                    best_line = Line2D {
+                        a: la,
+                        b: lb,
+                        c: lc,
+                    };
+                }
+            }
+        }
+        refined_lines[e] = best_line;
+    }
+
+    let rq = quad_from_4_lines(
+        refined_lines[0],
+        refined_lines[1],
+        refined_lines[2],
+        refined_lines[3],
+    )?;
+    let (snapped, _) = evaluate_quad_candidate(&rq, f)?;
+    Some(snapped)
+}
+
+fn is_effectively_full_frame(q: &ScanQuad) -> bool {
+    let corners_near = q.tl.x <= 0.025
+        && q.tl.y <= 0.025
+        && q.tr.x >= 0.975
+        && q.tr.y <= 0.025
+        && q.br.x >= 0.975
+        && q.br.y >= 0.975
+        && q.bl.x <= 0.025
+        && q.bl.y >= 0.975;
+    if corners_near {
+        return true;
+    }
+    let area = polygon_area(&[q.tl, q.tr, q.br, q.bl]);
+    area >= 0.968
+}
+
+/// Detects the primary document quadrilateral (and optional 2-page spread split)
+/// from an RGBA pixel buffer in 100% pure Rust, safely falling back to `FULL_IMAGE_QUAD`
+/// (`confident = false`) whenever clear document edges are absent.
+pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocumentSpread {
+    let fallback_spread = DetectedDocumentSpread {
+        full_quad: FULL_IMAGE_QUAD,
+        is_two_page: false,
+        side_a_quad: None,
+        side_b_quad: None,
+        confident: false,
+    };
+    if w < 24 || h < 24 || rgba.len() < w * h * 4 {
+        return fallback_spread;
+    }
+
+    let downsampled = downsample_rgba_max_edge(rgba, w, h, MAX_DETECT_DIM);
+    let (work_rgba, ww, wh) = match &downsampled {
+        Some((buf, nw, nh)) => (buf.as_slice(), *nw, *nh),
+        None => (rgba, w, h),
+    };
+
+    let field = EdgeField::from_rgba(work_rgba, ww, wh);
+    let mut rng = Mulberry32::new();
+
+    let mut candidates = generate_segmentation_candidates(&field, &mut rng);
+    candidates.extend(generate_inward_ransac_candidates(&field, &mut rng));
+
+    let mut best: Option<(ScanQuad, f32)> = None;
+    for cand in &candidates {
+        if let Some((nq, score)) = evaluate_quad_candidate(cand, &field) {
+            if best.map(|(_, bs)| score > bs).unwrap_or(true) {
+                best = Some((nq, score));
+            }
+        }
+    }
+
+    let Some((best_quad, score)) = best else {
+        return fallback_spread;
+    };
+
+    let full_quad = refine_quad_to_ridges(&best_quad, &field).unwrap_or(best_quad);
+    if is_effectively_full_frame(&full_quad) {
+        return fallback_spread;
+    }
+
+    let wf = ww as f32;
+    let hf = wh as f32;
+    let qw = (((full_quad.tr.x - full_quad.tl.x) * wf)
+        .hypot((full_quad.tr.y - full_quad.tl.y) * hf)
+        + ((full_quad.br.x - full_quad.bl.x) * wf).hypot((full_quad.br.y - full_quad.bl.y) * hf))
         * 0.5;
-    let qh = ((q[3].x - q[0].x).hypot(q[3].y - q[0].y)
-        + (q[2].x - q[1].x).hypot(q[2].y - q[1].y))
+    let qh = (((full_quad.bl.x - full_quad.tl.x) * wf)
+        .hypot((full_quad.bl.y - full_quad.tl.y) * hf)
+        + ((full_quad.br.x - full_quad.tr.x) * wf).hypot((full_quad.br.y - full_quad.tr.y) * hf))
         * 0.5;
-    let is_two_page = score >= 0.65 && qw >= qh * 1.25;
+    let is_two_page = score >= 0.68 && qw >= qh * 1.25;
     let (side_a_quad, side_b_quad) = if is_two_page {
         let mid_top = Pt2 {
             x: (full_quad.tl.x + full_quad.tr.x) * 0.5,
@@ -858,6 +1577,7 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
         is_two_page,
         side_a_quad,
         side_b_quad,
+        confident: true,
     }
 }
 
