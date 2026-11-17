@@ -403,17 +403,6 @@ pub fn SettingsModal(
                                 <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;">
                                     <button
                                         type="button"
-                                        class="btn primary btn-sm"
-                                        on:click=move |_| {
-                                            dispatch_window_event("camscanner-auto-orient-active");
-                                            on_close.run(());
-                                        }
-                                    >
-                                        <Icon kind=IconKind::Compass size=14 />
-                                        <span>"Auto-orient active page"</span>
-                                    </button>
-                                    <button
-                                        type="button"
                                         class="btn secondary btn-sm"
                                         on:click=move |_| {
                                             dispatch_window_event("camscanner-auto-orient-all");
