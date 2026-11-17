@@ -29,7 +29,6 @@ use pdf_studio_cv::edge_detector::{detect_document_quad_rgba, prepare_local_edge
 use pdf_studio_cv::eraser::{apply_erase_strokes_rgba, EraseMode, ErasePoint, ScanEraseStroke};
 use pdf_studio_cv::filters::{enhance_rgba_pixels, ScanAdjustments, ScanFilterId};
 use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
-use pdf_studio_export::docx_writer::{build_docx_with_images_bytes, DocxImageBlock};
 use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfImagePage};
 use pdf_studio_export::zip_writer::ZipBuilder;
 use std::collections::HashMap;
@@ -43,7 +42,6 @@ pub enum ScanExportFormat {
     Pdf,
     Jpg,
     Png,
-    Docx,
 }
 
 impl ScanExportFormat {
@@ -52,7 +50,6 @@ impl ScanExportFormat {
             Self::Pdf => "pdf",
             Self::Jpg => "jpg",
             Self::Png => "png",
-            Self::Docx => "docx",
         }
     }
 
@@ -61,7 +58,6 @@ impl ScanExportFormat {
             Self::Pdf => "PDF",
             Self::Jpg => "JPG",
             Self::Png => "PNG",
-            Self::Docx => "DOCX",
         }
     }
 }
@@ -3515,28 +3511,6 @@ pub fn CamScanner(
                             let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
                             Ok((pdf_bytes, "application/pdf", format!("{stem}.pdf")))
                         }
-                        ScanExportFormat::Docx => {
-                            let total_len = rendered_rgba.len();
-                            let mut blocks = Vec::with_capacity(total_len);
-                            for (idx, (rgba, w, h)) in rendered_rgba.iter().enumerate() {
-                                let jpg = encode_rgba_jpeg(rgba, *w, *h, jpeg_q)?;
-                                blocks.push(DocxImageBlock {
-                                    heading: Some(format!("Page {}", idx + 1)),
-                                    caption: None,
-                                    jpeg_bytes: jpg,
-                                    width_px: *w,
-                                    height_px: *h,
-                                    page_break_after: idx + 1 < total_len,
-                                });
-                            }
-                            let docx_bytes =
-                                build_docx_with_images_bytes(&doc_name.get_untracked(), &blocks);
-                            Ok((
-                                docx_bytes,
-                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                                format!("{stem}.docx"),
-                            ))
-                        }
                         ScanExportFormat::Jpg | ScanExportFormat::Png => {
                             let is_png = fmt == ScanExportFormat::Png;
                             let ext = fmt.ext();
@@ -3619,75 +3593,7 @@ pub fn CamScanner(
         });
     };
 
-    let export_active_single = move |as_pdf: bool| {
-        let Some(cur) = active_page.get_untracked() else {
-            return;
-        };
-        if busy.get_untracked().is_some() {
-            return;
-        }
-        let page_num = active_page_index.get_untracked() + 1;
-        let st = settings.get_untracked();
-        let comp = compression.get_untracked();
-        let jpeg_q = comp
-            .map(|c| c.quality)
-            .unwrap_or_else(|| base_jpeg_quality(&st));
-        let page_size = st.scan_page_size.unwrap_or(ScanPageSize::Fit);
-        let margin_pt = margin_points(st.scan_margin.unwrap_or(ScanMargin::None));
-        let stem = safe_file_name(&doc_name.get_untracked());
-        match render_scan_page_rgba(&cur, false, 0) {
-            Ok((raw_rgba, _, rw, rh)) => {
-                let (rgba, w, h) = if let Some(c) = comp {
-                    let sc = effective_scale(&c, rw.max(rh));
-                    resize_rgba_smooth(&raw_rgba, rw, rh, sc)
-                } else {
-                    (raw_rgba, rw, rh)
-                };
-                if as_pdf {
-                    let img_w_pt = ((w as f32) * 0.75).max(20.0);
-                    let img_h_pt = ((h as f32) * 0.75).max(20.0);
-                    let (page_w, page_h) = match page_size {
-                        ScanPageSize::Fit => (img_w_pt + margin_pt * 2.0, img_h_pt + margin_pt * 2.0),
-                        ScanPageSize::A4 | ScanPageSize::Letter => {
-                            let (bw, bh) = if page_size == ScanPageSize::A4 {
-                                (595.28f32, 841.89f32)
-                            } else {
-                                (612.0f32, 792.0f32)
-                            };
-                            if img_w_pt > img_h_pt {
-                                (bh, bw)
-                            } else {
-                                (bw, bh)
-                            }
-                        }
-                    };
-                    match PdfImagePage::from_rgba_fitted(
-                        &rgba, w, h, page_w, page_h, margin_pt, jpeg_q,
-                    ) {
-                        Ok(pdf_p) => {
-                            let bytes = build_pdf_from_pages(&[pdf_p], &[]);
-                            let fname = format!("{stem}_page_{page_num:03}.pdf");
-                            let _ = download_bytes(&bytes, "application/pdf", &fname);
-                            toast.success(format!("Exported page {page_num} as PDF."));
-                        }
-                        Err(e) => toast.error(format!("PDF export failed: {e}")),
-                    }
-                } else {
-                    match encode_rgba_jpeg(&rgba, w, h, jpeg_q) {
-                        Ok(bytes) => {
-                            let fname = format!("{stem}_page_{page_num:03}.jpg");
-                            let _ = download_bytes(&bytes, "image/jpeg", &fname);
-                            toast.success(format!("Exported page {page_num} as JPG."));
-                        }
-                        Err(e) => toast.error(format!("JPG export failed: {e}")),
-                    }
-                }
-            }
-            Err(e) => toast.error(format!("Render failed: {e}")),
-        }
-    };
-
-    let can_web_share = Signal::derive(move || {
+    let _can_web_share = Signal::derive(move || {
         web_sys::window()
             .map(|w| {
                 js_sys::Reflect::has(&w.navigator(), &wasm_bindgen::JsValue::from_str("share"))
@@ -3696,7 +3602,7 @@ pub fn CamScanner(
             .unwrap_or(false)
     });
 
-    let share_pdf_document = move || {
+    let _share_pdf_document = move || {
         let snapshot = pages.get_untracked();
         if snapshot.is_empty() || busy.get_untracked().is_some() {
             return;
@@ -4336,56 +4242,6 @@ pub fn CamScanner(
                                                     <Icon kind=IconKind::Image size=15 />
                                                     <span>"Download as PNG"</span>
                                                 </button>
-                                                <button
-                                                    type="button"
-                                                    role="menuitem"
-                                                    on:click=move |_| {
-                                                        export_menu_open.set(false);
-                                                        run_export(ScanExportFormat::Docx);
-                                                    }
-                                                >
-                                                    <Icon kind=IconKind::FileText size=15 />
-                                                    <span>"Download as DOCX"</span>
-                                                </button>
-                                                {move || (pages.with(|p| p.len()) > 1).then(|| view! {
-                                                    <>
-                                                        <button
-                                                            type="button"
-                                                            role="menuitem"
-                                                            on:click=move |_| {
-                                                                export_menu_open.set(false);
-                                                                export_active_single(true);
-                                                            }
-                                                        >
-                                                            <Icon kind=IconKind::FileText size=15 />
-                                                            <span>"Current page as PDF"</span>
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            role="menuitem"
-                                                            on:click=move |_| {
-                                                                export_menu_open.set(false);
-                                                                export_active_single(false);
-                                                            }
-                                                        >
-                                                            <Icon kind=IconKind::Image size=15 />
-                                                            <span>"Current page as JPG"</span>
-                                                        </button>
-                                                    </>
-                                                })}
-                                                {move || can_web_share.get().then(|| view! {
-                                                    <button
-                                                        type="button"
-                                                        role="menuitem"
-                                                        on:click=move |_| {
-                                                            export_menu_open.set(false);
-                                                            share_pdf_document();
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::Share2 size=15 />
-                                                        <span>"Share PDF…"</span>
-                                                    </button>
-                                                })}
                                             </div>
                                         </>
                                     })}
@@ -5460,17 +5316,6 @@ pub fn CamScanner(
                                             >
                                                 <Icon kind=IconKind::Image size=15 />
                                                 <span>"Download as PNG"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                role="menuitem"
-                                                on:click=move |_| {
-                                                    mobile_export_menu_open.set(false);
-                                                    run_export(ScanExportFormat::Docx);
-                                                }
-                                            >
-                                                <Icon kind=IconKind::FileText size=15 />
-                                                <span>"Download as DOCX"</span>
                                             </button>
                                         </div>
                                     </>
