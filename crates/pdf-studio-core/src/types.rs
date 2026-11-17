@@ -266,7 +266,7 @@ impl Default for ExtractionSettings {
             default_export_format: Some(ExportFormat::Jpg),
             latex_auto_repair: Some(true),
             scan_quality_preset: Some(ScanQualityPreset::Balanced),
-            scan_quality: Some(80),
+            scan_quality: Some(88),
             scan_page_size: Some(ScanPageSize::Fit),
             scan_margin: Some(ScanMargin::None),
             scan_auto_orient_on_import: Some(true),
