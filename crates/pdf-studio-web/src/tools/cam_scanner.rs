@@ -9,8 +9,8 @@ use crate::components::modal::Modal;
 use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
-    auto_orient_image_bytes, close_pdf_document, download_bytes, encode_data_url,
-    open_pdf_document, render_pdf_page_jpeg_bytes,
+    auto_orient_image_bytes, close_pdf_document, detect_rgba_orientation_angle, download_bytes,
+    encode_data_url, normalize_exif_image_bytes, open_pdf_document, render_pdf_page_jpeg_bytes,
 };
 use crate::storage::{next_uid, now_ms};
 use crate::supabase::{record_and_sync_activity, use_auth};
@@ -1426,9 +1426,7 @@ pub fn CamScanner(
             let (upright, uw, uh, _, _) = auto_orient_image_bytes(&raw_bytes);
             (upright, uw, uh)
         } else {
-            let img = image::load_from_memory(&raw_bytes).ok()?;
-            let (iw, ih) = (img.width(), img.height());
-            (raw_bytes, iw, ih)
+            normalize_exif_image_bytes(&raw_bytes)?
         };
         let detected = detect_quad_for_bytes(&jpeg_bytes, 0);
         let initial_quad = if auto_crop {
@@ -2023,25 +2021,23 @@ pub fn CamScanner(
             return;
         };
         busy.set(Some("Detecting orientation…".to_string()));
-        if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, cur.rotation, 1200) {
-            if let Ok(rot_jpg) = encode_rgba_jpeg(&rgba, w, h, 88) {
-                let (_, _, _, angle, reason) = auto_orient_image_bytes(&rot_jpg);
-                match angle {
-                    90 => {
-                        rotate_active(1);
-                        toast.success(format!("Rotated 90° upright · {reason}"));
-                    }
-                    180 => {
-                        rotate_active(2);
-                        toast.success(format!("Rotated 180° upright · {reason}"));
-                    }
-                    270 => {
-                        rotate_active(-1);
-                        toast.success(format!("Rotated 270° upright · {reason}"));
-                    }
-                    _ => {
-                        toast.success("Document is already in upright orientation.");
-                    }
+        if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, cur.rotation, 1000) {
+            let (angle, reason) = detect_rgba_orientation_angle(&rgba, w, h);
+            match angle {
+                90 => {
+                    rotate_active(1);
+                    toast.success(format!("Rotated 90° upright · {reason}"));
+                }
+                180 => {
+                    rotate_active(2);
+                    toast.success(format!("Rotated 180° upright · {reason}"));
+                }
+                270 => {
+                    rotate_active(-1);
+                    toast.success(format!("Rotated 270° upright · {reason}"));
+                }
+                _ => {
+                    toast.success("Document is already in upright orientation.");
                 }
             }
         }
@@ -2089,31 +2085,34 @@ pub fn CamScanner(
         busy.set(Some(format!("Analyzing {} pages…", snapshot.len())));
         let mut rotated_count = 0usize;
         for p in &snapshot {
-            if let Ok((rgba, w, h)) = decode_rotated_rgba(&p.jpeg_bytes, p.rotation, 1100) {
-                if let Ok(rot_jpg) = encode_rgba_jpeg(&rgba, w, h, 86) {
-                    let (_, _, _, angle, _) = auto_orient_image_bytes(&rot_jpg);
-                    let steps = match angle {
-                        90 => 1,
-                        180 => 2,
-                        270 => -1,
-                        _ => 0,
-                    };
-                    if steps != 0 {
-                        rotated_count += 1;
-                        let next_rot = (p.rotation + angle) % 360;
-                        let next_quad = p.quad.map(|q| rotate_quad(&q, steps));
-                        let next_auto = p.auto_detected_quad.map(|q| rotate_quad(&q, steps));
-                        let next_eraser = rotate_erase_strokes(&p.eraser, steps);
-                        let pid = p.id.clone();
-                        pages.update(|list| {
-                            if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
-                                item.rotation = next_rot;
-                                item.quad = next_quad;
-                                item.auto_detected_quad = next_auto;
-                                item.eraser = next_eraser;
-                            }
-                        });
-                    }
+            if let Ok((rgba, w, h)) = decode_rotated_rgba(&p.jpeg_bytes, p.rotation, 1000) {
+                let (angle, _) = detect_rgba_orientation_angle(&rgba, w, h);
+                let steps = match angle {
+                    90 => 1,
+                    180 => 2,
+                    270 => -1,
+                    _ => 0,
+                };
+                if steps != 0 {
+                    rotated_count += 1;
+                    let next_rot = (p.rotation + angle) % 360;
+                    let next_quad = p.quad.map(|q| rotate_quad(&q, steps));
+                    let next_auto = p.auto_detected_quad.map(|q| rotate_quad(&q, steps));
+                    let next_eraser = rotate_erase_strokes(&p.eraser, steps);
+                    let pid = p.id.clone();
+                    erase_redo_stacks.update(|map| {
+                        if let Some(stack) = map.get_mut(&pid) {
+                            *stack = rotate_erase_strokes(stack, steps);
+                        }
+                    });
+                    pages.update(|list| {
+                        if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
+                            item.rotation = next_rot;
+                            item.quad = next_quad;
+                            item.auto_detected_quad = next_auto;
+                            item.eraser = next_eraser;
+                        }
+                    });
                 }
             }
         }
