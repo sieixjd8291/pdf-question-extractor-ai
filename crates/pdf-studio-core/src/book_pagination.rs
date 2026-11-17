@@ -171,3 +171,141 @@ pub fn resolve_chapters_from_toc_hits(
 pub fn format_book_mapping_to_json(mapping: &BookMappingExport) -> String {
     serde_json::to_string_pretty(mapping).unwrap_or_else(|_| "{}".to_string())
 }
+
+/// Parses Roman numerals (`I`..`MMMCMXCIX`) commonly used in book front-matter pagination.
+pub fn parse_roman_numeral(s: &str) -> Option<u32> {
+    let clean = s.trim().to_ascii_uppercase();
+    if clean.is_empty() || clean.len() > 12 {
+        return None;
+    }
+    let val_of = |c: char| -> Option<u32> {
+        match c {
+            'I' => Some(1),
+            'V' => Some(5),
+            'X' => Some(10),
+            'L' => Some(50),
+            'C' => Some(100),
+            'D' => Some(500),
+            'M' => Some(1000),
+            _ => None,
+        }
+    };
+    let chars: Vec<char> = clean.chars().collect();
+    let mut total = 0u32;
+    for i in 0..chars.len() {
+        let cur = val_of(chars[i])?;
+        let next = chars.get(i + 1).and_then(|&c| val_of(c)).unwrap_or(0);
+        if cur < next {
+            total = total.saturating_sub(cur);
+        } else {
+            total += cur;
+        }
+    }
+    (total > 0).then_some(total)
+}
+
+/// Calibrates the physical-minus-printed page offset by matching TOC entries against
+/// detected body-page chapter opener headings (`calibrateTocOffsets` port).
+pub fn calibrate_toc_offset(
+    hits: &[TocLineHit],
+    candidates: &[ChapterHeadingCandidate],
+) -> i32 {
+    let mut diffs: Vec<i32> = Vec::new();
+    for hit in hits {
+        let h_norm = hit.title.to_ascii_lowercase();
+        for cand in candidates {
+            let c_norm = cand.raw_title.to_ascii_lowercase();
+            if c_norm.contains(&h_norm) || h_norm.contains(&c_norm) {
+                let diff = (cand.physical_page as i32) - (hit.printed_page as i32);
+                if (-60..=160).contains(&diff) {
+                    diffs.push(diff);
+                }
+            }
+        }
+    }
+    if diffs.is_empty() {
+        return 0;
+    }
+    diffs.sort_unstable();
+    diffs[diffs.len() / 2]
+}
+
+/// Ensures monotonically sorted, non-overlapping, gapless chapter page spans across `1..=total_pages`.
+pub fn reconcile_chapter_boundaries(
+    entries: &mut Vec<BookChapterEntry>,
+    total_pages: u32,
+) {
+    entries.retain(|e| e.start_page.unwrap_or(0) >= 1);
+    entries.sort_by_key(|e| e.start_page.unwrap_or(u32::MAX));
+    let len = entries.len();
+    for i in 0..len {
+        entries[i].chapter_index = i + 1;
+        let start = entries[i].start_page.unwrap_or(1).min(total_pages.max(1));
+        entries[i].start_page = Some(start);
+        let end = if i + 1 < len {
+            let next_s = entries[i + 1].start_page.unwrap_or(start);
+            next_s.saturating_sub(1).max(start)
+        } else {
+            total_pages.max(start)
+        };
+        entries[i].end_page = Some(end);
+    }
+}
+
+/// Parses an imported chapter mapping JSON document (`_chapter_map.json` or `book_chapters_map.json`).
+pub fn parse_imported_book_mapping_json(raw: &str, fallback_total_pages: u32) -> Result<BookMappingExport, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid JSON file: {e}"))?;
+    let book_title = val
+        .get("book_title")
+        .or_else(|| val.get("bookTitle"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Imported Book")
+        .to_string();
+    let arr = val
+        .get("chapters")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "JSON does not contain a `chapters` array.".to_string())?;
+
+    let mut chapters = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let title = item
+            .get("chapter_title")
+            .or_else(|| item.get("chapterTitle"))
+            .or_else(|| item.get("title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let start_p = item
+            .get("start_page")
+            .or_else(|| item.get("startPage"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        let end_p = item
+            .get("end_page")
+            .or_else(|| item.get("endPage"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        chapters.push(BookChapterEntry {
+            chapter_index: item
+                .get("chapter_index")
+                .or_else(|| item.get("chapterIndex"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(idx + 1),
+            chapter_title: if title.is_empty() {
+                format!("Chapter {}", idx + 1)
+            } else {
+                title
+            },
+            start_page: start_p,
+            end_page: end_p.or_else(|| start_p.map(|s| s.max(fallback_total_pages.min(s)))),
+        });
+    }
+    Ok(BookMappingExport {
+        book_title,
+        total_discovered_chapters: chapters.len(),
+        chapters,
+    })
+}

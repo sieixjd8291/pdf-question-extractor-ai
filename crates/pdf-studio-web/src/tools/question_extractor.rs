@@ -10,10 +10,13 @@ use crate::pdf_interop::{
     rotate_box_2d, rotate_data_url_90,
 };
 use crate::storage::next_uid;
+use image::ImageEncoder;
 use leptos::prelude::*;
 use pdf_studio_core::types::{
-    ExportFormat, ExtractionSettings, NamingScheme, PageData, QuestionDetection,
+    ExportFormat, ExtractionSettings, NamingScheme, PageData, QuestionDetection, QuestionValidation,
 };
+use pdf_studio_export::docx_writer::{build_docx_with_images_bytes, DocxImageBlock};
+use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfImagePage};
 use std::collections::HashSet;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -912,6 +915,208 @@ pub fn QuestionExtractorView(
         }
     };
 
+    let export_combined_pdf = move |subset: Option<Vec<QuestionDetection>>| {
+        let is_sub = subset.is_some();
+        let list = subset.unwrap_or_else(|| questions.get_untracked());
+        if list.is_empty() {
+            return;
+        }
+        let mut pdf_pages = Vec::with_capacity(list.len());
+        for q in &list {
+            let Some(url) = q.jpg_data_url.as_deref().or(q.png_data_url.as_deref()) else {
+                continue;
+            };
+            let Ok(raw_bytes) = decode_data_url_bytes(url) else {
+                continue;
+            };
+            let Ok(img) = image::load_from_memory(&raw_bytes) else {
+                continue;
+            };
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let margin = 28.0f32;
+            let page_w = 595.28f32;
+            let avail_w = page_w - margin * 2.0;
+            let scale = avail_w / (w.max(1) as f32);
+            let draw_h = (h.max(1) as f32) * scale;
+            let page_h = (draw_h + margin * 2.0).max(220.0);
+            if let Ok(p) = PdfImagePage::from_rgba(rgba.as_raw(), w, h, page_w, page_h, 90) {
+                pdf_pages.push(p);
+            }
+        }
+        if pdf_pages.is_empty() {
+            toast.error("No question crops available to build PDF.");
+            return;
+        }
+        let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
+        let fname = if is_sub {
+            format!("questions_selected_{}_combined.pdf", pdf_pages.len())
+        } else {
+            "questions_extracted_combined.pdf".to_string()
+        };
+        match download_bytes(&pdf_bytes, "application/pdf", &fname) {
+            Ok(()) => toast.success(format!(
+                "Exported {} question(s) as a combined PDF.",
+                pdf_pages.len()
+            )),
+            Err(e) => toast.error(format!("PDF export failed: {e}")),
+        }
+    };
+
+    let export_docx = move |subset: Option<Vec<QuestionDetection>>| {
+        let is_sub = subset.is_some();
+        let list = subset.unwrap_or_else(|| questions.get_untracked());
+        if list.is_empty() {
+            return;
+        }
+        let mut blocks = Vec::with_capacity(list.len());
+        let total = list.len();
+        for (idx, q) in list.iter().enumerate() {
+            let Some(url) = q.jpg_data_url.as_deref().or(q.png_data_url.as_deref()) else {
+                continue;
+            };
+            let Ok(raw_bytes) = decode_data_url_bytes(url) else {
+                continue;
+            };
+            let (jpg_bytes, w, h) = if url.starts_with("data:image/jpeg") {
+                (
+                    raw_bytes,
+                    q.crop_width.unwrap_or(800),
+                    q.crop_height.unwrap_or(400),
+                )
+            } else if let Ok(img) = image::load_from_memory(&raw_bytes) {
+                let mut out = Vec::new();
+                let rgb = img.to_rgb8();
+                let (iw, ih) = rgb.dimensions();
+                if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+                    .write_image(rgb.as_raw(), iw, ih, image::ColorType::Rgb8.into())
+                    .is_ok()
+                {
+                    (out, iw, ih)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let heading = if q.question_number_raw.trim().is_empty() {
+                format!("Question {}", q.question_index)
+            } else {
+                format!("{} — {}", q.question_number_raw, q.title_summary)
+            };
+            blocks.push(DocxImageBlock {
+                heading: Some(heading),
+                caption: Some(format!("Source: Page {}", q.page_number)),
+                jpeg_bytes: jpg_bytes,
+                width_px: w,
+                height_px: h,
+                page_break_after: idx + 1 < total && (idx + 1) % 2 == 0,
+            });
+        }
+        if blocks.is_empty() {
+            toast.error("No question crops available to export DOCX.");
+            return;
+        }
+        let docx_bytes = build_docx_with_images_bytes("Extracted Questions", &blocks);
+        let fname = if is_sub {
+            format!("questions_selected_{}.docx", blocks.len())
+        } else {
+            "questions_extracted.docx".to_string()
+        };
+        match download_bytes(
+            &docx_bytes,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            &fname,
+        ) {
+            Ok(()) => toast.success(format!("Exported {} question(s) as DOCX.", blocks.len())),
+            Err(e) => toast.error(format!("DOCX export failed: {e}")),
+        }
+    };
+
+    let download_individual_batch = move |subset: Vec<QuestionDetection>| {
+        if subset.is_empty() {
+            return;
+        }
+        let s = settings.get_untracked();
+        let scheme = s.naming_scheme.unwrap_or(NamingScheme::Index);
+        let fmt = match zip_format.get_untracked() {
+            "png" => ExportFormat::Png,
+            "pdf" => ExportFormat::Pdf,
+            _ => s.default_export_format.unwrap_or(ExportFormat::Jpg),
+        };
+        let mut ok_count = 0usize;
+        for q in &subset {
+            if download_single_question(q, fmt, scheme).is_ok() {
+                ok_count += 1;
+            }
+        }
+        if ok_count > 0 {
+            toast.success(format!("Downloaded {ok_count} individual file(s)."));
+        }
+    };
+
+    let handle_add_manual_question = move |_| {
+        let page_list = pages.get_untracked();
+        if page_list.is_empty() {
+            return;
+        }
+        let fp = filter_page.get_untracked();
+        let target_pidx = if fp >= 1 && (fp as usize) <= page_list.len() {
+            (fp as usize) - 1
+        } else {
+            0
+        };
+        let page = &page_list[target_pidx];
+        let Ok(page_bytes) = decode_data_url_bytes(&page.canvas_data_url) else {
+            toast.error("Page image unavailable.");
+            return;
+        };
+        let default_box = [140, 70, 420, 930];
+        let Ok(cropped) = crop_question_from_page_bytes(&page_bytes, default_box) else {
+            toast.error("Could not create question crop.");
+            return;
+        };
+        let next_num = (questions.get_untracked().len() + 1) as u32;
+        let new_q = QuestionDetection {
+            id: next_uid("q_manual"),
+            page_index: target_pidx,
+            page_number: page.page_number,
+            question_index: next_num,
+            question_number_raw: format!("Q{next_num}"),
+            title_summary: format!("Manual Question {next_num}"),
+            box_2d: default_box,
+            has_diagram: false,
+            diagram_types: None,
+            confidence: 1.0,
+            sub_parts: None,
+            is_continuation_from_prev_page: Some(false),
+            continues_to_next_page: Some(false),
+            warnings: None,
+            png_data_url: Some(cropped.png_data_url),
+            jpg_data_url: Some(cropped.jpg_data_url),
+            pdf_data_url: Some(cropped.pdf_data_url),
+            crop_width: Some(cropped.width),
+            crop_height: Some(cropped.height),
+            validation: Some(QuestionValidation {
+                is_valid: true,
+                is_text_truncated: false,
+                is_question_number_visible: true,
+                is_diagram_intact: true,
+                is_single_question_only: true,
+                readability_score: 1.0,
+                suggestions: Vec::new(),
+            }),
+        };
+        pages.update(|plist| {
+            if let Some(slot) = plist.get_mut(target_pidx) {
+                slot.questions.push(new_q.clone());
+            }
+        });
+        questions.update(|qlist| qlist.push(new_q.clone()));
+        editing_question.set(Some(new_q));
+        toast.info("Adjust the crop box and click Save.");
+    };
+
     view! {
         <div class="question-results animate-fadeIn">
             <div class="gallery-toolbar">
@@ -959,6 +1164,16 @@ pub fn QuestionExtractorView(
                 </div>
 
                 <div class="field-group">
+                    <button
+                        type="button"
+                        class="btn secondary btn-sm"
+                        title="Draw and extract an additional question manually"
+                        on:click=handle_add_manual_question
+                    >
+                        <Icon kind=IconKind::Plus size=14 />
+                        <span>"Add question"</span>
+                    </button>
+
                     {move || {
                         let total_q = questions.get().len();
                         let sel_len = selected_ids.get().len();
@@ -1001,6 +1216,26 @@ pub fn QuestionExtractorView(
                     </div>
 
                     <button
+                        type="button"
+                        class="btn secondary btn-sm"
+                        title="Export all questions into one combined multi-page PDF"
+                        on:click=move |_| export_combined_pdf(None)
+                    >
+                        <Icon kind=IconKind::FileText size=15 />
+                        <span>"Combined PDF"</span>
+                    </button>
+
+                    <button
+                        type="button"
+                        class="btn secondary btn-sm"
+                        title="Export all questions into an editable Microsoft Word (.docx) document"
+                        on:click=move |_| export_docx(None)
+                    >
+                        <Icon kind=IconKind::FileText size=15 />
+                        <span>"DOCX"</span>
+                    </button>
+
+                    <button
                         id="btn-download-zip-toolbar"
                         type="button"
                         class="btn primary"
@@ -1038,6 +1273,54 @@ pub fn QuestionExtractorView(
                                     {fmt.to_uppercase()}
                                 </button>
                             }).collect_view()}
+                            <button
+                                type="button"
+                                class="btn secondary btn-sm"
+                                title="Combine selected questions into one PDF"
+                                on:click=move |_| {
+                                    let ids = selected_ids.get_untracked();
+                                    let subset: Vec<QuestionDetection> = questions
+                                        .get_untracked()
+                                        .into_iter()
+                                        .filter(|q| ids.contains(&q.id))
+                                        .collect();
+                                    export_combined_pdf(Some(subset));
+                                }
+                            >
+                                "Combined PDF"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn secondary btn-sm"
+                                title="Export selected questions as Word DOCX"
+                                on:click=move |_| {
+                                    let ids = selected_ids.get_untracked();
+                                    let subset: Vec<QuestionDetection> = questions
+                                        .get_untracked()
+                                        .into_iter()
+                                        .filter(|q| ids.contains(&q.id))
+                                        .collect();
+                                    export_docx(Some(subset));
+                                }
+                            >
+                                "DOCX"
+                            </button>
+                            <button
+                                type="button"
+                                class="btn quiet btn-sm"
+                                title="Download selected questions as individual files"
+                                on:click=move |_| {
+                                    let ids = selected_ids.get_untracked();
+                                    let subset: Vec<QuestionDetection> = questions
+                                        .get_untracked()
+                                        .into_iter()
+                                        .filter(|q| ids.contains(&q.id))
+                                        .collect();
+                                    download_individual_batch(subset);
+                                }
+                            >
+                                "Individual files"
+                            </button>
                         </div>
                     }
                 })
