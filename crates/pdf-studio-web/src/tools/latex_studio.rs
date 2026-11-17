@@ -2,7 +2,7 @@
 //! (`LaTeXStudio.tsx`, `LaTeXPdfViewer.tsx`, `LaTeXRepairAssistant.tsx`, `latexCompiler.ts` 1:1 ports).
 
 use crate::components::auth_modal::{AuthModal, AuthMode};
-use crate::components::import_modal::ImportWorkspaceModal;
+use crate::components::import_modal::{read_browser_files, ImportWorkspaceModal};
 use crate::components::modal::ConfirmDialog;
 use crate::components::offline_banner::use_online_status;
 use crate::components::toast::use_toast;
@@ -808,6 +808,9 @@ pub fn LaTeXStudio(
     let create_menu_open = RwSignal::new(false);
     let account_menu_open = RwSignal::new(false);
     let import_modal_open = RwSignal::new(false);
+    let dropped_import_payload = RwSignal::new(Option::<(Vec<ExtractedCodeFile>, String)>::None);
+    let studio_drag_over = RwSignal::new(false);
+    let batch_pdf_busy = RwSignal::new(Option::<String>::None);
     let auth_modal_open = RwSignal::new(false);
     let auth_modal_mode = RwSignal::new(AuthMode::SignIn);
     let profile_open = RwSignal::new(false);
@@ -1551,9 +1554,142 @@ pub fn LaTeXStudio(
             .unwrap_or_default()
     });
 
+    let export_all_sources_zip = move |_| {
+        let files = flat_sidebar_files.get_untracked();
+        if files.is_empty() {
+            toast.info("No workspace files to export yet.");
+            return;
+        }
+        let mut zip = ZipBuilder::new();
+        let count = files.len();
+        for (_, path, content) in files {
+            zip.add_file(&path, content.into_bytes());
+        }
+        let bytes = zip.finish();
+        let stem = active_location
+            .get_untracked()
+            .map(|(p, _)| sanitize_export_stem(&p.name))
+            .unwrap_or_else(|| "latex-workspace".to_string());
+        let _ = download_bytes(&bytes, "application/zip", &format!("{stem}-workspace.zip"));
+        toast.success(format!("Exported {count} workspace file(s) as ZIP."));
+    };
+
+    let export_selected_pdfs_zip = move |_| {
+        let sel_ids = selected_file_ids.get_untracked();
+        if sel_ids.is_empty() || batch_pdf_busy.get_untracked().is_some() {
+            return;
+        }
+        let ws_snapshot = workspace.get_untracked();
+        let mut tasks: Vec<(String, String, Vec<LatexContextFile>)> = Vec::new();
+        for (fid, rel_path, content) in flat_sidebar_files.get_untracked() {
+            if !sel_ids.contains(&fid) {
+                continue;
+            }
+            let ctx_files = find_file_location(&ws_snapshot.tree, &fid)
+                .map(|(proj, cur_f)| {
+                    proj.files
+                        .iter()
+                        .filter(|x| x.id != cur_f.id)
+                        .map(|x| LatexContextFile {
+                            name: x.name.clone(),
+                            content: x.content.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            tasks.push((rel_path, content, ctx_files));
+        }
+        if tasks.is_empty() {
+            return;
+        }
+        let stem = active_location
+            .get_untracked()
+            .map(|(p, _)| sanitize_export_stem(&p.name))
+            .unwrap_or_else(|| "latex-workspace".to_string());
+
+        wasm_bindgen_futures::spawn_local(async move {
+            let total = tasks.len();
+            let mut zip = ZipBuilder::new();
+            let mut ok_count = 0usize;
+            let mut failed: Vec<String> = Vec::new();
+
+            for (idx, (rel_path, tex_src, ctx_files)) in tasks.into_iter().enumerate() {
+                batch_pdf_busy.set(Some(format!("Compiling {}/{total}…", idx + 1)));
+                match compile_latex_source(&tex_src, &ctx_files).await {
+                    Ok(compiled) => {
+                        revoke_blob_url(&compiled.url);
+                        let pdf_path = if rel_path.to_ascii_lowercase().ends_with(".tex") {
+                            format!("{}.pdf", &rel_path[..rel_path.len() - 4])
+                        } else {
+                            format!("{rel_path}.pdf")
+                        };
+                        zip.add_file(&pdf_path, compiled.bytes);
+                        ok_count += 1;
+                    }
+                    Err(_) => {
+                        failed.push(rel_path);
+                    }
+                }
+            }
+            batch_pdf_busy.set(None);
+            if ok_count > 0 {
+                let bytes = zip.finish();
+                let _ = download_bytes(&bytes, "application/zip", &format!("{stem}-pdfs.zip"));
+                if failed.is_empty() {
+                    toast.success(format!("Compiled & exported {ok_count} PDF(s) as ZIP."));
+                } else {
+                    toast.info(format!(
+                        "Exported {ok_count} PDF(s); {} failed to compile.",
+                        failed.len()
+                    ));
+                }
+            } else {
+                toast.error("None of the selected files compiled into a PDF.");
+            }
+        });
+    };
+
     view! {
         <div
-            class="latex-studio animate-fadeIn"
+            class=move || {
+                if studio_drag_over.get() {
+                    "latex-studio animate-fadeIn drag-over"
+                } else {
+                    "latex-studio animate-fadeIn"
+                }
+            }
+            on:dragover=move |ev: web_sys::DragEvent| {
+                if let Some(dt) = ev.data_transfer() {
+                    let types = dt.types();
+                    let has_files = (0..types.length()).any(|i| {
+                        types.get(i).as_string().as_deref() == Some("Files")
+                    });
+                    if has_files {
+                        ev.prevent_default();
+                        studio_drag_over.set(true);
+                    }
+                }
+            }
+            on:dragleave=move |_| studio_drag_over.set(false)
+            on:drop=move |ev: web_sys::DragEvent| {
+                studio_drag_over.set(false);
+                let Some(dt) = ev.data_transfer() else { return };
+                let Some(files) = dt.files() else { return };
+                if files.length() == 0 {
+                    return;
+                }
+                ev.prevent_default();
+                wasm_bindgen_futures::spawn_local(async move {
+                    match read_browser_files(files).await {
+                        Ok((extracted, src)) if !extracted.is_empty() => {
+                            dropped_import_payload.set(Some((extracted, src)));
+                            import_modal_open.set(true);
+                        }
+                        Ok(_) => toast.info("No LaTeX or code files found in dropped items."),
+                        Err(e) => toast.error(e),
+                    }
+                });
+            }
             on:pointermove=move |ev: web_sys::PointerEvent| {
                 let Some(which) = drag_divider.get_untracked() else { return; };
                 let Some(split_el) = split_ref.get() else { return; };
@@ -1880,9 +2016,20 @@ pub fn LaTeXStudio(
                                 type="button"
                                 class="latex-tree-action"
                                 title="Import archive (.zip / .tar) or folder"
-                                on:click=move |_| import_modal_open.set(true)
+                                on:click=move |_| {
+                                    dropped_import_payload.set(None);
+                                    import_modal_open.set(true);
+                                }
                             >
                                 <Icon kind=IconKind::FolderArchive size=14 />
+                            </button>
+                            <button
+                                type="button"
+                                class="latex-tree-action"
+                                title="Export workspace sources as ZIP"
+                                on:click=export_all_sources_zip
+                            >
+                                <Icon kind=IconKind::Download size=14 />
                             </button>
                             {move || initial_project_id.get().is_none().then(|| view! {
                                 <div class="latex-create-wrap">
@@ -1935,9 +2082,30 @@ pub fn LaTeXStudio(
                             </span>
                             <span style="font-size: 11px; display: flex; align-items: center; gap: 4px; color: var(--secondary);">
                                 {move || if auth.user.get().is_some() {
-                                    view! { <><Icon kind=IconKind::Cloud size=12 /><span>"Cloud"</span></> }.into_any()
+                                    let status = cloud_status.get();
+                                    let label = match status {
+                                        "syncing" => "Syncing…",
+                                        "synced" => "Saved to Cloud",
+                                        "error" => "Sync error · Retry",
+                                        _ => "Sync Now",
+                                    };
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="btn quiet btn-sm"
+                                            style="padding: 2px 6px; font-size: 11px; height: auto;"
+                                            title="Sync workspace with Cloud now"
+                                            on:click=move |_| {
+                                                persist_ws(workspace.get_untracked(), HashSet::new());
+                                                toast.info("Syncing LaTeX workspace to Cloud…");
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Cloud size=12 />
+                                            <span>{label}</span>
+                                        </button>
+                                    }.into_any()
                                 } else {
-                                    view! { <span>"Local"</span> }.into_any()
+                                    view! { <span>"Local Storage"</span> }.into_any()
                                 }}
                             </span>
                         </div>
@@ -2003,6 +2171,36 @@ pub fn LaTeXStudio(
                                                 >
                                                     <Icon kind=IconKind::Code2 size=13 />
                                                     <span>".tex ZIP"</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn primary btn-sm"
+                                                    disabled=move || batch_pdf_busy.get().is_some()
+                                                    title="Compile every selected file and download the PDFs as a ZIP"
+                                                    on:click=export_selected_pdfs_zip
+                                                >
+                                                    <Icon kind=IconKind::Package size=13 />
+                                                    <span>
+                                                        {move || batch_pdf_busy.get().unwrap_or_else(|| "PDFs ZIP".to_string())}
+                                                    </span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn quiet btn-sm danger-text"
+                                                    title="Delete every selected file"
+                                                    on:click=move |_| {
+                                                        let n = selected_file_ids.get_untracked().len();
+                                                        if n > 0 {
+                                                            delete_prompt.set(Some(DeletePrompt {
+                                                                kind: "selection",
+                                                                id: String::new(),
+                                                                label: format!("{n} selected file(s)"),
+                                                                extra: format!("All {n} selected file(s) will be permanently removed."),
+                                                            }));
+                                                        }
+                                                    }
+                                                >
+                                                    <Icon kind=IconKind::Trash2 size=13 />
                                                 </button>
                                             </div>
                                         </>
@@ -2609,6 +2807,7 @@ pub fn LaTeXStudio(
             <ImportWorkspaceModal
                 is_open=import_modal_open
                 active_project=Signal::derive(move || active_location.get().map(|(p, _)| p))
+                initial_files=Signal::derive(move || dropped_import_payload.get())
                 on_import=Callback::new(move |(files, opts): (Vec<ExtractedCodeFile>, IntegrationOptions)| {
                     let ws_curr = workspace.get_untracked();
                     let imported_count = files.iter().filter(|f| f.selected).count();

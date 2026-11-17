@@ -4,7 +4,7 @@ pub mod zip_writer;
 
 #[cfg(test)]
 mod tests {
-    use super::docx_writer::{build_docx_bytes, DocxBlock};
+    use super::docx_writer::{build_docx_bytes, build_docx_with_images_bytes, DocxBlock, DocxImageBlock};
     use super::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
     use super::zip_writer::{crc32_ieee, ZipBuilder};
 
@@ -31,6 +31,20 @@ mod tests {
         );
         assert_eq!(&docx[0..4], b"PK\x03\x04");
         assert!(docx.len() > 400);
+
+        let img_docx = build_docx_with_images_bytes(
+            "Scanned Pages",
+            &[DocxImageBlock {
+                heading: Some("Page 1".to_string()),
+                caption: Some("SuperScan enhanced".to_string()),
+                jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                width_px: 1200,
+                height_px: 1600,
+                page_break_after: false,
+            }],
+        );
+        assert_eq!(&img_docx[0..4], b"PK\x03\x04");
+        assert!(img_docx.len() > 600);
     }
 
     #[test]

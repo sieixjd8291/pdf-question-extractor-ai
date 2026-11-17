@@ -20,17 +20,20 @@ use image::imageops::FilterType;
 use image::{ColorType, DynamicImage, ImageEncoder, RgbaImage};
 use leptos::html;
 use leptos::prelude::*;
+use pdf_studio_core::archive_import::extract_zip_raw_entries;
 use pdf_studio_core::types::{
     ActivityEntry, ActivityStatus, AppMode, ExtractionSettings, ScanMargin, ScanPageSize,
     ScanQualityPreset, ToolMode,
 };
-use pdf_studio_cv::edge_detector::detect_document_quad_rgba;
+use pdf_studio_cv::edge_detector::{detect_document_quad_rgba, prepare_local_edges, LocalEdgeField};
 use pdf_studio_cv::eraser::{apply_erase_strokes_rgba, EraseMode, ErasePoint, ScanEraseStroke};
 use pdf_studio_cv::filters::{enhance_rgba_pixels, ScanAdjustments, ScanFilterId};
 use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
+use pdf_studio_export::docx_writer::{build_docx_with_images_bytes, DocxImageBlock};
 use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfImagePage};
 use pdf_studio_export::zip_writer::ZipBuilder;
 use std::collections::HashMap;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::Clamped;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -40,6 +43,7 @@ pub enum ScanExportFormat {
     Pdf,
     Jpg,
     Png,
+    Docx,
 }
 
 impl ScanExportFormat {
@@ -48,6 +52,7 @@ impl ScanExportFormat {
             Self::Pdf => "pdf",
             Self::Jpg => "jpg",
             Self::Png => "png",
+            Self::Docx => "docx",
         }
     }
 
@@ -56,6 +61,7 @@ impl ScanExportFormat {
             Self::Pdf => "PDF",
             Self::Jpg => "JPG",
             Self::Png => "PNG",
+            Self::Docx => "DOCX",
         }
     }
 }
@@ -635,6 +641,77 @@ fn ScannerProgressBubble(progress: RwSignal<Option<ProgressBubbleState>>) -> imp
    -------------------------------------------------------------------------- */
 
 #[component]
+fn CropMagnifier(
+    rgba_source: Signal<Option<(Vec<u8>, u32, u32)>>,
+    point: Signal<Option<Pt2>>,
+) -> impl IntoView {
+    let mag_canvas_ref = NodeRef::<html::Canvas>::new();
+
+    Effect::new(move |_| {
+        let Some(pt) = point.get() else {
+            return;
+        };
+        let Some((rgba, w, h)) = rgba_source.get() else {
+            return;
+        };
+        let Some(canvas) = mag_canvas_ref.get() else {
+            return;
+        };
+        if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+            return;
+        }
+        let patch = ((w.min(h) as f32) / 14.0).clamp(36.0, 96.0);
+        let cx = pt.x * (w as f32);
+        let cy = pt.y * (h as f32);
+        let half = patch * 0.5;
+        let mut out = vec![52u8; 256 * 256 * 4];
+        for oy in 0..256usize {
+            let sy = (cy - half + ((oy as f32) + 0.5) * (patch / 256.0)).round() as isize;
+            for ox in 0..256usize {
+                let sx = (cx - half + ((ox as f32) + 0.5) * (patch / 256.0)).round() as isize;
+                let dst = (oy * 256 + ox) * 4;
+                if sx >= 0 && sy >= 0 && sx < (w as isize) && sy < (h as isize) {
+                    let src = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
+                    out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                } else {
+                    out[dst..dst + 4].copy_from_slice(&[52, 52, 59, 255]);
+                }
+            }
+        }
+        if let Some(ctx) = canvas
+            .get_context("2d")
+            .ok()
+            .flatten()
+            .and_then(|c| c.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
+        {
+            if let Ok(img_data) =
+                web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&out), 256, 256)
+            {
+                let _ = ctx.put_image_data(&img_data, 0.0, 0.0);
+            }
+        }
+    });
+
+    view! {
+        {move || point.get().map(|pt| {
+            let h_pos = if pt.x > 0.5 { "at-left" } else { "at-right" };
+            let v_pos = if pt.y > 0.5 { "at-top" } else { "at-bottom" };
+            view! {
+                <div
+                    class=format!("scanner-crop-magnifier {h_pos} {v_pos}")
+                    role="img"
+                    aria-label="Magnified original page boundary; crosshair marks the selected corner"
+                >
+                    <canvas node_ref=mag_canvas_ref width="256" height="256" aria-hidden="true" />
+                    <span class="scanner-magnifier-crosshair" aria-hidden="true" />
+                    <span class="scanner-magnifier-label">"Precision view"</span>
+                </div>
+            }
+        })}
+    }
+}
+
+#[component]
 fn CompressDialog(
     format: ScanExportFormat,
     base_quality: u8,
@@ -990,6 +1067,7 @@ pub fn CamScanner(
     let active_handle = RwSignal::new(Option::<ActiveCropHandle>::None);
     let snapped_corner = RwSignal::new(Option::<QuadCorner>::None);
     let crop_drag = RwSignal::new(Option::<CropDragState>::None);
+    let local_edge_field = RwSignal::new(Option::<LocalEdgeField>::None);
 
     // Clean-up / Stain Eraser mode state
     let erase_mode = RwSignal::new(false);
@@ -1234,13 +1312,94 @@ pub fn CamScanner(
                 let lower = fname.to_ascii_lowercase();
                 let ftype = file.type_().to_ascii_lowercase();
                 let is_pdf = lower.ends_with(".pdf") || ftype == "application/pdf";
+                let is_zip = lower.ends_with(".zip")
+                    || ftype == "application/zip"
+                    || ftype == "application/x-zip-compressed";
 
                 let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
                     continue;
                 };
                 let bytes = js_sys::Uint8Array::new(&ab).to_vec();
 
-                if is_pdf {
+                if is_zip {
+                    if let Ok(mut entries) = extract_zip_raw_entries(&bytes) {
+                        entries.sort_by(|a, b| a.0.cmp(&b.0));
+                        let total_z = entries.len().max(1);
+                        for (zi, (entry_name, entry_bytes)) in entries.into_iter().enumerate() {
+                            let elower = entry_name.to_ascii_lowercase();
+                            let short = entry_name
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&entry_name)
+                                .to_string();
+                            let pct = 10 + (((zi + 1) * 85) / total_z) as u8;
+                            if elower.ends_with(".pdf") {
+                                if let Ok(info) = open_pdf_document(&entry_bytes).await {
+                                    let num = info.num_pages.max(1);
+                                    for p in 1..=num {
+                                        progress.set(Some(ProgressBubbleState {
+                                            kind_import: true,
+                                            format_label: "ZIP".to_string(),
+                                            message: format!("Importing {short} · page {p}/{num}…"),
+                                            percent: pct.min(96),
+                                            done: false,
+                                        }));
+                                        yield_browser_paint().await;
+                                        if let Ok(jpg) =
+                                            render_pdf_page_jpeg_bytes(info.handle, p, 2.0).await
+                                        {
+                                            if let Some(item) = ingest_raw_page_bytes(
+                                                jpg,
+                                                format!("{short} · Page {p}"),
+                                                auto_orient,
+                                                auto_crop,
+                                            ) {
+                                                let pid = item.id.clone();
+                                                pages.update(|list| {
+                                                    if list.is_empty() {
+                                                        active_id.set(Some(pid));
+                                                    }
+                                                    list.push(item);
+                                                });
+                                                added_count += 1;
+                                            }
+                                        }
+                                    }
+                                    close_pdf_document(info.handle);
+                                }
+                            } else if elower.ends_with(".jpg")
+                                || elower.ends_with(".jpeg")
+                                || elower.ends_with(".png")
+                                || elower.ends_with(".webp")
+                                || elower.ends_with(".bmp")
+                            {
+                                progress.set(Some(ProgressBubbleState {
+                                    kind_import: true,
+                                    format_label: "ZIP".to_string(),
+                                    message: format!("Importing {short} ({}/{total_z})…", zi + 1),
+                                    percent: pct.min(96),
+                                    done: false,
+                                }));
+                                yield_browser_paint().await;
+                                if let Some(item) = ingest_raw_page_bytes(
+                                    entry_bytes,
+                                    short,
+                                    auto_orient,
+                                    auto_crop,
+                                ) {
+                                    let pid = item.id.clone();
+                                    pages.update(|list| {
+                                        if list.is_empty() {
+                                            active_id.set(Some(pid));
+                                        }
+                                        list.push(item);
+                                    });
+                                    added_count += 1;
+                                }
+                            }
+                        }
+                    }
+                } else if is_pdf {
                     if let Ok(info) = open_pdf_document(&bytes).await {
                         let num = info.num_pages.max(1);
                         for p in 1..=num {
@@ -1389,6 +1548,9 @@ pub fn CamScanner(
         if crop_mode.get_untracked() {
             crop_draft.update(|q| *q = rotate_quad(q, cw_steps));
             snapped_corner.set(None);
+            if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, next_rot, 720) {
+                local_edge_field.set(Some(prepare_local_edges(&rgba, w as usize, h as usize)));
+            }
         }
         erase_redo_stacks.update(|map| {
             if let Some(stack) = map.get_mut(&cur.id) {
@@ -1482,6 +1644,176 @@ pub fn CamScanner(
         }
     };
 
+    let auto_crop_all = move || {
+        let snapshot = pages.get_untracked();
+        if snapshot.is_empty() || busy.get_untracked().is_some() {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            let total = snapshot.len();
+            busy.set(Some(format!("Auto-cropping {total} page(s)…")));
+            let mut cropped = 0usize;
+            for (idx, p) in snapshot.iter().enumerate() {
+                let pct = 8 + (((idx + 1) * 88) / total.max(1)) as u8;
+                progress.set(Some(ProgressBubbleState {
+                    kind_import: true,
+                    format_label: "Auto-crop".to_string(),
+                    message: format!("Detecting edges on page {} of {total}…", idx + 1),
+                    percent: pct.min(98),
+                    done: false,
+                }));
+                yield_browser_paint().await;
+                if let Some(q) = detect_quad_for_bytes(&p.jpeg_bytes, p.rotation) {
+                    let applied = if same_quad(&q, &FULL_IMAGE_QUAD) {
+                        None
+                    } else {
+                        cropped += 1;
+                        Some(q)
+                    };
+                    let pid = p.id.clone();
+                    pages.update(|list| {
+                        if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
+                            item.quad = applied;
+                            item.auto_detected_quad = Some(q);
+                            item.crop_revision = item.crop_revision.saturating_add(1);
+                        }
+                    });
+                }
+            }
+            busy.set(None);
+            progress.set(Some(ProgressBubbleState {
+                kind_import: true,
+                format_label: "Auto-crop".to_string(),
+                message: format!("Auto-cropped {cropped} of {total} page(s)."),
+                percent: 100,
+                done: true,
+            }));
+            toast.success(format!(
+                "Auto-detected edges on {cropped} of {total} page{}.",
+                if total == 1 { "" } else { "s" }
+            ));
+            if let Some(win) = web_sys::window() {
+                let cb = Closure::once_into_js(move || {
+                    progress.set(None);
+                });
+                let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.unchecked_ref(),
+                    1300,
+                );
+            }
+        });
+    };
+
+    // Wire SettingsModal custom events + Escape dismissal + beforeunload guard
+    if let Some(win) = web_sys::window() {
+        let on_orient_active = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            auto_orient_active(web_sys::MouseEvent::new("click").unwrap());
+        });
+        let on_orient_all = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            auto_orient_all(web_sys::MouseEvent::new("click").unwrap());
+        });
+        let on_crop_all = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            auto_crop_all();
+        });
+        let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+            move |ev: web_sys::KeyboardEvent| {
+                if ev.key() == "Escape" {
+                    if export_menu_open.get_untracked() {
+                        export_menu_open.set(false);
+                    } else if sheet_open.get_untracked() {
+                        sheet_open.set(false);
+                    } else if feather_popover_open.get_untracked() {
+                        feather_popover_open.set(false);
+                    } else if erase_mode.get_untracked() {
+                        stroke_draft.set(None);
+                        zoom_pct.set(1.0);
+                        erase_mode.set(false);
+                    } else if crop_mode.get_untracked() {
+                        crop_drag.set(None);
+                        active_handle.set(None);
+                        snapped_corner.set(None);
+                        crop_mode.set(false);
+                    }
+                }
+            },
+        );
+        let on_beforeunload =
+            Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+                if !pages.get_untracked().is_empty() {
+                    ev.prevent_default();
+                    let _ = js_sys::Reflect::set(
+                        &ev,
+                        &wasm_bindgen::JsValue::from_str("returnValue"),
+                        &wasm_bindgen::JsValue::from_str(""),
+                    );
+                }
+            });
+
+        let _ = win.add_event_listener_with_callback(
+            "camscanner-auto-orient-active",
+            on_orient_active.as_ref().unchecked_ref(),
+        );
+        let _ = win.add_event_listener_with_callback(
+            "camscanner-auto-orient-all",
+            on_orient_all.as_ref().unchecked_ref(),
+        );
+        let _ = win.add_event_listener_with_callback(
+            "camscanner-auto-crop-all",
+            on_crop_all.as_ref().unchecked_ref(),
+        );
+        let _ = win.add_event_listener_with_callback(
+            "keydown",
+            on_keydown.as_ref().unchecked_ref(),
+        );
+        let _ = win.add_event_listener_with_callback(
+            "beforeunload",
+            on_beforeunload.as_ref().unchecked_ref(),
+        );
+
+        let listeners = StoredValue::new_local(Some((
+            win.clone(),
+            on_orient_active,
+            on_orient_all,
+            on_crop_all,
+            on_keydown,
+            on_beforeunload,
+        )));
+        on_cleanup(move || {
+            listeners.update_value(|slot| {
+                if let Some((
+                    w,
+                    cb_orient_active,
+                    cb_orient_all,
+                    cb_crop_all,
+                    cb_keydown,
+                    cb_beforeunload,
+                )) = slot.take()
+                {
+                    let _ = w.remove_event_listener_with_callback(
+                        "camscanner-auto-orient-active",
+                        cb_orient_active.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "camscanner-auto-orient-all",
+                        cb_orient_all.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "camscanner-auto-crop-all",
+                        cb_crop_all.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "keydown",
+                        cb_keydown.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "beforeunload",
+                        cb_beforeunload.as_ref().unchecked_ref(),
+                    );
+                }
+            });
+        });
+    }
+
     let move_page_to = move |from: usize, to: usize| {
         pages.update(|list| {
             if from < list.len() && to < list.len() && from != to {
@@ -1526,6 +1858,11 @@ pub fn CamScanner(
         crop_manual.set(false);
         snapped_corner.set(None);
         active_handle.set(None);
+        if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, cur.rotation, 720) {
+            local_edge_field.set(Some(prepare_local_edges(&rgba, w as usize, h as usize)));
+        } else {
+            local_edge_field.set(None);
+        }
         crop_mode.set(true);
     };
 
@@ -1722,10 +2059,21 @@ pub fn CamScanner(
                     {
                         let target = corner_get(&auto_q, corner);
                         let d_px = ((nx - target.x) * rw).hypot((ny - target.y) * rh);
-                        if d_px <= 22.0 {
+                        if d_px <= 18.0 {
                             nx = target.x;
                             ny = target.y;
                             snapped = Some(corner);
+                        }
+                    }
+                    if snapped.is_none() {
+                        if let Some(field) = local_edge_field.get_untracked() {
+                            if let Some(ridge_pt) =
+                                field.snap_point_to_ridge(Pt2 { x: nx, y: ny }, rw, rh, 22.0)
+                            {
+                                nx = ridge_pt.x;
+                                ny = ridge_pt.y;
+                                snapped = Some(corner);
+                            }
                         }
                     }
                 }
@@ -1749,15 +2097,27 @@ pub fn CamScanner(
                 let dx = (normal_x * proj) / rect_w.max(1.0);
                 let dy = (normal_y * proj) / rect_h.max(1.0);
                 let (ca, cb) = edge_corners(edge);
-                let na = Pt2 {
+                let mut na = Pt2 {
                     x: (a_start.x + dx).clamp(0.0, 1.0),
                     y: (a_start.y + dy).clamp(0.0, 1.0),
                 };
-                let nb = Pt2 {
+                let mut nb = Pt2 {
                     x: (b_start.x + dx).clamp(0.0, 1.0),
                     y: (b_start.y + dy).clamp(0.0, 1.0),
                 };
-                snapped_corner.set(None);
+                let mut snapped = None;
+                if edge_snapping.get_untracked() {
+                    if let Some(field) = local_edge_field.get_untracked() {
+                        if let Some((sa, sb)) =
+                            field.snap_edge_to_ridge(na, nb, rect_w, rect_h, 22.0)
+                        {
+                            na = sa;
+                            nb = sb;
+                            snapped = Some(ca);
+                        }
+                    }
+                }
+                snapped_corner.set(snapped);
                 crop_draft.update(|q| {
                     corner_set(q, ca, na);
                     corner_set(q, cb, nb);
@@ -2187,6 +2547,28 @@ pub fn CamScanner(
                             let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
                             Ok((pdf_bytes, "application/pdf", format!("{stem}.pdf")))
                         }
+                        ScanExportFormat::Docx => {
+                            let total_len = rendered_rgba.len();
+                            let mut blocks = Vec::with_capacity(total_len);
+                            for (idx, (rgba, w, h)) in rendered_rgba.iter().enumerate() {
+                                let jpg = encode_rgba_jpeg(rgba, *w, *h, jpeg_q)?;
+                                blocks.push(DocxImageBlock {
+                                    heading: Some(format!("Page {}", idx + 1)),
+                                    caption: None,
+                                    jpeg_bytes: jpg,
+                                    width_px: *w,
+                                    height_px: *h,
+                                    page_break_after: idx + 1 < total_len,
+                                });
+                            }
+                            let docx_bytes =
+                                build_docx_with_images_bytes(&doc_name.get_untracked(), &blocks);
+                            Ok((
+                                docx_bytes,
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                format!("{stem}.docx"),
+                            ))
+                        }
                         ScanExportFormat::Jpg | ScanExportFormat::Png => {
                             let is_png = fmt == ScanExportFormat::Png;
                             let ext = fmt.ext();
@@ -2266,6 +2648,170 @@ pub fn CamScanner(
         });
     };
 
+    let export_active_single = move |as_pdf: bool| {
+        let Some(cur) = active_page.get_untracked() else {
+            return;
+        };
+        if busy.get_untracked().is_some() {
+            return;
+        }
+        let page_num = active_page_index.get_untracked() + 1;
+        let st = settings.get_untracked();
+        let jpeg_q = compression
+            .get_untracked()
+            .map(|c| c.quality)
+            .unwrap_or_else(|| base_jpeg_quality(&st));
+        let stem = {
+            let s = sanitize_export_stem(&doc_name.get_untracked());
+            if s.is_empty() {
+                "scanned_document".to_string()
+            } else {
+                s
+            }
+        };
+        match render_scan_page_rgba(&cur, false, 0) {
+            Ok((rgba, _, w, h)) => {
+                if as_pdf {
+                    let img_w_pt = ((w as f32) * 0.75).max(20.0);
+                    let img_h_pt = ((h as f32) * 0.75).max(20.0);
+                    match PdfImagePage::from_rgba(&rgba, w, h, img_w_pt, img_h_pt, jpeg_q) {
+                        Ok(pdf_p) => {
+                            let bytes = build_pdf_from_pages(&[pdf_p], &[]);
+                            let fname = format!("{stem}_page_{page_num:03}.pdf");
+                            let _ = download_bytes(&bytes, "application/pdf", &fname);
+                            toast.success(format!("Exported page {page_num} as PDF."));
+                        }
+                        Err(e) => toast.error(format!("PDF export failed: {e}")),
+                    }
+                } else {
+                    match encode_rgba_jpeg(&rgba, w, h, jpeg_q) {
+                        Ok(bytes) => {
+                            let fname = format!("{stem}_page_{page_num:03}.jpg");
+                            let _ = download_bytes(&bytes, "image/jpeg", &fname);
+                            toast.success(format!("Exported page {page_num} as JPG."));
+                        }
+                        Err(e) => toast.error(format!("JPG export failed: {e}")),
+                    }
+                }
+            }
+            Err(e) => toast.error(format!("Render failed: {e}")),
+        }
+    };
+
+    let can_web_share = Signal::derive(move || {
+        web_sys::window()
+            .map(|w| {
+                js_sys::Reflect::has(&w.navigator(), &wasm_bindgen::JsValue::from_str("share"))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    });
+
+    let share_pdf_document = move || {
+        let snapshot = pages.get_untracked();
+        if snapshot.is_empty() || busy.get_untracked().is_some() {
+            return;
+        }
+        let st = settings.get_untracked();
+        let jpeg_q = compression
+            .get_untracked()
+            .map(|c| c.quality)
+            .unwrap_or_else(|| base_jpeg_quality(&st));
+        let title = doc_name.get_untracked();
+        let stem = {
+            let s = sanitize_export_stem(&title);
+            if s.is_empty() {
+                "scanned_document".to_string()
+            } else {
+                s
+            }
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            busy.set(Some("Preparing PDF to share…".to_string()));
+            yield_browser_paint().await;
+            let mut pdf_pages = Vec::with_capacity(snapshot.len());
+            for p in &snapshot {
+                if let Ok((rgba, _, w, h)) = render_scan_page_rgba(p, false, 0) {
+                    let pw = ((w as f32) * 0.75).max(20.0);
+                    let ph = ((h as f32) * 0.75).max(20.0);
+                    if let Ok(pp) = PdfImagePage::from_rgba(&rgba, w, h, pw, ph, jpeg_q) {
+                        pdf_pages.push(pp);
+                    }
+                }
+            }
+            busy.set(None);
+            if pdf_pages.is_empty() {
+                return;
+            }
+            let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
+            let fname = format!("{stem}.pdf");
+            if let Some(win) = web_sys::window() {
+                let nav = win.navigator();
+                let u8arr = js_sys::Uint8Array::from(pdf_bytes.as_slice());
+                let parts = js_sys::Array::of1(&u8arr);
+                let bag = web_sys::FilePropertyBag::new();
+                bag.set_type("application/pdf");
+                if let Ok(file) =
+                    web_sys::File::new_with_u8_array_sequence_and_options(&parts, &fname, &bag)
+                {
+                    let files_arr = js_sys::Array::of1(&file);
+                    let share_data = js_sys::Object::new();
+                    let _ = js_sys::Reflect::set(
+                        &share_data,
+                        &wasm_bindgen::JsValue::from_str("title"),
+                        &wasm_bindgen::JsValue::from_str(&title),
+                    );
+                    let _ = js_sys::Reflect::set(
+                        &share_data,
+                        &wasm_bindgen::JsValue::from_str("files"),
+                        &files_arr,
+                    );
+                    if let Ok(share_fn_val) =
+                        js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("share"))
+                    {
+                        if let Ok(share_fn) = share_fn_val.dyn_into::<js_sys::Function>() {
+                            if let Ok(prom_val) = share_fn.call1(&nav, &share_data) {
+                                if let Ok(prom) = prom_val.dyn_into::<js_sys::Promise>() {
+                                    let _ = JsFuture::from(prom).await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = download_bytes(&pdf_bytes, "application/pdf", &fname);
+        });
+    };
+
+    let magnifier_point = Signal::derive(move || -> Option<Pt2> {
+        if !crop_mode.get() {
+            return None;
+        }
+        let q = crop_draft.get();
+        match crop_drag.get()? {
+            CropDragState::Corner(c) => Some(corner_get(&q, c)),
+            CropDragState::Edge { edge, .. } => {
+                let (ca, cb) = edge_corners(edge);
+                let a = corner_get(&q, ca);
+                let b = corner_get(&q, cb);
+                Some(Pt2 {
+                    x: (a.x + b.x) * 0.5,
+                    y: (a.y + b.y) * 0.5,
+                })
+            }
+        }
+    });
+
+    let magnifier_rgba_source = Signal::derive(move || -> Option<(Vec<u8>, u32, u32)> {
+        if !crop_mode.get() {
+            return None;
+        }
+        cached_live_rgba
+            .get()
+            .map(|(rgba, _, w, h)| (rgba, w, h))
+    });
+
     let redo_count = Signal::derive(move || {
         let aid = active_page.get().map(|p| p.id);
         aid.and_then(|id| erase_redo_stacks.get().get(&id).map(|v| v.len()))
@@ -2278,7 +2824,7 @@ pub fn CamScanner(
             <input
                 node_ref=file_input_ref
                 type="file"
-                accept="image/*,application/pdf,.pdf"
+                accept="image/*,application/pdf,.pdf,.zip,application/zip"
                 multiple
                 hidden
                 on:change=move |ev| {
@@ -2730,6 +3276,56 @@ pub fn CamScanner(
                                                         <Icon kind=IconKind::Image size=15 />
                                                         <span>"Download as PNG"</span>
                                                     </button>
+                                                    <button
+                                                        type="button"
+                                                        role="menuitem"
+                                                        on:click=move |_| {
+                                                            export_menu_open.set(false);
+                                                            run_export(ScanExportFormat::Docx);
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::FileText size=15 />
+                                                        <span>"Download as DOCX"</span>
+                                                    </button>
+                                                    {move || (pages.get().len() > 1).then(|| view! {
+                                                        <>
+                                                            <button
+                                                                type="button"
+                                                                role="menuitem"
+                                                                on:click=move |_| {
+                                                                    export_menu_open.set(false);
+                                                                    export_active_single(true);
+                                                                }
+                                                            >
+                                                                <Icon kind=IconKind::FileText size=15 />
+                                                                <span>"Current page as PDF"</span>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                role="menuitem"
+                                                                on:click=move |_| {
+                                                                    export_menu_open.set(false);
+                                                                    export_active_single(false);
+                                                                }
+                                                            >
+                                                                <Icon kind=IconKind::Image size=15 />
+                                                                <span>"Current page as JPG"</span>
+                                                            </button>
+                                                        </>
+                                                    })}
+                                                    {move || can_web_share.get().then(|| view! {
+                                                        <button
+                                                            type="button"
+                                                            role="menuitem"
+                                                            on:click=move |_| {
+                                                                export_menu_open.set(false);
+                                                                share_pdf_document();
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::Share2 size=15 />
+                                                            <span>"Share PDF…"</span>
+                                                        </button>
+                                                    })}
                                                 </div>
                                             </>
                                         })}
@@ -2864,6 +3460,10 @@ pub fn CamScanner(
                                                         on:pointercancel=on_crop_pointer_up
                                                         on:contextmenu=move |ev| ev.prevent_default()
                                                     >
+                                                        <CropMagnifier
+                                                            rgba_source=magnifier_rgba_source
+                                                            point=magnifier_point
+                                                        />
                                                         <svg class="scanner-crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
                                                             <path class="scanner-crop-mask" fill-rule="evenodd" d=mask_d />
                                                             <polygon
@@ -3278,10 +3878,34 @@ pub fn CamScanner(
                                                     <button
                                                         type="button"
                                                         class="btn quiet btn-sm"
+                                                        title="Rotate counter-clockwise 90°"
+                                                        on:click=move |_| rotate_active(-1)
+                                                    >
+                                                        <Icon kind=IconKind::RotateCcw size=14 />
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn quiet btn-sm"
                                                         title="Rotate 90° clockwise"
                                                         on:click=move |_| rotate_active(1)
                                                     >
                                                         <Icon kind=IconKind::RotateCw size=14 /><span class="hide-sm">"Rotate"</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn quiet btn-sm"
+                                                        title="Automatically detect orientation and rotate all pages upright"
+                                                        on:click=auto_orient_all
+                                                    >
+                                                        <Icon kind=IconKind::Compass size=14 /><span class="hide-sm">"Auto-orient all"</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn quiet btn-sm"
+                                                        title="Detect page edges and auto-crop all pages"
+                                                        on:click=move |_| auto_crop_all()
+                                                    >
+                                                        <Icon kind=IconKind::ScanLine size=14 /><span class="hide-sm">"Auto-crop all"</span>
                                                     </button>
                                                     <div class="spacer" />
                                                     <button
@@ -3441,7 +4065,7 @@ pub fn CamScanner(
                                             />
                                         </label>
 
-                                        <div class="scanner-panel-actions" style="margin-top: 1rem; border-top: 1px solid var(--line); padding-top: 1rem;">
+                                        <div class="scanner-panel-actions" style="margin-top: 1rem; border-top: 1px solid var(--line); padding-top: 1rem; display: flex; flex-wrap: wrap; gap: 6px;">
                                             <button
                                                 type="button"
                                                 class="btn quiet btn-sm"
@@ -3465,14 +4089,29 @@ pub fn CamScanner(
                                                         pages.update(|list| {
                                                             for it in list.iter_mut() {
                                                                 it.filter = cur.filter;
-                                                                it.adj = cur.adj;
                                                             }
                                                         });
-                                                        toast.success("Applied filter & adjustments to all pages.");
+                                                        toast.success("Applied filter to all pages.");
                                                     }
                                                 }
                                             >
-                                                <Icon kind=IconKind::Copy size=13 /><span>"Apply All to All Pages"</span>
+                                                <Icon kind=IconKind::Copy size=13 /><span>"Filter -> All"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn quiet btn-sm"
+                                                on:click=move |_| {
+                                                    if let Some(cur) = active_page.get_untracked() {
+                                                        pages.update(|list| {
+                                                            for it in list.iter_mut() {
+                                                                it.adj = cur.adj;
+                                                            }
+                                                        });
+                                                        toast.success("Applied adjustments to all pages.");
+                                                    }
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Sliders size=13 /><span>"Adjust -> All"</span>
                                             </button>
                                         </div>
                                     </section>

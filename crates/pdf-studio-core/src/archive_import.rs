@@ -241,8 +241,9 @@ fn build_code_entry(raw_path: &str, raw_bytes: &[u8]) -> Option<ExtractedCodeFil
     })
 }
 
-/// Pure-Rust PKZIP reader supporting Stored (method 0) and Deflate (method 8) entries via Central Directory.
-pub fn extract_zip_archive_bytes(bytes: &[u8]) -> Result<Vec<ExtractedCodeFile>, String> {
+/// Pure-Rust PKZIP reader returning `(raw_entry_name, decoded_bytes)` for all non-directory,
+/// non-ignored entries (supports Stored method 0 and Deflate method 8 via Central Directory).
+pub fn extract_zip_raw_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     if bytes.len() < 22 {
         return Err("Invalid or truncated ZIP archive.".to_string());
     }
@@ -264,7 +265,7 @@ pub fn extract_zip_archive_bytes(bytes: &[u8]) -> Result<Vec<ExtractedCodeFile>,
         bytes[eocd + 19],
     ]) as usize;
 
-    let mut out = Vec::new();
+    let mut raw_out = Vec::new();
     let mut pos = cd_offset;
     for _ in 0..total_entries {
         if pos + 46 > bytes.len() || bytes[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
@@ -322,11 +323,21 @@ pub fn extract_zip_archive_bytes(bytes: &[u8]) -> Result<Vec<ExtractedCodeFile>,
             }
             _ => continue,
         };
+        raw_out.push((raw_name, decoded_bytes));
+    }
+
+    Ok(raw_out)
+}
+
+/// Pure-Rust PKZIP reader supporting Stored (method 0) and Deflate (method 8) entries via Central Directory.
+pub fn extract_zip_archive_bytes(bytes: &[u8]) -> Result<Vec<ExtractedCodeFile>, String> {
+    let raw_entries = extract_zip_raw_entries(bytes)?;
+    let mut out = Vec::new();
+    for (raw_name, decoded_bytes) in raw_entries {
         if let Some(entry) = build_code_entry(&raw_name, &decoded_bytes) {
             out.push(entry);
         }
     }
-
     Ok(normalize_extracted_files(out))
 }
 

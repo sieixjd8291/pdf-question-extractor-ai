@@ -23,7 +23,7 @@ fn format_bytes(bytes: usize) -> String {
     format!("{:.1} MB", (bytes as f64) / (1024.0 * 1024.0))
 }
 
-async fn read_browser_files(file_list: web_sys::FileList) -> Result<(Vec<ExtractedCodeFile>, String), String> {
+pub async fn read_browser_files(file_list: web_sys::FileList) -> Result<(Vec<ExtractedCodeFile>, String), String> {
     let count = file_list.length();
     if count == 0 {
         return Ok((Vec::new(), String::new()));
@@ -53,6 +53,7 @@ async fn read_browser_files(file_list: web_sys::FileList) -> Result<(Vec<Extract
 
     let mut out = Vec::new();
     let mut first_name = String::new();
+    let mut folder_root: Option<String> = None;
     for i in 0..count {
         let Some(file) = file_list.get(i) else {
             continue;
@@ -61,11 +62,20 @@ async fn read_browser_files(file_list: web_sys::FileList) -> Result<(Vec<Extract
         if first_name.is_empty() {
             first_name = fname.clone();
         }
-        let rel_path = js_sys::Reflect::get(&file, &wasm_bindgen::JsValue::from_str("webkitRelativePath"))
+        let rel_opt = js_sys::Reflect::get(&file, &wasm_bindgen::JsValue::from_str("webkitRelativePath"))
             .ok()
             .and_then(|v| v.as_string())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| fname.clone());
+            .filter(|s| !s.trim().is_empty());
+        if folder_root.is_none() {
+            if let Some(ref rp) = rel_opt {
+                if let Some((top, _)) = rp.split_once('/') {
+                    if !top.trim().is_empty() {
+                        folder_root = Some(top.trim().to_string());
+                    }
+                }
+            }
+        }
+        let rel_path = rel_opt.unwrap_or_else(|| fname.clone());
 
         let Ok(buf) = JsFuture::from(file.array_buffer()).await else {
             continue;
@@ -90,7 +100,9 @@ async fn read_browser_files(file_list: web_sys::FileList) -> Result<(Vec<Extract
             });
         }
     }
-    let source = if count == 1 {
+    let source = if let Some(root) = folder_root {
+        root
+    } else if count == 1 {
         first_name
     } else {
         format!("{count} Files")
@@ -104,6 +116,7 @@ pub fn ImportWorkspaceModal(
     active_project: Signal<Option<LatexProjectNode>>,
     on_import: Callback<(Vec<ExtractedCodeFile>, IntegrationOptions)>,
     on_close: Callback<()>,
+    #[prop(optional)] initial_files: Option<Signal<Option<(Vec<ExtractedCodeFile>, String)>>>,
 ) -> impl IntoView {
     let loading = RwSignal::new(false);
     let error_msg = RwSignal::new(Option::<String>::None);
@@ -112,13 +125,12 @@ pub fn ImportWorkspaceModal(
     let mode = RwSignal::new(ImportMode::NewProject);
     let project_name = RwSignal::new(String::new());
     let drag_active = RwSignal::new(false);
+    let folder_input_ref = NodeRef::<leptos::html::Input>::new();
 
     Effect::new(move |_| {
-        if !is_open.get() {
-            analysis.set(None);
-            error_msg.set(None);
-            loading.set(false);
-            drag_active.set(false);
+        if let Some(el) = folder_input_ref.get() {
+            let _ = el.set_attribute("webkitdirectory", "");
+            let _ = el.set_attribute("directory", "");
         }
     });
 
@@ -141,6 +153,21 @@ pub fn ImportWorkspaceModal(
         source_name.set(src);
         analysis.set(Some(a));
     };
+
+    Effect::new(move |_| {
+        if !is_open.get() {
+            analysis.set(None);
+            error_msg.set(None);
+            loading.set(false);
+            drag_active.set(false);
+        } else if let Some(sig) = initial_files {
+            if let Some((files, src)) = sig.get() {
+                if !files.is_empty() {
+                    apply_extracted(files, src);
+                }
+            }
+        }
+    });
 
     let on_file_input = move |ev: web_sys::Event| {
         let Some(target) = ev.target() else { return };
@@ -325,6 +352,44 @@ pub fn ImportWorkspaceModal(
                                                 </div>
                                             })}
 
+                                            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;font-size:12px;">
+                                                <span style="font-weight:600;color:var(--secondary);">
+                                                    {format!("{selected_count} of {} selected", curr.files.len())}
+                                                </span>
+                                                <div style="display:flex;gap:6px;">
+                                                    <button
+                                                        type="button"
+                                                        class="btn quiet btn-sm"
+                                                        on:click=move |_| {
+                                                            analysis.update(|opt| {
+                                                                if let Some(ref mut a) = opt {
+                                                                    for item in &mut a.files {
+                                                                        item.selected = true;
+                                                                    }
+                                                                }
+                                                            });
+                                                        }
+                                                    >
+                                                        "Select all"
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn quiet btn-sm"
+                                                        on:click=move |_| {
+                                                            analysis.update(|opt| {
+                                                                if let Some(ref mut a) = opt {
+                                                                    for item in &mut a.files {
+                                                                        item.selected = false;
+                                                                    }
+                                                                }
+                                                            });
+                                                        }
+                                                    >
+                                                        "Deselect all"
+                                                    </button>
+                                                </div>
+                                            </div>
+
                                             <div style="max-height:200px;overflow-y:auto;border:1px solid var(--line);border-radius:var(--r-sm);padding:6px;margin-bottom:14px;">
                                                 {curr.files.iter().map(|f| {
                                                     let f_path = f.path.clone();
@@ -401,6 +466,17 @@ pub fn ImportWorkspaceModal(
                                                     <input
                                                         type="file"
                                                         accept=".zip,.tar,.tar.gz,.tgz,application/zip,application/x-tar,application/gzip"
+                                                        hidden
+                                                        on:change=on_file_input
+                                                    />
+                                                </label>
+                                                <label class="btn secondary btn-sm" style="cursor:pointer;">
+                                                    <Icon kind=IconKind::FolderUp size=14 />
+                                                    <span>"Choose Folder"</span>
+                                                    <input
+                                                        node_ref=folder_input_ref
+                                                        type="file"
+                                                        multiple
                                                         hidden
                                                         on:change=on_file_input
                                                     />

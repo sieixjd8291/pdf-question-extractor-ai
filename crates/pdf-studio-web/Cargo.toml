@@ -49,6 +49,7 @@ features = [
   "EventTarget",
   "File",
   "FileList",
+  "FilePropertyBag",
   "Headers",
   "History",
   "HtmlAnchorElement",

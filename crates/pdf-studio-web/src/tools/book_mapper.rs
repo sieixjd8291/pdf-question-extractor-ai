@@ -10,11 +10,13 @@ use crate::pdf_interop::{
     sanitize_export_stem,
 };
 use leptos::prelude::*;
+use pdf_studio_core::book_pagination::parse_imported_book_mapping_json;
 use pdf_studio_core::types::{AppMode, BookChapter, BookMappingResult, ChapterSource};
 use pdf_studio_export::zip_writer::ZipBuilder;
 use std::collections::HashMap;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
 
 #[derive(Clone, Copy)]
 struct ChapterColorInfo {
@@ -247,6 +249,63 @@ pub fn BookChapterMapperView(
         if let Err(e) = download_bytes(raw.as_bytes(), "application/json", &fname) {
             toast.error(e);
         }
+    };
+
+    let handle_import_json = move |ev: web_sys::Event| {
+        let Some(input) = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+        else {
+            return;
+        };
+        let Some(file) = input.files().and_then(|fl| fl.get(0)) else {
+            return;
+        };
+        let tot = total_pages.get_untracked();
+        wasm_bindgen_futures::spawn_local(async move {
+            let Ok(buf) = JsFuture::from(file.array_buffer()).await else {
+                toast.error("Failed to read JSON file.");
+                return;
+            };
+            let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+            let raw = String::from_utf8_lossy(&bytes);
+            match parse_imported_book_mapping_json(&raw, tot) {
+                Ok(parsed) => {
+                    let imported_chapters: Vec<BookChapter> = parsed
+                        .chapters
+                        .into_iter()
+                        .map(|c| {
+                            let s = c.start_page.unwrap_or(0);
+                            let e = c.end_page.unwrap_or(s);
+                            let count = if s > 0 && e >= s { e - s + 1 } else { 0 };
+                            BookChapter {
+                                chapter_index: c.chapter_index as i32,
+                                chapter_title: c.chapter_title,
+                                start_page: s,
+                                end_page: e,
+                                page_count: Some(count),
+                                first_page_preview: None,
+                                last_page_preview: None,
+                                source: Some(ChapterSource::Manual),
+                            }
+                        })
+                        .collect();
+                    let n = imported_chapters.len();
+                    mapping_result.update(|opt| {
+                        if let Some(ref mut m) = opt {
+                            if !parsed.book_title.trim().is_empty() {
+                                m.book_title = parsed.book_title;
+                            }
+                            m.total_discovered_chapters = n;
+                            m.chapters = imported_chapters;
+                        }
+                    });
+                    toast.success(format!("Imported {n} chapter(s) from JSON."));
+                }
+                Err(e) => toast.error(e),
+            }
+            input.set_value("");
+        });
     };
 
     let handle_download_zip = move |_| {
@@ -489,6 +548,21 @@ pub fn BookChapterMapperView(
                         <Icon kind=IconKind::FileJson size=14 />
                         "Save JSON"
                     </button>
+
+                    <label
+                        class="btn secondary btn-sm"
+                        style="cursor: pointer;"
+                        title="Import a saved chapter mapping JSON file"
+                    >
+                        <Icon kind=IconKind::Upload size=14 />
+                        "Import JSON"
+                        <input
+                            type="file"
+                            accept=".json,application/json"
+                            hidden
+                            on:change=handle_import_json
+                        />
+                    </label>
 
                     <button
                         id="export-zip-btn"

@@ -222,5 +222,16 @@ mod tests {
         assert!((spread.full_quad.tl.y - 0.15).abs() < 0.03, "tl.y={}", spread.full_quad.tl.y);
         assert!((spread.full_quad.br.x - 0.85).abs() < 0.03, "br.x={}", spread.full_quad.br.x);
         assert!((spread.full_quad.br.y - 0.85).abs() < 0.03, "br.y={}", spread.full_quad.br.y);
+
+        // Verify ridge-based local edge snapping pulls nearby point onto document boundary
+        let field = super::edge_detector::prepare_local_edges(&rgba, w, h);
+        let near_tl = Pt2 { x: 0.165, y: 0.165 };
+        let snapped = field
+            .snap_point_to_ridge(near_tl, 400.0, 480.0, 22.0)
+            .expect("expected snap to paper ridge");
+        assert!(
+            (snapped.x - 0.15).abs() < 0.025 || (snapped.y - 0.15).abs() < 0.025,
+            "snapped={snapped:?}"
+        );
     }
 }
