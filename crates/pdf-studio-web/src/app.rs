@@ -400,7 +400,7 @@ pub fn App() -> impl IntoView {
                             <LaTeXStudio
                                 workspace=workspace
                                 initial_project_id=Signal::derive(move || opened_project_id.get())
-                                _auto_repair=settings.get().latex_auto_repair.unwrap_or(true)
+                                auto_repair=Signal::derive(move || settings.get().latex_auto_repair.unwrap_or(true))
                             />
                         }.into_any()
                     } else if mode == AppMode::CamScanner {
