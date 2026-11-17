@@ -2046,6 +2046,39 @@ pub fn CamScanner(
         busy.set(None);
     };
 
+    let auto_crop_active = move |_| {
+        let Some(cur) = active_page.get_untracked() else {
+            return;
+        };
+        if busy.get_untracked().is_some() {
+            return;
+        }
+        busy.set(Some("Detecting page edges…".to_string()));
+        if let Some(q) = detect_quad_for_bytes(&cur.jpeg_bytes, cur.rotation) {
+            let is_full = same_quad(&q, &FULL_IMAGE_QUAD);
+            let pid = cur.id.clone();
+            pages.update(|list| {
+                if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
+                    if !is_full {
+                        item.quad = Some(q);
+                    } else if item.crop_revision == 0 {
+                        item.quad = None;
+                    }
+                    item.auto_detected_quad = Some(q);
+                }
+            });
+            busy.set(None);
+            if is_full {
+                toast.info("No clear page edges found. Open Crop to set them manually.");
+            } else {
+                toast.success("Page auto-cropped.");
+            }
+        } else {
+            busy.set(None);
+            toast.info("No clear page edges found. Open Crop to set them manually.");
+        }
+    };
+
     let auto_orient_all = move |_| {
         let snapshot = pages.get_untracked();
         if snapshot.is_empty() {
@@ -2253,9 +2286,6 @@ pub fn CamScanner(
 
     // Wire SettingsModal custom events + Escape + Ctrl+Z/Y in erase mode + window resize + pointer sort + beforeunload
     if let Some(win) = web_sys::window() {
-        let on_orient_active = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
-            auto_orient_active(web_sys::MouseEvent::new("click").unwrap());
-        });
         let on_orient_all = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
             auto_orient_all(web_sys::MouseEvent::new("click").unwrap());
         });
@@ -2434,10 +2464,6 @@ pub fn CamScanner(
             });
 
         let _ = win.add_event_listener_with_callback(
-            "camscanner-auto-orient-active",
-            on_orient_active.as_ref().unchecked_ref(),
-        );
-        let _ = win.add_event_listener_with_callback(
             "camscanner-auto-orient-all",
             on_orient_all.as_ref().unchecked_ref(),
         );
@@ -2468,7 +2494,6 @@ pub fn CamScanner(
 
         let listeners = StoredValue::new_local(Some((
             win.clone(),
-            on_orient_active,
             on_orient_all,
             on_crop_all,
             on_keydown,
@@ -2481,7 +2506,6 @@ pub fn CamScanner(
             let _ = listeners.try_update_value(|slot| {
                 if let Some((
                     w,
-                    cb_orient_active,
                     cb_orient_all,
                     cb_crop_all,
                     cb_keydown,
@@ -2491,10 +2515,6 @@ pub fn CamScanner(
                     cb_beforeunload,
                 )) = slot.take()
                 {
-                    let _ = w.remove_event_listener_with_callback(
-                        "camscanner-auto-orient-active",
-                        cb_orient_active.as_ref().unchecked_ref(),
-                    );
                     let _ = w.remove_event_listener_with_callback(
                         "camscanner-auto-orient-all",
                         cb_orient_all.as_ref().unchecked_ref(),
@@ -4923,18 +4943,18 @@ pub fn CamScanner(
                                                 <button
                                                     type="button"
                                                     class="btn quiet btn-sm"
-                                                    title="Automatically detect orientation and rotate all pages upright"
-                                                    on:click=auto_orient_all
+                                                    title="Automatically detect orientation and rotate this page upright"
+                                                    on:click=auto_orient_active
                                                 >
-                                                    <Icon kind=IconKind::Compass size=14 /><span class="hide-sm">"Auto-orient all"</span>
+                                                    <Icon kind=IconKind::Compass size=14 /><span class="hide-sm">"Auto-orient"</span>
                                                 </button>
                                                 <button
                                                     type="button"
                                                     class="btn quiet btn-sm"
-                                                    title="Detect page edges and auto-crop all pages"
-                                                    on:click=move |_| auto_crop_all()
+                                                    title="Detect page edges and auto-crop this page"
+                                                    on:click=auto_crop_active
                                                 >
-                                                    <Icon kind=IconKind::ScanLine size=14 /><span class="hide-sm">"Auto-crop all"</span>
+                                                    <Icon kind=IconKind::ScanLine size=14 /><span class="hide-sm">"Auto-crop"</span>
                                                 </button>
                                                 <div class="spacer" />
                                                 <button
