@@ -1,9 +1,8 @@
 .git
 .env
 .env.*
-reference/**
-pdf-question-extractor-ai-main/**
-pdf-question-extractor-ai-main(old_project)/**
+node_modules/**
+pnpm-lock.yaml
 target/**
 !target/release
 !target/x86_64-unknown-linux-gnu/release/**
