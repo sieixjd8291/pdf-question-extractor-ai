@@ -3543,8 +3543,10 @@ pub fn SampleFontDialog(
     let file_ref = NodeRef::<leptos::html::Input>::new();
 
     on_cleanup(move || {
-        for s in samples.get_untracked() {
-            revoke_blob_url(&s.url);
+        if let Some(list) = samples.try_get_untracked() {
+            for s in list {
+                revoke_blob_url(&s.url);
+            }
         }
     });
 
