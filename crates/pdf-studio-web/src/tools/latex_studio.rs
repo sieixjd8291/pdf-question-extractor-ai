@@ -339,7 +339,7 @@ fn LaTeXPdfViewer(
     });
 
     on_cleanup(move || {
-        if let Some(h) = doc_handle.get_untracked() {
+        if let Some(h) = doc_handle.try_get_untracked().flatten() {
             close_pdf_document(h);
         }
     });
@@ -551,12 +551,12 @@ fn LaTeXRepairAssistant(
     });
 
     on_cleanup(move || {
-        abort_ctrl.update_value(|slot| {
+        let _ = abort_ctrl.try_update_value(|slot| {
             if let Some(ctrl) = slot.take() {
                 ctrl.abort();
             }
         });
-        repairing.set(false);
+        let _ = repairing.try_set(false);
     });
 
     let start_repair = move |automatic: bool| {
@@ -880,7 +880,7 @@ pub fn LaTeXStudio(
         );
         let cb_stored = StoredValue::new_local(Some(cb));
         on_cleanup(move || {
-            cb_stored.update_value(|slot| {
+            let _ = cb_stored.try_update_value(|slot| {
                 if let Some(c) = slot.take() {
                     let _ = win_rm.remove_event_listener_with_callback(
                         LATEX_AUTOCOMPILE_EVENT,

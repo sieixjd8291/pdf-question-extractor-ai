@@ -1400,9 +1400,14 @@ fn make_canvas(w: u32, h: u32) -> Option<(web_sys::HtmlCanvasElement, web_sys::C
     Some((canvas, ctx))
 }
 
+fn release_canvas(canvas: &web_sys::HtmlCanvasElement) {
+    canvas.set_width(0);
+    canvas.set_height(0);
+}
+
 fn measure_units(units: &[String], font: &HandwritingFont) -> Vec<f32> {
     let mut out = vec![50.0f32; units.len() + 1];
-    let Some((_c, ctx)) = make_canvas(32, 32) else {
+    let Some((c, ctx)) = make_canvas(32, 32) else {
         out[units.len()] = (28.0 * font.size_adjust) as f32;
         return out;
     };
@@ -1417,6 +1422,7 @@ fn measure_units(units: &[String], font: &HandwritingFont) -> Vec<f32> {
         .map(|m| m.width())
         .unwrap_or(28.0 * font.size_adjust);
     out[units.len()] = (if sp > 1.0 { sp } else { 28.0 * font.size_adjust }) as f32;
+    release_canvas(&c);
     out
 }
 
@@ -2153,9 +2159,12 @@ pub fn render_template_thumb_data_url(template_id: u32, page_size: PageSizeId) -
         7919,
     );
     let (canvas, ctx) = make_canvas(w, h)?;
-    let img_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&rgba), w, h).ok()?;
-    ctx.put_image_data(&img_data, 0.0, 0.0).ok()?;
-    canvas.to_data_url_with_type("image/jpeg").ok()
+    let img_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&rgba), w, h).ok();
+    let res = img_data
+        .and_then(|d| ctx.put_image_data(&d, 0.0, 0.0).ok())
+        .and_then(|_| canvas.to_data_url_with_type("image/jpeg").ok());
+    release_canvas(&canvas);
+    res
 }
 
 pub struct RenderPageParams<'a> {
@@ -2414,6 +2423,7 @@ pub fn render_page_to_canvas(
                 let _ = ctx.set_global_composite_operation("multiply");
             }
         }
+        release_canvas(&ink_canvas);
     }
 
     // 3. Diagram overlays (baked into canvas during export; rendered as interactive DOM in live preview)
@@ -2575,6 +2585,7 @@ async fn read_file_data_url_and_image(file: &web_sys::File, max_edge: u32) -> Re
     let out_url = c
         .to_data_url_with_type(if mime == "image/png" { "image/png" } else { "image/jpeg" })
         .unwrap_or(raw_url);
+    release_canvas(&c);
     let out_img = load_html_image(&out_url).await?;
     Ok((out_url, out_img))
 }
@@ -2645,21 +2656,25 @@ async fn tint_diagram_data_url(src: &str, hex_color: &str) -> Option<(String, we
     let w = img.natural_width().max(1);
     let h = img.natural_height().max(1);
     let (canvas, ctx) = make_canvas(w, h)?;
-    ctx.draw_image_with_html_image_element(&img, 0.0, 0.0).ok()?;
-    let img_data = ctx.get_image_data(0.0, 0.0, w as f64, h as f64).ok()?;
-    let mut d = img_data.data().0;
-    let (tr, tg, tb) = parse_hex_rgb(hex_color);
-    for px in d.chunks_exact_mut(4) {
-        let lum = (px[0] as f64 * 0.299 + px[1] as f64 * 0.587 + px[2] as f64 * 0.114) / 255.0;
-        let a = (1.0 - lum).max(0.0).powf(0.75) * (px[3] as f64 / 255.0);
-        px[0] = tr;
-        px[1] = tg;
-        px[2] = tb;
-        px[3] = ((a * 1.35).min(1.0) * 255.0).round() as u8;
-    }
-    let out_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&d), w, h).ok()?;
-    ctx.put_image_data(&out_data, 0.0, 0.0).ok()?;
-    let url = canvas.to_data_url_with_type("image/png").ok()?;
+    let url_opt = (|| -> Option<String> {
+        ctx.draw_image_with_html_image_element(&img, 0.0, 0.0).ok()?;
+        let img_data = ctx.get_image_data(0.0, 0.0, w as f64, h as f64).ok()?;
+        let mut d = img_data.data().0;
+        let (tr, tg, tb) = parse_hex_rgb(hex_color);
+        for px in d.chunks_exact_mut(4) {
+            let lum = (px[0] as f64 * 0.299 + px[1] as f64 * 0.587 + px[2] as f64 * 0.114) / 255.0;
+            let a = (1.0 - lum).max(0.0).powf(0.75) * (px[3] as f64 / 255.0);
+            px[0] = tr;
+            px[1] = tg;
+            px[2] = tb;
+            px[3] = ((a * 1.35).min(1.0) * 255.0).round() as u8;
+        }
+        let out_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&d), w, h).ok()?;
+        ctx.put_image_data(&out_data, 0.0, 0.0).ok()?;
+        canvas.to_data_url_with_type("image/png").ok()
+    })();
+    release_canvas(&canvas);
+    let url = url_opt?;
     let tinted_img = load_html_image(&url).await.ok()?;
     Some((url, tinted_img))
 }
@@ -2976,13 +2991,13 @@ pub fn AssignmentMaker() -> impl IntoView {
                     }
                 }
                 if !restored.is_empty() {
-                    custom_fonts.update(|list| {
+                    let _ = custom_fonts.try_update(|list| {
                         for entry in restored {
                             list.retain(|x| x.family != entry.family);
                             list.push(entry);
                         }
                     });
-                    font_ready_tick.update(|t| *t = t.wrapping_add(1));
+                    let _ = font_ready_tick.try_update(|t| *t = t.wrapping_add(1));
                 }
             });
         }
@@ -2990,7 +3005,7 @@ pub fn AssignmentMaker() -> impl IntoView {
         for dg in existing_diagrams {
             wasm_bindgen_futures::spawn_local(async move {
                 if let Ok(img) = load_html_image(&dg.src).await {
-                    diagram_images.update(|m| {
+                    let _ = diagram_images.try_update(|m| {
                         m.insert(dg.id, img);
                     });
                 }
@@ -3001,22 +3016,29 @@ pub fn AssignmentMaker() -> impl IntoView {
 
     // Generate ink-tinted diagram variants reactively whenever `d.tint` or active ink color changes
     Effect::new(move |_| {
-        let d = doc.get();
-        let ink_hex = d.settings.ink_color();
+        let (ink_hex, tinted_specs) = doc.with(|d| {
+            let hex = d.settings.ink_color();
+            let specs: Vec<(String, String)> = d
+                .diagrams
+                .iter()
+                .filter(|dg| dg.tint)
+                .map(|dg| (dg.id.clone(), dg.src.clone()))
+                .collect();
+            (hex, specs)
+        });
+        if tinted_specs.is_empty() {
+            return;
+        }
         let known = tinted_diagrams.get_untracked();
-        for dg in d.diagrams {
-            if !dg.tint {
-                continue;
-            }
-            let key = format!("{}|{ink_hex}", dg.id);
+        for (dg_id, src) in tinted_specs {
+            let key = format!("{dg_id}|{ink_hex}");
             if known.contains_key(&key) {
                 continue;
             }
-            let src = dg.src.clone();
             let hex = ink_hex.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 if let Some(pair) = tint_diagram_data_url(&src, &hex).await {
-                    tinted_diagrams.update(|m| {
+                    let _ = tinted_diagrams.try_update(|m| {
                         m.insert(key, pair);
                     });
                 }
@@ -3035,8 +3057,9 @@ pub fn AssignmentMaker() -> impl IntoView {
     let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
 
     // Generate template thumbnails via `hw_paper::render` whenever pageSize changes
+    let page_size_memo = Memo::new(move |_| doc.with(|d| d.settings.page_size));
     Effect::new(move |_| {
-        let ps = doc.get().settings.page_size;
+        let ps = page_size_memo.get();
         let ps_key = match ps {
             PageSizeId::A4 => "a4",
             PageSizeId::Letter => "letter",
@@ -3045,16 +3068,78 @@ pub fn AssignmentMaker() -> impl IntoView {
         let cur = template_thumbs.get_untracked();
         let mut added = HashMap::new();
         for t in PAPER_TEMPLATES {
-            let k = format!("{ps_key}|{}", t.id);
-            if !cur.contains_key(&k) {
+            let key = format!("{}:{ps_key}", t.id);
+            if !cur.contains_key(&key) {
                 if let Some(url) = render_template_thumb_data_url(t.id, ps) {
-                    added.insert(k, url);
+                    added.insert(key, url);
                 }
             }
         }
         if !added.is_empty() {
             template_thumbs.update(|m| m.extend(added));
         }
+    });
+
+    // Load stock paper image when stock paper is selected
+    let stock_needed_memo = Memo::new(move |_| {
+        doc.with(|d| {
+            let mut needed: Vec<String> = Vec::new();
+            if let Some(PaperChoice::Stock { ref id }) = d.settings.paper {
+                needed.push(id.clone());
+            }
+            for p in d.page_papers.values() {
+                if let PaperChoice::Stock { ref id } = p {
+                    if !needed.contains(id) {
+                        needed.push(id.clone());
+                    }
+                }
+            }
+            needed
+        })
+    });
+    Effect::new(move |_| {
+        let needed = stock_needed_memo.get();
+        if needed.is_empty() {
+            return;
+        }
+        let loaded = page_images.get_untracked();
+        for id in needed {
+            let key = format!("stock:{id}");
+            if loaded.contains_key(&key) {
+                continue;
+            }
+            if let Some(stock) = find_stock_paper(&id) {
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok(img) = load_html_image(stock.src).await {
+                        let _ = page_images.try_update(|m| {
+                            m.insert(key, img.clone());
+                        });
+                        let _ = doc_photo.try_set(Some(img));
+                    }
+                });
+            }
+        }
+    });
+
+    // Ensure web handwriting fonts are loaded into `document.fonts` only when font selection changes
+    let font_selection_memo = Memo::new(move |_| {
+        doc.with(|d| {
+            (
+                d.settings.font_family.clone(),
+                d.settings.font_family_b.clone(),
+                d.settings.combine_fonts,
+            )
+        })
+    });
+    Effect::new(move |_| {
+        let (fam_a, fam_b, combine) = font_selection_memo.get();
+        wasm_bindgen_futures::spawn_local(async move {
+            load_browser_font(&fam_a, "Handwriting Page 123").await;
+            if combine {
+                load_browser_font(&fam_b, "Handwriting Page 123").await;
+            }
+            let _ = font_ready_tick.try_update(|t| *t = t.wrapping_add(1));
+        });
     });
 
     // Load stock paper image when stock paper is selected
@@ -3124,8 +3209,7 @@ pub fn AssignmentMaker() -> impl IntoView {
     });
 
     // Global keyboard shortcuts (Ctrl/Cmd+Z, Ctrl/Cmd+Y, Arrow nudging for selected arrange block)
-    Effect::new(move |_| {
-        let Some(win) = web_sys::window() else { return };
+    if let Some(win) = web_sys::window() {
         let cb = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
             if let Some(target) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
                 let tag = target.tag_name().to_ascii_uppercase();
@@ -3150,27 +3234,27 @@ pub fn AssignmentMaker() -> impl IntoView {
                 return;
             }
 
-            if ev.key() == "Escape" && qb_open.get_untracked().is_some() {
-                qb_open.set(None);
+            if ev.key() == "Escape" && qb_open.try_get_untracked().flatten().is_some() {
+                let _ = qb_open.try_set(None);
                 return;
             }
 
             if matches!(ev.key().as_str(), "Delete" | "Backspace") {
-                if let Some(sel_dg) = selected_diagram.get_untracked() {
+                if let Some(sel_dg) = selected_diagram.try_get_untracked().flatten() {
                     ev.prevent_default();
                     update_doc.run((
                         Box::new(move |d| d.diagrams.retain(|x| x.id != sel_dg)),
                         false,
                     ));
-                    selected_diagram.set(None);
+                    let _ = selected_diagram.try_set(None);
                     return;
                 }
             }
 
-            let (_sel_pg, sel_ids) = arrange_sel.get_untracked();
+            let Some((_sel_pg, sel_ids)) = arrange_sel.try_get_untracked() else { return };
             if !sel_ids.is_empty() {
                 if ev.key() == "Escape" {
-                    arrange_sel.update(|s| s.1.clear());
+                    let _ = arrange_sel.try_update(|s| s.1.clear());
                     return;
                 }
                 let step = if ev.shift_key() { 10.0 } else { 2.0 };
@@ -3202,8 +3286,16 @@ pub fn AssignmentMaker() -> impl IntoView {
             }
         });
         let _ = win.add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
-        cb.forget();
-    });
+        let win_rm = win.clone();
+        let kb_stored = StoredValue::new_local(Some(cb));
+        on_cleanup(move || {
+            let _ = kb_stored.try_update_value(|slot| {
+                if let Some(c) = slot.take() {
+                    let _ = win_rm.remove_event_listener_with_callback("keydown", c.as_ref().unchecked_ref());
+                }
+            });
+        });
+    }
 
     // Export runner (PDF, DOCX, JPG, PNG, ZIP — 100% pure Rust via `pdf_studio_export`)
     let run_export = Callback::new(move |(format, active_only): (ExportFormat, bool)| {
@@ -3338,6 +3430,7 @@ pub fn AssignmentMaker() -> impl IntoView {
                 }
                 ExportFormat::Docx => {}
             }
+            release_canvas(&scratch);
             export_busy.set(None);
         });
     });
@@ -6017,34 +6110,114 @@ fn HandwritingPageArticle(
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let frame_ref = NodeRef::<leptos::html::Div>::new();
 
-    // Repaint canvas reactively whenever document, layout, fonts, loaded images, or active guide changes
+    let preview_scale: f64 = web_sys::window()
+        .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())
+        .map(|mq| if mq.matches() { 0.6 } else { 1.0 })
+        .unwrap_or(1.0);
+
+    let raf_handle = StoredValue::new(0i32);
+    let settle_handle = StoredValue::new(0i32);
+
+    let paint_canvas = move |fast_mode: bool| {
+        let Some(canvas) = canvas_ref.get_untracked() else { return };
+        let Some(ag) = active_guide.try_get_untracked() else { return };
+        let _ = doc.try_with_untracked(|d| {
+            let _ = composed.try_with_untracked(|comp| {
+                let _ = custom_fonts.try_with_untracked(|cf| {
+                    let _ = doc_photo.try_with_untracked(|d_photo| {
+                        let _ = page_images.try_with_untracked(|p_imgs| {
+                            let _ = diagram_images.try_with_untracked(|dg_imgs| {
+                                let params = RenderPageParams {
+                                    doc: d,
+                                    composed: comp,
+                                    custom_fonts: cf,
+                                    doc_photo: d_photo.as_ref(),
+                                    page_images: p_imgs,
+                                    diagram_images: dg_imgs,
+                                    tinted_diagrams: None,
+                                    include_diagrams: false,
+                                    page: page_index,
+                                    scale: preview_scale,
+                                    guides: d.settings.show_guides,
+                                    active_guide: ag,
+                                    fast: fast_mode || ag.is_some(),
+                                };
+                                let _ = render_page_to_canvas(&canvas, &params);
+                            });
+                        });
+                    });
+                });
+            });
+        });
+    };
+
+    let raf_cb = StoredValue::new_local(Closure::<dyn FnMut()>::new(move || {
+        let _ = raf_handle.try_set_value(0);
+        paint_canvas(true);
+    }));
+    let settle_cb = StoredValue::new_local(Closure::<dyn FnMut()>::new(move || {
+        let _ = settle_handle.try_set_value(0);
+        if active_guide.try_get_untracked().flatten().is_none() {
+            paint_canvas(false);
+        }
+    }));
+
+    on_cleanup(move || {
+        if let Some(win) = web_sys::window() {
+            if let Some(r) = raf_handle.try_get_value() {
+                if r != 0 {
+                    let _ = win.cancel_animation_frame(r);
+                    let _ = raf_handle.try_set_value(0);
+                }
+            }
+            if let Some(s) = settle_handle.try_get_value() {
+                if s != 0 {
+                    win.clear_timeout_with_handle(s);
+                    let _ = settle_handle.try_set_value(0);
+                }
+            }
+        }
+    });
+
+    // Two-stage incremental render pipeline (`useHandwritingPages.ts` parity):
+    // 1. Coalesced 60fps `requestAnimationFrame` pass (`fast: true`) for instant typing/slider responsiveness.
+    // 2. Settled 130ms pass (`fast: false`) for full WASM ink texture and paper rules once idle.
     Effect::new(move |_| {
-        let Some(canvas) = canvas_ref.get() else { return };
+        let Some(_canvas) = canvas_ref.get() else { return };
         let _ = font_ready_tick.get();
-        let d = doc.get();
-        let comp = composed.get();
-        let cf = custom_fonts.get();
-        let d_photo = doc_photo.get();
-        let p_imgs = page_images.get();
-        let dg_imgs = diagram_images.get();
+        doc.with(|_| ());
+        composed.with(|_| ());
+        custom_fonts.with(|_| ());
+        doc_photo.with(|_| ());
+        page_images.with(|_| ());
+        diagram_images.with(|_| ());
         let ag = active_guide.get();
 
-        let params = RenderPageParams {
-            doc: &d,
-            composed: &comp,
-            custom_fonts: &cf,
-            doc_photo: d_photo.as_ref(),
-            page_images: &p_imgs,
-            diagram_images: &dg_imgs,
-            tinted_diagrams: None,
-            include_diagrams: false,
-            page: page_index,
-            scale: 1.0,
-            guides: d.settings.show_guides,
-            active_guide: ag,
-            fast: ag.is_some(),
-        };
-        let _ = render_page_to_canvas(&canvas, &params);
+        let Some(win) = web_sys::window() else { return };
+
+        if raf_handle.get_value() == 0 {
+            raf_cb.with_value(|cb| {
+                if let Ok(id) = win.request_animation_frame(cb.as_ref().unchecked_ref()) {
+                    raf_handle.set_value(id);
+                }
+            });
+        }
+
+        let prev_settle = settle_handle.get_value();
+        if prev_settle != 0 {
+            win.clear_timeout_with_handle(prev_settle);
+            settle_handle.set_value(0);
+        }
+        if ag.is_none() {
+            settle_cb.with_value(|cb| {
+                if let Ok(tid) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    130,
+                ) {
+                    settle_handle.set_value(tid);
+                }
+            });
+        }
     });
 
     let pct = move |v: f64, total: u32| -> f64 { (v / (total.max(1) as f64)) * 100.0 };

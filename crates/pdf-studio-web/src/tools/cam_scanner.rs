@@ -1359,10 +1359,10 @@ pub fn CamScanner(
     on_cleanup(move || {
         stop_camera();
         if let Some(win) = web_sys::window() {
-            if let Some(tid) = thumbs_debounce_timer.get_untracked() {
+            if let Some(tid) = thumbs_debounce_timer.try_get_untracked().flatten() {
                 win.clear_timeout_with_handle(tid);
             }
-            if let Some(tid) = preview_hq_timer.get_untracked() {
+            if let Some(tid) = preview_hq_timer.try_get_untracked().flatten() {
                 win.clear_timeout_with_handle(tid);
             }
         }
@@ -2478,7 +2478,7 @@ pub fn CamScanner(
             on_beforeunload,
         )));
         on_cleanup(move || {
-            listeners.update_value(|slot| {
+            let _ = listeners.try_update_value(|slot| {
                 if let Some((
                     w,
                     cb_orient_active,
