@@ -129,6 +129,62 @@ mod tests {
                 "expected preserved dark ink for {filter:?}, got {ink_luma}"
             );
         }
+
+        // Original with neutral adjustments is an exact passthrough; with non-neutral adjustments it responds
+        let mut orig_buf = base.clone();
+        enhance_rgba_pixels(&mut orig_buf, w, h, ScanFilterId::Original, ScanAdjustments::default());
+        assert_eq!(orig_buf, base, "Original at neutral must be untouched passthrough");
+
+        let mut adj_buf = base.clone();
+        enhance_rgba_pixels(
+            &mut adj_buf,
+            w,
+            h,
+            ScanFilterId::Original,
+            ScanAdjustments {
+                brightness: 75.0,
+                contrast: 65.0,
+                sharpen: 30.0,
+                saturation: 50.0,
+            },
+        );
+        assert!(
+            adj_buf[(10 * w + 10) * 4] > base[(10 * w + 10) * 4],
+            "Original with brightness boost must brighten pixels"
+        );
+    }
+
+    #[test]
+    fn superscan_preserves_colored_stamps_while_gray_outputs_neutral_monochrome() {
+        let w = 64usize;
+        let h = 64usize;
+        let mut base = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if (24..40).contains(&x) && (24..40).contains(&y) {
+                    // Vivid blue stamp on shadowed paper
+                    base[i..i + 4].copy_from_slice(&[25, 70, 210, 255]);
+                } else {
+                    base[i..i + 4].copy_from_slice(&[205, 203, 198, 255]);
+                }
+            }
+        }
+        let mut ss = base.clone();
+        enhance_rgba_pixels(&mut ss, w, h, ScanFilterId::Superscan, ScanAdjustments::default());
+        let p = (32 * w + 32) * 4;
+        assert!(
+            ss[p + 2] > ss[p] + 80,
+            "SuperScan must preserve true blue stamp chroma, got RGB=({}, {}, {})",
+            ss[p],
+            ss[p + 1],
+            ss[p + 2]
+        );
+
+        let mut gr = base;
+        enhance_rgba_pixels(&mut gr, w, h, ScanFilterId::Gray, ScanAdjustments::default());
+        assert_eq!(gr[p], gr[p + 1]);
+        assert_eq!(gr[p + 1], gr[p + 2]);
     }
 
     #[test]

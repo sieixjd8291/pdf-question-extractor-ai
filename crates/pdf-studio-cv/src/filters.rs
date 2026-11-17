@@ -28,6 +28,16 @@ impl Default for ScanAdjustments {
     }
 }
 
+impl ScanAdjustments {
+    #[inline]
+    pub fn is_neutral(&self) -> bool {
+        (self.brightness - 50.0).abs() < 0.01
+            && (self.contrast - 50.0).abs() < 0.01
+            && self.sharpen.abs() < 0.01
+            && (self.saturation - 50.0).abs() < 0.01
+    }
+}
+
 #[inline]
 fn clamp_byte(v: f32) -> u8 {
     if v <= 0.0 {
@@ -60,7 +70,7 @@ fn soft_chroma(v: f32) -> f32 {
     sign * (CHROMA_LIN + (room * extra) / (extra + room))
 }
 
-/// Huang's O(1)-per-pixel running-histogram median filter.
+/// Huang's O(1)-per-pixel running-histogram median filter (1:1 port of `medianBlur` in `scannerFilters.ts`).
 pub fn median_blur(gray: &[u8], w: usize, h: usize, radius: isize) -> Vec<u8> {
     let mut out = vec![0u8; w * h];
     let mut hist = [0u32; 256];
@@ -254,6 +264,8 @@ struct IlluminationMap {
     inv: f32,
 }
 
+/// 1:1 port of `illuminationMap` in `scannerFilters.ts` (4x4 block average + box denoise
+/// + morphological closing + content-aware normalized convolution).
 fn illumination_map(gray: &[f32], w: usize, h: usize, sigma: f32) -> IlluminationMap {
     const DS: usize = 4;
     let sw = (w / DS).max(8);
@@ -367,6 +379,7 @@ fn unsharp_plane(plane: &mut [f32], w: usize, h: usize, amount: f32, sigma: f32,
     }
 }
 
+/// 1:1 port of `sharpenPass` in `scannerFilters.ts` (luminance-only unsharp mask with noise floor).
 fn sharpen_pass(d: &mut [u8], w: usize, h: usize, amount: f32) {
     if amount <= 0.0 || w < 3 || h < 3 {
         return;
@@ -392,11 +405,15 @@ fn sharpen_pass(d: &mut [u8], w: usize, h: usize, amount: f32) {
     }
 }
 
+/// 1:1 port of `toneAdjust` in `scannerFilters.ts` (brightness / contrast / saturation sliders).
 fn tone_adjust(d: &mut [u8], adj: ScanAdjustments) {
     let bright = (adj.brightness - 50.0) * 1.4;
     let contrast = 1.0 + (adj.contrast - 50.0) * 0.014;
     let sat = 1.0 + (adj.saturation - 50.0) * 0.02;
     let use_sat = (sat - 1.0).abs() > 0.01;
+    if !use_sat && bright.abs() < 0.01 && (contrast - 1.0).abs() < 0.001 {
+        return;
+    }
 
     for px in d.chunks_exact_mut(4) {
         let mut r = px[0] as f32;
@@ -414,6 +431,7 @@ fn tone_adjust(d: &mut [u8], adj: ScanAdjustments) {
     }
 }
 
+/// GRAYSCALE — exact 1:1 port of `applyGrayFilter` (`scannerFilters.ts` lines 823–879).
 fn apply_gray_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
     let mut y_plane = luma_plane(d);
     if user_sharpen > 0.0 {
@@ -430,14 +448,15 @@ fn apply_gray_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
             let i4 = i * 4;
             let m = sample_illumination(&bg, (x as f32 + 0.5) * inv - 0.5, fy).max(24.0);
             let rho = y_plane[i] / m;
-            let y_out = if rho >= 0.90 {
-                let u = ((rho - 0.90) / 0.10).min(1.0);
+            let y_out = if rho >= 0.91 {
+                let u = ((rho - 0.91) / 0.09).min(1.0);
                 248.0 + u * 7.0
             } else {
-                let t = (rho / 0.90).max(0.0);
-                let mut val = t.powf(1.32) * 248.0;
-                if val < 55.0 {
-                    val = (val / 55.0).powf(1.15) * 55.0;
+                let t = (rho / 0.91).max(0.0);
+                let t_dark = t.powf(1.52);
+                let mut val = t_dark * 248.0;
+                if val < 65.0 {
+                    val = (val / 65.0).powf(1.25) * 65.0;
                 }
                 val
             };
@@ -447,9 +466,12 @@ fn apply_gray_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
             d[i4 + 2] = byte_val;
         }
     }
-    sharpen_pass(d, w, h, (0.28 + user_sharpen * 0.45).min(0.9));
+    sharpen_pass(d, w, h, (0.42 + user_sharpen * 0.45).min(1.0));
 }
 
+/// SUPERSCAN — exact 1:1 port of `applySuperScanFilter` (`scannerFilters.ts` lines 895–952):
+/// RGB -> YCbCr, two-scale noise-floored clarity on Y, regional illumination correction
+/// (`BG_REF = 242`) with `sqrt(gain)` chroma preservation so colors stay true to the capture.
 fn apply_superscan_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
     let n = w * h;
     let mut y_plane = vec![0.0f32; n];
@@ -465,41 +487,41 @@ fn apply_superscan_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
         cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b;
     }
 
+    // Estimate illumination map from unsharpened luma so edge overshoot cannot leak into lighting model
     let sigma = ((w.min(h) as f32) / 10.0).max(30.0);
     let bg = illumination_map(&y_plane, w, h, sigma);
 
+    // Two-scale clarity on luma only (chroma untouched -> no color fringing)
+    unsharp_plane(&mut y_plane, w, h, 0.32 + user_sharpen * 0.2, 3.2, 4.0);
+    unsharp_plane(&mut y_plane, w, h, 0.85 + user_sharpen * 0.5, 0.9, 2.5);
+
+    const BG_REF: f32 = 242.0;
     let inv = bg.inv;
     for y in 0..h {
         let fy = (y as f32 + 0.5) * inv - 0.5;
         for x in 0..w {
             let i = y * w + x;
-            let m = sample_illumination(&bg, (x as f32 + 0.5) * inv - 0.5, fy).max(32.0);
-            let rho = y_plane[i] / m;
-
-            // Smoothly whiten paper background (rho >= 0.87) while keeping ink crisp
-            let t = (rho / 0.87).max(0.0);
-            let y_ink = 246.0 * t.powf(1.35);
-            let u = ((rho - 0.87) / 0.13).clamp(0.0, 1.0);
-            let y_paper = 248.0 + u * 7.0;
-            let w_paper = smooth01((rho - 0.84) / 0.08);
-            let yv = y_ink * (1.0 - w_paper) + y_paper * w_paper;
-
-            // Desaturate paper cast while preserving colored ink/stamps
-            let chroma_raw = cb[i].abs().max(cr[i].abs());
-            let ink_chroma_keep = (1.0 - w_paper * 0.92)
-                * (0.25 + 0.75 * smooth01((chroma_raw - 4.0) / 14.0));
-
+            let m = sample_illumination(&bg, (x as f32 + 0.5) * inv - 0.5, fy);
+            let gain = (BG_REF / m.max(48.0)).clamp(0.85, 1.6);
+            let mut yv = y_plane[i] * gain;
+            if yv < BG_REF {
+                let t = (yv / BG_REF).max(0.0);
+                yv = BG_REF * t.powf(1.12);
+            }
+            let cg = gain.sqrt();
             let i4 = i * 4;
-            d[i4] = clamp_byte(yv + 1.402 * cr[i] * ink_chroma_keep);
-            d[i4 + 1] = clamp_byte(
-                yv - 0.344136 * cb[i] * ink_chroma_keep - 0.714136 * cr[i] * ink_chroma_keep,
-            );
-            d[i4 + 2] = clamp_byte(yv + 1.772 * cb[i] * ink_chroma_keep);
+            d[i4] = clamp_byte(yv + 1.402 * cr[i] * cg);
+            d[i4 + 1] = clamp_byte(yv - 0.344136 * cb[i] * cg - 0.714136 * cr[i] * cg);
+            d[i4 + 2] = clamp_byte(yv + 1.772 * cb[i] * cg);
         }
     }
-    sharpen_pass(d, w, h, (0.26 + user_sharpen * 0.4).min(0.85));
+
+    sharpen_pass(d, w, h, (0.3 + user_sharpen * 0.4).min(1.0));
 }
 
+/// MAGIC — exact 1:1 port of `applyMagicFilter` (`scannerFilters.ts` lines 994–1176):
+/// chroma-only 3x3 median denoise, global paper white-balance, per-channel cast removal,
+/// smooth paper/ink tone crossfade, vibrant mid-tone saturation boost, and crisp unsharp mask.
 fn apply_magic_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
     let n = w * h;
     let mut ch0 = vec![0u8; n];
@@ -526,16 +548,16 @@ fn apply_magic_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
         d[i * 4 + 2] = ch2[i];
     }
 
-    // Global paper white-balance
+    // Global paper white-balance on brightest ~8% of pixels (never darker than 150)
     let mut hist = [0u32; 256];
     for i in 0..n {
         let y = (0.299 * (ch0[i] as f32) + 0.587 * (ch1[i] as f32) + 0.114 * (ch2[i] as f32))
-            .clamp(0.0, 255.0) as usize;
-        hist[y] += 1;
+            as isize;
+        hist[y.clamp(0, 255) as usize] += 1;
     }
     let mut acc = 0u32;
     let mut paper_level = 150.0f32;
-    let target_acc = ((n as f32) * 0.08) as u32;
+    let target_acc = ((n as f32) * 0.08).ceil() as u32;
     for v in (150..=255).rev() {
         acc += hist[v];
         if acc >= target_acc {
@@ -571,9 +593,15 @@ fn apply_magic_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
             || (gain_b - 1.0).abs() > 0.004
         {
             for i in 0..n {
-                d[i * 4] = clamp_byte((ch0[i] as f32) * gain_r);
-                d[i * 4 + 1] = clamp_byte((ch1[i] as f32) * gain_g);
-                d[i * 4 + 2] = clamp_byte((ch2[i] as f32) * gain_b);
+                let nr = clamp_byte((ch0[i] as f32) * gain_r);
+                let ng = clamp_byte((ch1[i] as f32) * gain_g);
+                let nb = clamp_byte((ch2[i] as f32) * gain_b);
+                ch0[i] = nr;
+                ch1[i] = ng;
+                ch2[i] = nb;
+                d[i * 4] = nr;
+                d[i * 4 + 1] = ng;
+                d[i * 4 + 2] = nb;
             }
         }
     }
@@ -595,7 +623,7 @@ fn apply_magic_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
     let bg_r = illumination_map(&plane_of(0), w, h, sigma_c);
     let bg_g = illumination_map(&plane_of(1), w, h, sigma_c);
     let bg_b = illumination_map(&plane_of(2), w, h, sigma_c);
-    let cast_gain = |m_y: f32, m_c: f32| -> f32 { (m_y / m_c.max(16.0)).clamp(0.82, 1.22) };
+    let cast_gain = |m_y: f32, m_c: f32| -> f32 { (m_y / m_c.max(8.0)).clamp(0.6, 1.6) };
 
     let inv = bg.inv;
     for y in 0..h {
@@ -612,14 +640,14 @@ fn apply_magic_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
             let m = m_raw.max(24.0);
             let rho = ys[i] / m;
 
-            let t = (rho / 0.90).max(0.0);
-            let mut y_content = t.powf(1.28) * 246.0;
-            if y_content < 55.0 {
-                y_content = (y_content / 55.0).powf(1.12) * 55.0;
+            let t = (rho / 0.92).max(0.0);
+            let mut y_content = t.powf(1.42) * 246.0;
+            if y_content < 60.0 {
+                y_content = (y_content / 60.0).powf(1.2) * 60.0;
             }
-            let u = ((rho - 0.90) / 0.10).clamp(0.0, 1.0);
-            let y_paper = 247.0 + u * 8.0;
-            let w_paper = smooth01((rho - 0.87) / 0.08);
+            let u = ((rho - 0.92) / 0.08).clamp(0.0, 1.0);
+            let y_paper = 246.0 + u * 9.0;
+            let w_paper = smooth01((rho - 0.88) / 0.08);
             let y_norm = y_content * (1.0 - w_paper) + y_paper * w_paper;
 
             let diff_r = r_in - y_val;
@@ -630,7 +658,7 @@ fn apply_magic_filter(d: &mut [u8], w: usize, h: usize, user_sharpen: f32) {
             let paper_fade = ((255.0 - y_norm) / 22.0).clamp(0.0, 1.0);
             let orig_chroma = diff_r.abs().max(diff_g.abs()).max(diff_b.abs());
             let chroma_factor =
-                (1.18 * gain_y.sqrt().clamp(0.85, 1.25) * paper_fade).min(1.15)
+                (1.35 * gain_y.sqrt().clamp(0.85, 1.4) * paper_fade).min(1.25)
                     * (0.15 + 0.85 * smooth01((orig_chroma - 5.0) / 13.0));
 
             d[i4] = clamp_byte(y_norm + soft_chroma(diff_r * chroma_factor));
@@ -648,12 +676,20 @@ pub fn enhance_rgba_pixels(
     filter: ScanFilterId,
     adj: ScanAdjustments,
 ) {
-    if w < 2 || h < 2 || d.len() < w * h * 4 || filter == ScanFilterId::Original {
+    if w < 2 || h < 2 || d.len() < w * h * 4 {
         return;
     }
     let user_sharpen = adj.sharpen / 100.0;
     match filter {
-        ScanFilterId::Original => {}
+        ScanFilterId::Original => {
+            if adj.is_neutral() {
+                return;
+            }
+            if user_sharpen > 0.0 {
+                sharpen_pass(d, w, h, (user_sharpen * 0.65).min(1.0));
+            }
+            tone_adjust(d, adj);
+        }
         ScanFilterId::Superscan => {
             apply_superscan_filter(d, w, h, user_sharpen);
             tone_adjust(d, adj);

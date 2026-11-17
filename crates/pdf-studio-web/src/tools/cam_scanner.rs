@@ -1,16 +1,16 @@
 //! 100% Pure-Rust Leptos 0.7 CSR WASM port of `CamScanner.tsx`, `CompressDialog.tsx`,
-//! and `ScannerProgressBubble.tsx`.
+//! `CropMagnifier.tsx`, `ScannerProgressBubble.tsx`, `useProcessedThumbs.ts`, and `usePointerSort.ts`.
 //!
 //! Powered directly by `pdf-studio-cv` (`detect_document_quad_rgba`, `warp_quad_rgba`,
 //! `enhance_rgba_pixels`, `apply_erase_strokes_rgba`), `pdf-studio-orient`, and
-//! `pdf-studio-export` (`build_pdf_from_pages`, `ZipBuilder`).
+//! `pdf-studio-export` (`build_pdf_from_pages`, `build_docx_with_images_bytes`, `ZipBuilder`).
 
 use crate::components::modal::Modal;
 use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
     auto_orient_image_bytes, close_pdf_document, download_bytes, encode_data_url,
-    open_pdf_document, render_pdf_page_jpeg_bytes, sanitize_export_stem,
+    open_pdf_document, render_pdf_page_jpeg_bytes,
 };
 use crate::storage::{next_uid, now_ms};
 use crate::supabase::{record_and_sync_activity, use_auth};
@@ -67,6 +67,14 @@ impl ScanExportFormat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScannerScreen {
+    Landing,
+    Camera,
+    Arranging,
+    Editor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuadCorner {
     Tl,
     Tr,
@@ -104,10 +112,60 @@ enum CropDragState {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SnapLock {
+    a: Pt2,
+    b: Option<Pt2>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PinchGesture {
+    base_cx: f32,
+    base_cy: f32,
+    dist0: f32,
+    m0x: f32,
+    m0y: f32,
+    t0x: f32,
+    t0y: f32,
+    z0: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PanDragGesture {
+    start_x: f32,
+    start_y: f32,
+    t0x: f32,
+    t0y: f32,
+}
+
+#[derive(Debug, Clone)]
+struct SortGhost {
+    x: f32,
+    y: f32,
+    src: String,
+    width: f32,
+    height: f32,
+}
+
+#[derive(Debug, Clone)]
+struct PointerSortSession {
+    index: usize,
+    pointer_id: i32,
+    is_mouse: bool,
+    start_x: f32,
+    start_y: f32,
+    active: bool,
+    over: usize,
+    src: String,
+    width: f32,
+    height: f32,
+    hold_timer: Option<i32>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompressionSettings {
-    pub quality: u8,     // 40..95
-    pub scale: f32,      // 0.35..1.0
+    pub quality: u8,     // 10..96
+    pub scale: f32,      // 0.01..1.0
     pub max_edge: u32,   // 0 = uncapped
     pub level: u8,       // 0..100
     pub target_bytes: Option<usize>,
@@ -125,7 +183,7 @@ struct ProgressBubbleState {
 #[derive(Debug, Clone)]
 struct ScanPageItem {
     id: String,
-    _name: String,
+    name: String,
     jpeg_bytes: Vec<u8>,
     width: u32,
     height: u32,
@@ -146,35 +204,32 @@ const FULL_IMAGE_QUAD: ScanQuad = ScanQuad {
     bl: Pt2 { x: 0.0, y: 1.0 },
 };
 
+/// Exact 1:1 `SCAN_FILTERS` presets from `scannerFilters.ts`.
 const FILTER_META: [(ScanFilterId, &str, &str); 4] = [
+    (ScanFilterId::Original, "Original", "Untouched capture"),
     (
         ScanFilterId::Superscan,
         "SuperScan",
-        "Whitens shadowed paper while keeping crisp dark ink and color highlights.",
+        "True colors & natural clarity",
     ),
     (
         ScanFilterId::Magic,
-        "Magic Color",
-        "Vibrant high-contrast document enhancement for notes, stamps, and diagrams.",
+        "Magic",
+        "Shadow-free white paper & vivid text",
     ),
     (
         ScanFilterId::Gray,
         "Grayscale",
-        "Clean office photocopy look with balanced illumination.",
-    ),
-    (
-        ScanFilterId::Original,
-        "Original",
-        "Unfiltered capture with perspective correction and manual adjustments only.",
+        "Clean black-and-white tones",
     ),
 ];
 
 fn filter_label(f: ScanFilterId) -> &'static str {
     match f {
-        ScanFilterId::Superscan => "SuperScan",
-        ScanFilterId::Magic => "Magic Color",
-        ScanFilterId::Gray => "Grayscale",
         ScanFilterId::Original => "Original",
+        ScanFilterId::Superscan => "SuperScan",
+        ScanFilterId::Magic => "Magic",
+        ScanFilterId::Gray => "Grayscale",
     }
 }
 
@@ -185,6 +240,67 @@ fn filter_hint(f: ScanFilterId) -> &'static str {
         }
     }
     ""
+}
+
+/// 1:1 port of `safeFileName` (`CamScanner.tsx` lines 283–295): preserves spaces and punctuation,
+/// replacing only OS-forbidden filename characters with visually matching full-width glyphs.
+fn safe_file_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_control() {
+            continue;
+        }
+        match c {
+            '/' => out.push('／'),
+            '\\' => out.push('＼'),
+            ':' => out.push('：'),
+            '*' => out.push('＊'),
+            '?' => out.push('？'),
+            '<' => out.push('＜'),
+            '>' => out.push('＞'),
+            '|' => out.push('｜'),
+            '"' => out.push('＂'),
+            _ => out.push(c),
+        }
+    }
+    let trimmed = out.trim();
+    let stripped = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".pdf")
+    {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let clean = stripped.trim().trim_matches('.');
+    if clean.is_empty() {
+        "scan".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+fn quad_key(q: Option<ScanQuad>) -> String {
+    match q {
+        Some(q) => format!(
+            "{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            q.tl.x, q.tl.y, q.tr.x, q.tr.y, q.br.x, q.br.y, q.bl.x, q.bl.y
+        ),
+        None => "none".to_string(),
+    }
+}
+
+fn page_render_sig(p: &ScanPageItem) -> String {
+    format!(
+        "{}|{}|{}|{:?}|{:.1},{:.1},{:.1},{:.1}|{}",
+        p.jpeg_bytes.len(),
+        p.rotation,
+        quad_key(p.quad),
+        p.filter,
+        p.adj.brightness,
+        p.adj.contrast,
+        p.adj.sharpen,
+        p.adj.saturation,
+        p.eraser.len()
+    )
 }
 
 fn corner_get(q: &ScanQuad, c: QuadCorner) -> Pt2 {
@@ -315,6 +431,7 @@ fn rotate_erase_strokes(strokes: &[ScanEraseStroke], cw_steps: i32) -> Vec<ScanE
         .collect()
 }
 
+/// 1:1 port of `settingsForLevel` (`CompressDialog.tsx` lines 31–36).
 fn settings_for_level(level: u8, base_quality: u8, is_png: bool) -> CompressionSettings {
     let l = level.min(100);
     if is_png {
@@ -326,11 +443,11 @@ fn settings_for_level(level: u8, base_quality: u8, is_png: bool) -> CompressionS
             target_bytes: None,
         };
     }
-    let min_q = 72.0f32;
-    let bq = (base_quality.clamp(45, 96)) as f32;
+    let min_q = 76.0f32;
+    let bq = (base_quality.clamp(40, 96)) as f32;
     let q = (bq - ((bq - min_q).max(0.0) * (l as f32)) / 100.0)
         .round()
-        .clamp(45.0, 96.0) as u8;
+        .clamp(40.0, 96.0) as u8;
     let max_edge = if l <= 30 {
         0
     } else {
@@ -347,13 +464,55 @@ fn settings_for_level(level: u8, base_quality: u8, is_png: bool) -> CompressionS
     }
 }
 
+/// 1:1 port of `targetCompressionSettings` (`scannerCompression.ts` lines 5–13).
+fn target_compression_settings(level: u8, base_quality: u8, is_png: bool) -> CompressionSettings {
+    let strength = (level.min(100) as f32) / 100.0;
+    let q = if is_png {
+        100
+    } else {
+        (((base_quality as f32) * (1.0 - 0.88 * strength))
+            .round()
+            .clamp(10.0, 96.0)) as u8
+    };
+    let scale = 10.0f32.powf(-2.0 * strength).clamp(0.01, 1.0);
+    CompressionSettings {
+        quality: q,
+        scale,
+        max_edge: 0,
+        level: level.min(100),
+        target_bytes: None,
+    }
+}
+
 fn effective_scale(comp: &CompressionSettings, long_edge: u32) -> f32 {
     let cap_scale = if comp.max_edge > 0 && long_edge > comp.max_edge {
         (comp.max_edge as f32) / (long_edge as f32)
     } else {
         1.0
     };
-    comp.scale.min(cap_scale).clamp(0.15, 1.0)
+    comp.scale.min(cap_scale).clamp(0.02, 1.0)
+}
+
+/// Progressive halving downscale (`resizeSmooth` in `CompressDialog.tsx` lines 45–71) so
+/// large scale reductions stay sharp without single-step aliasing.
+fn resize_rgba_smooth(rgba: &[u8], w: u32, h: u32, scale: f32) -> (Vec<u8>, u32, u32) {
+    if scale >= 0.999 || w == 0 || h == 0 {
+        return (rgba.to_vec(), w, h);
+    }
+    let Some(base_img) = RgbaImage::from_raw(w, h, rgba.to_vec()) else {
+        return (rgba.to_vec(), w, h);
+    };
+    let target_w = ((w as f32) * scale).round().max(1.0) as u32;
+    let target_h = ((h as f32) * scale).round().max(1.0) as u32;
+    let mut cur = DynamicImage::ImageRgba8(base_img);
+    while cur.width() / 2 > target_w && cur.height() / 2 > target_h {
+        let hw = (cur.width() + 1) / 2;
+        let hh = (cur.height() + 1) / 2;
+        cur = cur.resize_exact(hw, hh, FilterType::Triangle);
+    }
+    let out = cur.resize_exact(target_w, target_h, FilterType::Lanczos3).to_rgba8();
+    let (ow, oh) = out.dimensions();
+    (out.into_raw(), ow, oh)
 }
 
 fn format_bytes_human(bytes: usize) -> String {
@@ -361,6 +520,18 @@ fn format_bytes_human(bytes: usize) -> String {
         format!("{:.2} MB", (bytes as f64) / (1024.0 * 1024.0))
     } else {
         format!("{} KB", ((bytes as f64) / 1024.0).round().max(1.0) as usize)
+    }
+}
+
+fn trigger_haptic(ms: u32) {
+    if let Some(win) = web_sys::window() {
+        let nav = win.navigator();
+        if let Ok(func_val) = js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("vibrate"))
+        {
+            if let Ok(func) = func_val.dyn_into::<js_sys::Function>() {
+                let _ = func.call1(&nav, &wasm_bindgen::JsValue::from_f64(ms as f64));
+            }
+        }
     }
 }
 
@@ -405,20 +576,23 @@ fn decode_rotated_rgba(
 /// Runs the complete Pure-Rust CamScanner pipeline on `page`:
 /// decode -> rotate -> perspective warp -> filter/adjustments -> stain eraser.
 /// Returns `(final_rgba, pre_erase_rgba, width, height)`.
+/// Note: in `crop_mode` (`show_raw == true`), the raw un-warped rotated capture is shown
+/// without perspective warp or eraser strokes so corners can be positioned accurately.
 fn render_scan_page_rgba(
     page: &ScanPageItem,
     show_raw: bool,
     max_edge: u32,
 ) -> Result<(Vec<u8>, Vec<u8>, u32, u32), String> {
     let (src_rgba, sw, sh) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, max_edge)?;
-    let (mut buf, w, h) = if !show_raw {
-        if let Some(ref q) = page.quad {
-            if !same_quad(q, &FULL_IMAGE_QUAD) && is_sane_quad(q) {
-                let (warped, ww, wh) = warp_quad_rgba(&src_rgba, sw as usize, sh as usize, q, None);
-                (warped, ww as u32, wh as u32)
-            } else {
-                (src_rgba, sw, sh)
-            }
+    if show_raw {
+        let raw_copy = src_rgba.clone();
+        return Ok((src_rgba, raw_copy, sw, sh));
+    }
+
+    let (mut buf, w, h) = if let Some(ref q) = page.quad {
+        if !same_quad(q, &FULL_IMAGE_QUAD) && is_sane_quad(q) {
+            let (warped, ww, wh) = warp_quad_rgba(&src_rgba, sw as usize, sh as usize, q, None);
+            (warped, ww as u32, wh as u32)
         } else {
             (src_rgba, sw, sh)
         }
@@ -428,7 +602,7 @@ fn render_scan_page_rgba(
 
     enhance_rgba_pixels(&mut buf, w as usize, h as usize, page.filter, page.adj);
     let pre_erase = buf.clone();
-    if !show_raw && !page.eraser.is_empty() {
+    if !page.eraser.is_empty() {
         apply_erase_strokes_rgba(
             &mut buf,
             Some(&pre_erase),
@@ -448,7 +622,7 @@ fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>,
         rgb.push(px[2]);
     }
     let mut out = Vec::new();
-    let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(15, 100));
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 100));
     enc.encode(&rgb, w, h, ColorType::Rgb8.into())
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
     Ok(out)
@@ -481,9 +655,10 @@ fn detect_quad_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<ScanQuad> {
     }
 }
 
+/// 1:1 port of `renderFilterThumbnailsFast` (`scannerFilters.ts` lines 140–177).
 fn render_filter_thumbnails(page: &ScanPageItem) -> HashMap<ScanFilterId, String> {
     let mut map = HashMap::new();
-    let Ok((src_rgba, sw, sh)) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, 160) else {
+    let Ok((src_rgba, sw, sh)) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, 170) else {
         return map;
     };
     let (warped, w, h) = if let Some(ref q) = page.quad {
@@ -506,7 +681,7 @@ fn render_filter_thumbnails(page: &ScanPageItem) -> HashMap<ScanFilterId, String
             fid,
             ScanAdjustments::default(),
         );
-        if let Ok(jpg) = encode_rgba_jpeg(&buf, w, h, 78) {
+        if let Ok(jpg) = encode_rgba_jpeg(&buf, w, h, 80) {
             map.insert(fid, encode_data_url("image/jpeg", &jpg));
         }
     }
@@ -529,26 +704,47 @@ fn paint_rgba_to_canvas(canvas: &web_sys::HtmlCanvasElement, rgba: &[u8], w: u32
         }
     }
     fit_canvas_display(canvas);
+    // Also schedule a post-layout animation-frame fit so first-mount renders before layout
+    // never leave a stale display box.
+    if let Some(win) = web_sys::window() {
+        let canvas_clone = canvas.clone();
+        let cb = Closure::once_into_js(move || {
+            fit_canvas_display(&canvas_clone);
+        });
+        let _ = win.request_animation_frame(cb.unchecked_ref());
+    }
 }
 
+/// 1:1 port of `fitCanvasDisplay` (`CamScanner.tsx` lines 265–276).
 fn fit_canvas_display(canvas: &web_sys::HtmlCanvasElement) {
     let cw = canvas.width() as f64;
     let ch = canvas.height() as f64;
     if cw <= 0.0 || ch <= 0.0 {
         return;
     }
-    let Some(frame) = canvas.parent_element() else {
-        return;
-    };
-    let Some(wrap) = frame.parent_element() else {
-        return;
-    };
-    let rect = wrap.get_bounding_client_rect();
-    let avail_w = (rect.width() - 24.0).max(140.0);
-    let avail_h = (rect.height() - 24.0).max(160.0);
+    let wrap_opt = canvas
+        .parent_element()
+        .and_then(|frame| frame.parent_element());
+    let (raw_w, raw_h) = wrap_opt
+        .map(|wrap| {
+            let cw_el = wrap.client_width() as f64;
+            let ch_el = wrap.client_height() as f64;
+            if cw_el > 20.0 && ch_el > 20.0 {
+                (cw_el, ch_el)
+            } else {
+                let r = wrap.get_bounding_client_rect();
+                (r.width(), r.height())
+            }
+        })
+        .unwrap_or((720.0, 460.0));
+    let wrap_w = if raw_w > 20.0 { raw_w } else { 720.0 };
+    let wrap_h = if raw_h > 20.0 { raw_h } else { 460.0 };
+    let pad = if wrap_w < 500.0 { 12.0 } else { 20.0 };
+    let avail_w = (wrap_w - pad).max(120.0);
+    let avail_h = (wrap_h - pad).max(120.0);
     let scale = (avail_w / cw).min(avail_h / ch);
-    let disp_w = (cw * scale).floor().max(80.0);
-    let disp_h = (ch * scale).floor().max(80.0);
+    let disp_w = (cw * scale).round().max(1.0);
+    let disp_h = (ch * scale).round().max(1.0);
     if let Ok(html_canvas) = canvas.clone().dyn_into::<web_sys::HtmlElement>() {
         let style = html_canvas.style();
         let _ = style.set_property("width", &format!("{disp_w}px"));
@@ -556,14 +752,15 @@ fn fit_canvas_display(canvas: &web_sys::HtmlCanvasElement) {
     }
 }
 
+/// 1:1 port of `SCAN_QUALITY_PRESETS` (`scannerFilters.ts` lines 29–33).
 fn base_jpeg_quality(settings: &ExtractionSettings) -> u8 {
     match settings
         .scan_quality_preset
         .unwrap_or(ScanQualityPreset::Balanced)
     {
-        ScanQualityPreset::Small => 66,
-        ScanQualityPreset::Balanced => 80,
-        ScanQualityPreset::Best => 92,
+        ScanQualityPreset::Small => 72,
+        ScanQualityPreset::Balanced => 86,
+        ScanQualityPreset::Best => 96,
         ScanQualityPreset::Custom => settings.scan_quality.unwrap_or(80).clamp(40, 96),
     }
 }
@@ -637,7 +834,7 @@ fn ScannerProgressBubble(progress: RwSignal<Option<ProgressBubbleState>>) -> imp
 }
 
 /* --------------------------------------------------------------------------
-   Subcomponent: CompressDialog
+   Subcomponent: CropMagnifier (`CropMagnifier.tsx` 1:1 port)
    -------------------------------------------------------------------------- */
 
 #[component]
@@ -660,7 +857,7 @@ fn CropMagnifier(
         if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
             return;
         }
-        let patch = ((w.min(h) as f32) / 14.0).clamp(36.0, 96.0);
+        let patch = ((w.min(h) as f32) / 24.0).clamp(40.0, 100.0);
         let cx = pt.x * (w as f32);
         let cy = pt.y * (h as f32);
         let half = patch * 0.5;
@@ -711,6 +908,10 @@ fn CropMagnifier(
     }
 }
 
+/* --------------------------------------------------------------------------
+   Subcomponent: CompressDialog (`CompressDialog.tsx` + `scannerCompression.ts`)
+   -------------------------------------------------------------------------- */
+
 #[component]
 fn CompressDialog(
     format: ScanExportFormat,
@@ -731,7 +932,6 @@ fn CompressDialog(
     let unit_mb = RwSignal::new(false);
     let note = RwSignal::new(String::new());
 
-    // Measure sample pages synchronously in pure Rust WASM (capped at 1200px sample, weighted to full res)
     let page_count = pages.len().max(1);
     let sample_indices: Vec<usize> = if pages.len() <= 2 {
         (0..pages.len()).collect()
@@ -743,7 +943,7 @@ fn CompressDialog(
         .iter()
         .filter_map(|&idx| {
             let p = pages.get(idx)?;
-            let (rgba, w, h) = render_scan_page_rgba(p, false, 1100)
+            let (rgba, w, h) = render_scan_page_rgba(p, false, 1200)
                 .ok()
                 .map(|(buf, _, w, h)| (buf, w, h))?;
             let full_long = p.width.max(p.height).max(w.max(h));
@@ -760,22 +960,8 @@ fn CompressDialog(
         let mut sum = 0usize;
         for (rgba, w, h, weight, full_long) in &sample_buffers {
             let full_sc = effective_scale(&comp, *full_long);
-            let samp_sc = (full_sc * weight.sqrt()).clamp(0.15, 1.0);
-            let (enc_rgba, ew, eh) = if samp_sc < 0.995 {
-                if let Some(img) = RgbaImage::from_raw(*w, *h, rgba.clone()) {
-                    let nw = ((*w as f32) * samp_sc).round().max(8.0) as u32;
-                    let nh = ((*h as f32) * samp_sc).round().max(8.0) as u32;
-                    let resized = DynamicImage::ImageRgba8(img)
-                        .resize_exact(nw, nh, FilterType::Triangle)
-                        .to_rgba8();
-                    let (rw, rh) = resized.dimensions();
-                    (resized.into_raw(), rw, rh)
-                } else {
-                    (rgba.clone(), *w, *h)
-                }
-            } else {
-                (rgba.clone(), *w, *h)
-            };
+            let samp_sc = (full_sc * weight.sqrt()).clamp(0.02, 1.0);
+            let (enc_rgba, ew, eh) = resize_rgba_smooth(rgba, *w, *h, samp_sc);
             let encoded_len = if is_png {
                 encode_rgba_png(&enc_rgba, ew, eh).map(|b| b.len()).unwrap_or(0)
             } else {
@@ -788,7 +974,7 @@ fn CompressDialog(
             } else {
                 1.0
             };
-            sum += ((encoded_len as f32) * scale_ratio.max(0.2)) as usize;
+            sum += ((encoded_len as f32) * scale_ratio.max(0.01)).round() as usize;
         }
         (sum * page_count) / sample_buffers.len().max(1)
     };
@@ -824,30 +1010,31 @@ fn CompressDialog(
     let est_apply = estimate_for;
     let handle_apply = move |_| {
         if let Some(target_b) = parsed_target_bytes.get() {
-            // Binary search level 0..100 for closest <= target_b
-            let mut best = settings_for_level(100, base_quality, is_png);
-            let mut lo = 0u8;
-            let mut hi = 100u8;
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let cand = settings_for_level(mid, base_quality, is_png);
-                let sz = est_apply(cand);
-                if sz <= target_b {
-                    best = cand;
-                    if mid == 0 {
-                        break;
-                    }
-                    hi = mid - 1;
+            // 1:1 port of `findTargetCompression` (`scannerCompression.ts`)
+            let sz0 = est_apply(target_compression_settings(0, base_quality, is_png));
+            let chosen_level = if sz0 <= target_b {
+                0u8
+            } else {
+                let sz100 = est_apply(target_compression_settings(100, base_quality, is_png));
+                if sz100 > target_b {
+                    100u8
                 } else {
-                    if mid == 100 {
-                        // Even level 100 is larger; add extra downscale factor
-                        let ratio = ((target_b as f32) / (sz.max(1) as f32)).sqrt().clamp(0.25, 0.95);
-                        best.scale = (best.scale * ratio).clamp(0.25, 1.0);
-                        break;
+                    let mut low = 1u8;
+                    let mut high = 100u8;
+                    while low < high {
+                        let mid = low + (high - low) / 2;
+                        let measured =
+                            est_apply(target_compression_settings(mid, base_quality, is_png));
+                        if measured <= target_b {
+                            high = mid;
+                        } else {
+                            low = mid + 1;
+                        }
                     }
-                    lo = mid + 1;
+                    high
                 }
-            }
+            };
+            let mut best = target_compression_settings(chosen_level, base_quality, is_png);
             best.target_bytes = Some(target_b);
             on_apply.run(Some(best));
         } else {
@@ -885,7 +1072,7 @@ fn CompressDialog(
             }.into_any())
         >
             <p class="compress-intro">
-                "Compression runs entirely in your browser in pure Rust WASM. No AI and no uploads. Pages keep their resolution and sharpness as long as possible."
+                "Compression runs entirely in your browser. No AI and no uploads. Pages keep their resolution and sharpness as long as possible."
             </p>
             <div class="compress-grid">
                 <div class="compress-sizes">
@@ -1006,9 +1193,15 @@ fn CompressDialog(
                     </div>
                     {move || parsed_target_bytes.get().map(|_| view! {
                         <span class="compress-hint">
-                            "Custom targets adjust quality and resolution automatically. File sizes are approximate."
+                            "Custom targets can reduce quality and resolution beyond the slider limits. Each change replaces the previous setting. File sizes are approximate; extremely small targets may exceed the format's minimum size."
                         </span>
                     })}
+                    {move || {
+                        let n = note.get();
+                        (!n.is_empty()).then(|| view! {
+                            <span role="status" class="compress-hint">{n}</span>
+                        })
+                    }}
                 </div>
 
                 {is_png.then(|| view! {
@@ -1022,7 +1215,7 @@ fn CompressDialog(
 }
 
 /* --------------------------------------------------------------------------
-   Main Component: CamScanner
+   Main Component: CamScanner (`CamScanner.tsx` 100% pure-Rust parity)
    -------------------------------------------------------------------------- */
 
 #[component]
@@ -1035,7 +1228,7 @@ pub fn CamScanner(
 
     let pages = RwSignal::new(Vec::<ScanPageItem>::new());
     let active_id = RwSignal::new(Option::<String>::None);
-    let doc_name = RwSignal::new("Scanned Document".to_string());
+    let doc_name = RwSignal::new("scanned-document".to_string());
     let rename_open = RwSignal::new(false);
     let rename_draft = RwSignal::new(String::new());
 
@@ -1047,12 +1240,16 @@ pub fn CamScanner(
     let arrange_selected_id = RwSignal::new(Option::<String>::None);
     let drag_index = RwSignal::new(Option::<usize>::None);
     let over_index = RwSignal::new(Option::<usize>::None);
+    let sort_ghost = RwSignal::new(Option::<SortGhost>::None);
+    let pointer_sort_session = RwSignal::new(Option::<PointerSortSession>::None);
+    let suppress_sort_click = RwSignal::new(false);
     let landing_drag_over = RwSignal::new(false);
     let editor_drag_over = RwSignal::new(false);
     let sheet_open = RwSignal::new(false);
 
     // Export & compression
     let export_menu_open = RwSignal::new(false);
+    let mobile_export_menu_open = RwSignal::new(false);
     let export_format = RwSignal::new(ScanExportFormat::Pdf);
     let compress_open = RwSignal::new(false);
     let compression = RwSignal::new(Option::<CompressionSettings>::None);
@@ -1065,24 +1262,39 @@ pub fn CamScanner(
     let crop_manual = RwSignal::new(false);
     let edge_snapping = RwSignal::new(true);
     let active_handle = RwSignal::new(Option::<ActiveCropHandle>::None);
+    let focused_corner = RwSignal::new(Option::<QuadCorner>::None);
     let snapped_corner = RwSignal::new(Option::<QuadCorner>::None);
+    let snap_lock = RwSignal::new(Option::<SnapLock>::None);
+    let snap_haptic_fired = RwSignal::new(false);
     let crop_drag = RwSignal::new(Option::<CropDragState>::None);
     let local_edge_field = RwSignal::new(Option::<LocalEdgeField>::None);
 
     // Clean-up / Stain Eraser mode state
     let erase_mode = RwSignal::new(false);
     let cleanup_brush = RwSignal::new(EraseMode::Erase);
-    let brush_px = RwSignal::new(22u32);
-    let brush_hardness = RwSignal::new(0.65f32);
+    let brush_px = RwSignal::new(24u32);
+    let brush_hardness = RwSignal::new(0.50f32);
     let feather_popover_open = RwSignal::new(false);
     let zoom_pct = RwSignal::new(1.0f32);
+    let pan_xy = RwSignal::new((0.0f32, 0.0f32));
+    let active_pointers = RwSignal::new(HashMap::<i32, (f32, f32)>::new());
+    let pinch_gesture = RwSignal::new(Option::<PinchGesture>::None);
+    let pan_drag_gesture = RwSignal::new(Option::<PanDragGesture>::None);
+    let draw_blocked = RwSignal::new(false);
+    let pre_stroke_snapshot = RwSignal::new(Option::<Vec<u8>>::None);
     let erase_redo_stacks = RwSignal::new(HashMap::<String, Vec<ScanEraseStroke>>::new());
     let stroke_draft = RwSignal::new(Option::<ScanEraseStroke>::None);
     let ring_style = RwSignal::new("opacity: 0;".to_string());
 
-    // Cached preview buffers for instant real-time erase dabs
+    // Cached preview buffers & processed thumbnails
     let cached_live_rgba = RwSignal::new(Option::<(Vec<u8>, Vec<u8>, u32, u32)>::None);
     let filter_thumbs = RwSignal::new(HashMap::<ScanFilterId, String>::new());
+    let filter_thumbs_key = RwSignal::new(String::new());
+    let filter_thumbs_page_id = RwSignal::new(String::new());
+    let processed_thumbs = RwSignal::new(HashMap::<String, (String, String)>::new());
+    let thumbs_debounce_timer = RwSignal::new(Option::<i32>::None);
+    let preview_hq_timer = RwSignal::new(Option::<i32>::None);
+    let last_rendered_sig = RwSignal::new(String::new());
 
     // DOM NodeRefs
     let file_input_ref = NodeRef::<html::Input>::new();
@@ -1091,6 +1303,20 @@ pub fn CamScanner(
     let preview_canvas_ref = NodeRef::<html::Canvas>::new();
     let crop_layer_ref = NodeRef::<html::Div>::new();
     let erase_layer_ref = NodeRef::<html::Div>::new();
+
+    // Decoupled screen selector: ONLY transitions when entering/leaving Landing, Camera, Arranging, or Editor!
+    // Never fires when filters, sliders, crops, rotations, or eraser strokes change inside Editor!
+    let current_screen = Memo::new(move |_| {
+        if camera_active.get() {
+            ScannerScreen::Camera
+        } else if pages.with(|list| list.is_empty()) {
+            ScannerScreen::Landing
+        } else if arranging.get() {
+            ScannerScreen::Arranging
+        } else {
+            ScannerScreen::Editor
+        }
+    });
 
     let active_page = Signal::derive(move || {
         let list = pages.get();
@@ -1105,6 +1331,12 @@ pub fn CamScanner(
         let aid = active_page.get().map(|p| p.id);
         aid.and_then(|id| list.iter().position(|p| p.id == id))
             .unwrap_or(0)
+    });
+
+    // Reset clean-up brush mode to Erase whenever switching active page (`CamScanner.tsx` line 1292)
+    Effect::new(move |_| {
+        let _ = active_id.get();
+        cleanup_brush.set(EraseMode::Erase);
     });
 
     // Stop camera tracks cleanly
@@ -1126,6 +1358,14 @@ pub fn CamScanner(
 
     on_cleanup(move || {
         stop_camera();
+        if let Some(win) = web_sys::window() {
+            if let Some(tid) = thumbs_debounce_timer.get_untracked() {
+                win.clear_timeout_with_handle(tid);
+            }
+            if let Some(tid) = preview_hq_timer.get_untracked() {
+                win.clear_timeout_with_handle(tid);
+            }
+        }
     });
 
     let start_camera = move || {
@@ -1181,37 +1421,44 @@ pub fn CamScanner(
         });
     };
 
-    let ingest_raw_page_bytes =
-        move |raw_bytes: Vec<u8>, label: String, auto_orient: bool, auto_crop: bool| -> Option<ScanPageItem> {
-            let (jpeg_bytes, w, h) = if auto_orient {
-                let (upright, uw, uh, _, _) = auto_orient_image_bytes(&raw_bytes);
-                (upright, uw, uh)
-            } else {
-                let img = image::load_from_memory(&raw_bytes).ok()?;
-                let (iw, ih) = (img.width(), img.height());
-                let rgba = img.to_rgba8();
-                let jpg = encode_rgba_jpeg(rgba.as_raw(), iw, ih, 90).ok()?;
-                (jpg, iw, ih)
-            };
-            let detected = detect_quad_for_bytes(&jpeg_bytes, 0);
-            let initial_quad = if auto_crop { detected } else { None };
-            let thumb_url = make_thumbnail_data_url(&jpeg_bytes, 160);
-    Some(ScanPageItem {
-        id: next_uid("scan"),
-        _name: label,
-        jpeg_bytes,
-                width: w,
-                height: h,
-                thumb_url,
-                rotation: 0,
-                quad: initial_quad,
-                auto_detected_quad: detected,
-                crop_revision: 0,
-                filter: ScanFilterId::Superscan,
-                adj: ScanAdjustments::default(),
-                eraser: Vec::new(),
-            })
+    let ingest_raw_page_bytes = move |raw_bytes: Vec<u8>,
+                                      label: String,
+                                      auto_orient: bool,
+                                      auto_crop: bool|
+          -> Option<ScanPageItem> {
+        let (jpeg_bytes, w, h) = if auto_orient {
+            let (upright, uw, uh, _, _) = auto_orient_image_bytes(&raw_bytes);
+            (upright, uw, uh)
+        } else {
+            let img = image::load_from_memory(&raw_bytes).ok()?;
+            let (iw, ih) = (img.width(), img.height());
+            let rgba = img.to_rgba8();
+            let jpg = encode_rgba_jpeg(rgba.as_raw(), iw, ih, 92).ok()?;
+            (jpg, iw, ih)
         };
+        let detected = detect_quad_for_bytes(&jpeg_bytes, 0);
+        let initial_quad = if auto_crop {
+            detected.filter(|q| !same_quad(q, &FULL_IMAGE_QUAD))
+        } else {
+            None
+        };
+        let thumb_url = make_thumbnail_data_url(&jpeg_bytes, 160);
+        Some(ScanPageItem {
+            id: next_uid("scan"),
+            name: label,
+            jpeg_bytes,
+            width: w,
+            height: h,
+            thumb_url,
+            rotation: 0,
+            quad: initial_quad,
+            auto_detected_quad: detected,
+            crop_revision: 0,
+            filter: ScanFilterId::Superscan,
+            adj: ScanAdjustments::default(),
+            eraser: Vec::new(),
+        })
+    };
 
     let capture_camera_frame = move |_| {
         let Some(video) = video_ref.get() else {
@@ -1231,7 +1478,7 @@ pub fn CamScanner(
         let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
             return;
         };
-        let cap_scale = (2000.0 / (vw.max(vh) as f64)).min(1.0);
+        let cap_scale = (3072.0 / (vw.max(vh) as f64)).min(1.0);
         let cw = ((vw as f64) * cap_scale).round().max(16.0) as u32;
         let ch = ((vh as f64) * cap_scale).round().max(16.0) as u32;
         canvas.set_width(cw);
@@ -1255,14 +1502,15 @@ pub fn CamScanner(
             return;
         };
         let raw_rgba = img_data.data().to_vec();
-        let Ok(jpg) = encode_rgba_jpeg(&raw_rgba, cw, ch, 92) else {
+        let Ok(jpg) = encode_rgba_jpeg(&raw_rgba, cw, ch, 95) else {
             return;
         };
         let st = settings.get_untracked();
         let auto_orient = st.scan_auto_orient_on_import.unwrap_or(true);
         let auto_crop = st.scan_auto_crop_on_import.unwrap_or(true);
         let next_num = pages.get_untracked().len() + 1;
-        if let Some(item) = ingest_raw_page_bytes(jpg, format!("Scan {next_num}"), auto_orient, auto_crop)
+        if let Some(item) =
+            ingest_raw_page_bytes(jpg, format!("Scan {next_num}"), auto_orient, auto_crop)
         {
             let id = item.id.clone();
             pages.update(|list| list.push(item));
@@ -1288,9 +1536,14 @@ pub fn CamScanner(
 
         if pages.get_untracked().is_empty() {
             if let Some(first) = files.first() {
-                let stem = sanitize_export_stem(&first.name());
+                let raw_name = first.name();
+                let base = raw_name
+                    .rsplit_once('.')
+                    .map(|(s, _)| s)
+                    .unwrap_or(&raw_name);
+                let stem = safe_file_name(base);
                 if !stem.is_empty() {
-                    doc_name.set(stem.replace('_', " "));
+                    doc_name.set(stem);
                 }
             }
         }
@@ -1300,8 +1553,11 @@ pub fn CamScanner(
             progress.set(Some(ProgressBubbleState {
                 kind_import: true,
                 format_label: "Document".to_string(),
-                message: format!("Reading {total_files} file{}…", if total_files == 1 { "" } else { "s" }),
-                percent: 8,
+                message: format!(
+                    "Preparing {total_files} file{}…",
+                    if total_files == 1 { "" } else { "s" }
+                ),
+                percent: 6,
                 done: false,
             }));
             yield_browser_paint().await;
@@ -1352,7 +1608,7 @@ pub fn CamScanner(
                                                 jpg,
                                                 format!("{short} · Page {p}"),
                                                 auto_orient,
-                                                auto_crop,
+                                                false,
                                             ) {
                                                 let pid = item.id.clone();
                                                 pages.update(|list| {
@@ -1381,12 +1637,9 @@ pub fn CamScanner(
                                     done: false,
                                 }));
                                 yield_browser_paint().await;
-                                if let Some(item) = ingest_raw_page_bytes(
-                                    entry_bytes,
-                                    short,
-                                    auto_orient,
-                                    auto_crop,
-                                ) {
+                                if let Some(item) =
+                                    ingest_raw_page_bytes(entry_bytes, short, auto_orient, auto_crop)
+                                {
                                     let pid = item.id.clone();
                                     pages.update(|list| {
                                         if list.is_empty() {
@@ -1413,11 +1666,12 @@ pub fn CamScanner(
                             }));
                             yield_browser_paint().await;
                             if let Ok(jpg) = render_pdf_page_jpeg_bytes(info.handle, p, 2.0).await {
+                                // Digital PDF pages are already rectangular, so `auto_crop` is false on PDFs (`CamScanner.tsx` line 576)
                                 if let Some(item) = ingest_raw_page_bytes(
                                     jpg,
-                                    format!("{fname} · Page {p}"),
+                                    format!("{fname} p{p}"),
                                     auto_orient,
-                                    auto_crop,
+                                    false,
                                 ) {
                                     let pid = item.id.clone();
                                     pages.update(|list| {
@@ -1437,13 +1691,17 @@ pub fn CamScanner(
                     progress.set(Some(ProgressBubbleState {
                         kind_import: true,
                         format_label: "Image".to_string(),
-                        message: format!("Analyzing image {} of {total_files}…", fi + 1),
+                        message: format!("Analyzing picture {} of {total_files}…", fi + 1),
                         percent: pct.min(96),
                         done: false,
                     }));
                     yield_browser_paint().await;
+                    let base_name = fname
+                        .rsplit_once('.')
+                        .map(|(s, _)| s.to_string())
+                        .unwrap_or(fname);
                     if let Some(item) =
-                        ingest_raw_page_bytes(bytes, fname, auto_orient, auto_crop)
+                        ingest_raw_page_bytes(bytes, base_name, auto_orient, auto_crop)
                     {
                         let pid = item.id.clone();
                         pages.update(|list| {
@@ -1462,7 +1720,7 @@ pub fn CamScanner(
                 kind_import: true,
                 format_label: "Document".to_string(),
                 message: format!(
-                    "Imported {added_count} page{}.",
+                    "{added_count} page{} ready to edit",
                     if added_count == 1 { "" } else { "s" }
                 ),
                 percent: 100,
@@ -1470,64 +1728,254 @@ pub fn CamScanner(
             }));
             if added_count > 0 {
                 toast.success(format!(
-                    "Added {added_count} scanned page{}.",
+                    "Added {added_count} page{}.",
                     if added_count == 1 { "" } else { "s" }
                 ));
             } else {
-                toast.error("Could not decode the selected file(s).");
+                toast.error("Please choose valid image files or a PDF.");
             }
             if let Some(win) = web_sys::window() {
-                let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                let cb = Closure::once_into_js(move || {
                     progress.set(None);
                 });
                 let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.unchecked_ref(),
-                    1400,
+                    1200,
                 );
             }
         });
     };
 
-    // Re-render preview canvas & filter thumbnails whenever active page or mode changes
+    // 1. Live filter thumbnails effect — ONLY recomputes when `(page.id, page.rotation, quad_key(page.quad))` changes!
     Effect::new(move |_| {
+        let Some(page) = active_page.get() else {
+            return;
+        };
+        if current_screen.get() != ScannerScreen::Editor || crop_mode.get() {
+            return;
+        }
+        let geom_key = format!("{}|{}|{}", page.id, page.rotation, quad_key(page.quad));
+        if filter_thumbs_key.get_untracked() == geom_key && !filter_thumbs.get_untracked().is_empty()
+        {
+            return;
+        }
+        if filter_thumbs_page_id.get_untracked() != page.id {
+            filter_thumbs_page_id.set(page.id.clone());
+            filter_thumbs.set(HashMap::new());
+        }
+        filter_thumbs_key.set(geom_key);
+        filter_thumbs.set(render_filter_thumbnails(&page));
+    });
+
+    // 2. Two-tier interactive preview canvas effect (`720px` instant interactive -> `1200px` crisp debounced upgrade)
+    Effect::new(move |_| {
+        // Track BOTH `preview_canvas_ref` AND `active_page` + `crop_mode` + `current_screen`
+        // so mounting the canvas or changing any filter/adjustment/crop/rotation ALWAYS paints immediately!
+        let canvas_opt = preview_canvas_ref.get();
+        let screen = current_screen.get();
+        let show_raw = crop_mode.get();
         let Some(page) = active_page.get() else {
             cached_live_rgba.set(None);
             return;
         };
-        if camera_active.get() || arranging.get() {
+        if screen != ScannerScreen::Editor {
             return;
         }
-        let show_raw = crop_mode.get();
-        let _ = erase_mode.get();
+        let Some(canvas) = canvas_opt else {
+            return;
+        };
 
-        if !show_raw {
-            filter_thumbs.set(render_filter_thumbnails(&page));
+        let sig = format!("{}|raw={show_raw}", page_render_sig(&page));
+
+        // Cancel any pending HQ upgrade timer
+        if let Some(win) = web_sys::window() {
+            if let Some(tid) = preview_hq_timer.get_untracked() {
+                win.clear_timeout_with_handle(tid);
+                preview_hq_timer.set(None);
+            }
         }
 
-        if let Ok((rgba, pre_erase, w, h)) = render_scan_page_rgba(&page, show_raw, 1080) {
-            if let Some(canvas) = preview_canvas_ref.get() {
-                paint_rgba_to_canvas(&canvas, &rgba, w, h);
-            }
+        // Fast interactive pass at 720px so filter clicks & slider drags respond at 60fps
+        if let Ok((rgba, pre_erase, w, h)) = render_scan_page_rgba(&page, show_raw, 720) {
+            paint_rgba_to_canvas(&canvas, &rgba, w, h);
             cached_live_rgba.set(Some((rgba, pre_erase, w, h)));
+            last_rendered_sig.set(sig.clone());
+        }
+
+        // Schedule crisp 1200px upgrade after 240ms pause (exactly like `FULL_PREVIEW_DEBOUNCE_MS` in `CamScanner.tsx`)
+        if page.width.max(page.height) > 720 {
+            if let Some(win) = web_sys::window() {
+                let page_hq = page.clone();
+                let sig_hq = sig;
+                let cb = Closure::once_into_js(move || {
+                    preview_hq_timer.set(None);
+                    if last_rendered_sig.get_untracked() != sig_hq {
+                        return;
+                    }
+                    if stroke_draft.get_untracked().is_some() {
+                        return;
+                    }
+                    if let Some(c) = preview_canvas_ref.get_untracked() {
+                        if let Ok((rgba, pre_erase, w, h)) =
+                            render_scan_page_rgba(&page_hq, show_raw, 1200)
+                        {
+                            paint_rgba_to_canvas(&c, &rgba, w, h);
+                            cached_live_rgba.set(Some((rgba, pre_erase, w, h)));
+                        }
+                    }
+                });
+                if let Ok(tid) =
+                    win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 240)
+                {
+                    preview_hq_timer.set(Some(tid));
+                }
+            }
         }
     });
 
-    // Apply zoom transform on canvas frame in Clean-up mode
+    // 3. Lazy processed thumbnails effect (`useProcessedThumbs.ts` port — cropped + filtered + adjusted + erased!)
     Effect::new(move |_| {
-        let z = if erase_mode.get() { zoom_pct.get() } else { 1.0 };
-        if let Some(canvas) = preview_canvas_ref.get() {
-            if let Some(frame) = canvas
-                .parent_element()
-                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+        let snapshot = pages.get();
+        if let Some(win) = web_sys::window() {
+            if let Some(tid) = thumbs_debounce_timer.get_untracked() {
+                win.clear_timeout_with_handle(tid);
+                thumbs_debounce_timer.set(None);
+            }
+            if snapshot.is_empty() {
+                processed_thumbs.set(HashMap::new());
+                return;
+            }
+            let cb = Closure::once_into_js(move || {
+                thumbs_debounce_timer.set(None);
+                wasm_bindgen_futures::spawn_local(async move {
+                    let current_ids: std::collections::HashSet<String> =
+                        snapshot.iter().map(|p| p.id.clone()).collect();
+                    processed_thumbs.update(|map| {
+                        map.retain(|k, _| current_ids.contains(k));
+                    });
+                    for p in snapshot {
+                        let sig = page_render_sig(&p);
+                        let already_current = processed_thumbs
+                            .with_untracked(|map| map.get(&p.id).map(|(s, _)| s == &sig).unwrap_or(false));
+                        if already_current {
+                            continue;
+                        }
+                        if let Ok((rgba, _, w, h)) = render_scan_page_rgba(&p, false, 240) {
+                            if let Ok(jpg) = encode_rgba_jpeg(&rgba, w, h, 84) {
+                                let url = encode_data_url("image/jpeg", &jpg);
+                                processed_thumbs.update(|map| {
+                                    map.insert(p.id.clone(), (sig, url));
+                                });
+                            }
+                        }
+                        yield_browser_paint().await;
+                    }
+                });
+            });
+            if let Ok(tid) =
+                win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 220)
             {
-                let style = frame.style();
-                if (z - 1.0).abs() < 0.01 {
+                thumbs_debounce_timer.set(Some(tid));
+            }
+        }
+    });
+
+    // 4. Apply Clean-up zoom + pan transform directly onto `<canvas>` (`CamScanner.tsx` lines 1183–1192)
+    let apply_canvas_zoom_transform = move || {
+        let z = if erase_mode.get_untracked() {
+            zoom_pct.get_untracked()
+        } else {
+            1.0
+        };
+        let (px, py) = if erase_mode.get_untracked() {
+            pan_xy.get_untracked()
+        } else {
+            (0.0, 0.0)
+        };
+        if let Some(canvas) = preview_canvas_ref.get_untracked() {
+            if let Ok(el) = canvas.dyn_into::<web_sys::HtmlElement>() {
+                let style = el.style();
+                let _ = style.set_property("transform-origin", "center center");
+                if (z - 1.0).abs() < 0.005 && px.abs() < 0.5 && py.abs() < 0.5 {
                     let _ = style.remove_property("transform");
                 } else {
-                    let _ = style.set_property("transform", &format!("scale({z:.3})"));
-                    let _ = style.set_property("transform-origin", "center center");
+                    let _ = style.set_property(
+                        "transform",
+                        &format!("translate({px:.1}px, {py:.1}px) scale({z:.4})"),
+                    );
                 }
             }
+        }
+    };
+
+    let clamp_pan = move || {
+        let Some(canvas) = preview_canvas_ref.get_untracked() else {
+            return;
+        };
+        let Some(frame) = canvas.parent_element() else {
+            return;
+        };
+        let z = zoom_pct.get_untracked();
+        let cw = canvas.client_width() as f32;
+        let ch = canvas.client_height() as f32;
+        let fw = frame.client_width() as f32;
+        let fh = frame.client_height() as f32;
+        let max_x = ((cw * z - fw) * 0.5).max(0.0);
+        let max_y = ((ch * z - fh) * 0.5).max(0.0);
+        pan_xy.update(|(x, y)| {
+            *x = x.clamp(-max_x, max_x);
+            *y = y.clamp(-max_y, max_y);
+        });
+    };
+
+    let reset_zoom_transform = move || {
+        zoom_pct.set(1.0);
+        pan_xy.set((0.0, 0.0));
+        pinch_gesture.set(None);
+        pan_drag_gesture.set(None);
+        draw_blocked.set(false);
+        active_pointers.update(|m| m.clear());
+        apply_canvas_zoom_transform();
+    };
+
+    // Anchor zoom around `(client_x, client_y)` (`zoomAtPoint` in `CamScanner.tsx` lines 1200–1216)
+    let zoom_at_point = move |client_x: f32, client_y: f32, z_next: f32| {
+        let Some(canvas) = preview_canvas_ref.get_untracked() else {
+            return;
+        };
+        let z0 = zoom_pct.get_untracked().max(1.0);
+        let z = z_next.clamp(1.0, 8.0);
+        let el: &web_sys::Element = &canvas;
+        let rect = el.get_bounding_client_rect();
+        let (old_px, old_py) = pan_xy.get_untracked();
+        let base_cx = (rect.left() as f32) + (rect.width() as f32) * 0.5 - old_px;
+        let base_cy = (rect.top() as f32) + (rect.height() as f32) * 0.5 - old_py;
+        let qx = (client_x - base_cx - old_px) / z0;
+        let qy = (client_y - base_cy - old_py) / z0;
+        zoom_pct.set(z);
+        if (z - 1.0).abs() < 0.001 {
+            pan_xy.set((0.0, 0.0));
+        } else {
+            pan_xy.set((client_x - base_cx - qx * z, client_y - base_cy - qy * z));
+        }
+        clamp_pan();
+        apply_canvas_zoom_transform();
+    };
+
+    let zoom_step = move |factor: f32| {
+        let Some(canvas) = preview_canvas_ref.get_untracked() else {
+            return;
+        };
+        let el: &web_sys::Element = &canvas;
+        let rect = el.get_bounding_client_rect();
+        let cx = (rect.left() + rect.width() * 0.5) as f32;
+        let cy = (rect.top() + rect.height() * 0.5) as f32;
+        zoom_at_point(cx, cy, zoom_pct.get_untracked() * factor);
+    };
+
+    Effect::new(move |_| {
+        if !erase_mode.get() {
+            reset_zoom_transform();
         }
     });
 
@@ -1548,6 +1996,7 @@ pub fn CamScanner(
         if crop_mode.get_untracked() {
             crop_draft.update(|q| *q = rotate_quad(q, cw_steps));
             snapped_corner.set(None);
+            snap_lock.set(None);
             if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, next_rot, 720) {
                 local_edge_field.set(Some(prepare_local_edges(&rgba, w as usize, h as usize)));
             }
@@ -1589,7 +2038,7 @@ pub fn CamScanner(
                         toast.success(format!("Rotated 270° upright · {reason}"));
                     }
                     _ => {
-                        toast.success("Page is already in 0° upright orientation.");
+                        toast.success("Document is already in upright orientation.");
                     }
                 }
             }
@@ -1644,6 +2093,7 @@ pub fn CamScanner(
         }
     };
 
+    // 1:1 port of `autoCropAllPages` (`CamScanner.tsx` lines 2212–2268): protects `crop_revision > 0` manual crops!
     let auto_crop_all = move || {
         let snapshot = pages.get_untracked();
         if snapshot.is_empty() || busy.get_untracked().is_some() {
@@ -1651,10 +2101,16 @@ pub fn CamScanner(
         }
         wasm_bindgen_futures::spawn_local(async move {
             let total = snapshot.len();
-            busy.set(Some(format!("Auto-cropping {total} page(s)…")));
+            busy.set(Some(format!("Detecting page edges 1 of {total}…")));
             let mut cropped = 0usize;
+            let mut kept_manual = 0usize;
             for (idx, p) in snapshot.iter().enumerate() {
+                if p.crop_revision > 0 {
+                    kept_manual += 1;
+                    continue;
+                }
                 let pct = 8 + (((idx + 1) * 88) / total.max(1)) as u8;
+                busy.set(Some(format!("Detecting page edges {} of {total}…", idx + 1)));
                 progress.set(Some(ProgressBubbleState {
                     kind_import: true,
                     format_label: "Auto-crop".to_string(),
@@ -1672,12 +2128,19 @@ pub fn CamScanner(
                     };
                     let pid = p.id.clone();
                     pages.update(|list| {
-                        if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
+                        if let Some(item) = list.iter_mut().find(|x| x.id == pid && x.crop_revision == 0) {
                             item.quad = applied;
                             item.auto_detected_quad = Some(q);
-                            item.crop_revision = item.crop_revision.saturating_add(1);
                         }
                     });
+                    if crop_mode.get_untracked()
+                        && active_page.get_untracked().map(|a| a.id == p.id).unwrap_or(false)
+                        && crop_drag.get_untracked().is_none()
+                    {
+                        if let Some(aq) = applied {
+                            crop_draft.set(aq);
+                        }
+                    }
                 }
             }
             busy.set(None);
@@ -1688,10 +2151,24 @@ pub fn CamScanner(
                 percent: 100,
                 done: true,
             }));
-            toast.success(format!(
-                "Auto-detected edges on {cropped} of {total} page{}.",
-                if total == 1 { "" } else { "s" }
-            ));
+            if cropped > 0 {
+                let extra = if kept_manual > 0 {
+                    format!(
+                        " {kept_manual} hand-cropped page{} kept.",
+                        if kept_manual == 1 { "" } else { "s" }
+                    )
+                } else {
+                    String::new()
+                };
+                toast.success(format!(
+                    "Auto-cropped {cropped} of {total} page{}.{extra}",
+                    if total == 1 { "" } else { "s" }
+                ));
+            } else if kept_manual == total {
+                toast.info("All pages already have a crop you set by hand.");
+            } else {
+                toast.info("No clear page edges found. Open Crop to set them manually.");
+            }
             if let Some(win) = web_sys::window() {
                 let cb = Closure::once_into_js(move || {
                     progress.set(None);
@@ -1704,7 +2181,77 @@ pub fn CamScanner(
         });
     };
 
-    // Wire SettingsModal custom events + Escape dismissal + beforeunload guard
+    // Turning an auto setting ON in Settings applies it immediately to loaded pages (`CamScanner.tsx` lines 2272–2289)
+    let prev_auto_flags = RwSignal::new({
+        let s = settings.get_untracked();
+        (
+            s.scan_auto_orient_on_import.unwrap_or(true),
+            s.scan_auto_crop_on_import.unwrap_or(true),
+        )
+    });
+    Effect::new(move |_| {
+        let s = settings.get();
+        let next_orient = s.scan_auto_orient_on_import.unwrap_or(true);
+        let next_crop = s.scan_auto_crop_on_import.unwrap_or(true);
+        let (prev_o, prev_c) = prev_auto_flags.get_untracked();
+        prev_auto_flags.set((next_orient, next_crop));
+        if pages.with_untracked(|p| p.is_empty()) {
+            return;
+        }
+        if next_orient && !prev_o {
+            auto_orient_all(web_sys::MouseEvent::new("click").unwrap());
+        }
+        if next_crop && !prev_c {
+            auto_crop_all();
+        }
+    });
+
+    let undo_erase_action = move || {
+        let Some(cur) = active_page.get_untracked() else {
+            return;
+        };
+        let mut popped = None;
+        pages.update(|list| {
+            if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
+                popped = item.eraser.pop();
+            }
+        });
+        if let Some(st) = popped {
+            erase_redo_stacks.update(|map| {
+                map.entry(cur.id).or_default().push(st);
+            });
+        }
+    };
+
+    let redo_erase_action = move || {
+        let Some(cur) = active_page.get_untracked() else {
+            return;
+        };
+        let mut restored = None;
+        erase_redo_stacks.update(|map| {
+            if let Some(stack) = map.get_mut(&cur.id) {
+                restored = stack.pop();
+            }
+        });
+        if let Some(st) = restored {
+            pages.update(|list| {
+                if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
+                    item.eraser.push(st);
+                }
+            });
+        }
+    };
+
+    let move_page_to = move |from: usize, to: usize| {
+        pages.update(|list| {
+            if from < list.len() && to < list.len() && from != to {
+                let item = list.remove(from);
+                list.insert(to, item);
+            }
+        });
+    };
+
+    // Wire SettingsModal custom events + Escape + Ctrl+Z/Y in erase mode + window resize + pointer sort + beforeunload
     if let Some(win) = web_sys::window() {
         let on_orient_active = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
             auto_orient_active(web_sys::MouseEvent::new("click").unwrap());
@@ -1717,24 +2264,161 @@ pub fn CamScanner(
         });
         let on_keydown = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
             move |ev: web_sys::KeyboardEvent| {
+                // Keyboard undo/redo while in Clean-up erase mode (`CamScanner.tsx` lines 1264–1280)
+                if erase_mode.get_untracked() && (ev.ctrl_key() || ev.meta_key()) {
+                    let k = ev.key().to_ascii_lowercase();
+                    if k == "z" {
+                        ev.prevent_default();
+                        if ev.shift_key() {
+                            redo_erase_action();
+                        } else {
+                            undo_erase_action();
+                        }
+                        return;
+                    } else if k == "y" {
+                        ev.prevent_default();
+                        redo_erase_action();
+                        return;
+                    }
+                }
                 if ev.key() == "Escape" {
-                    if export_menu_open.get_untracked() {
+                    if pointer_sort_session.get_untracked().is_some() {
+                        if let Some(sess) = pointer_sort_session.get_untracked() {
+                            if let Some(tid) = sess.hold_timer {
+                                if let Some(w) = web_sys::window() {
+                                    w.clear_timeout_with_handle(tid);
+                                }
+                            }
+                        }
+                        pointer_sort_session.set(None);
+                        drag_index.set(None);
+                        over_index.set(None);
+                        sort_ghost.set(None);
+                    } else if export_menu_open.get_untracked()
+                        || mobile_export_menu_open.get_untracked()
+                    {
                         export_menu_open.set(false);
+                        mobile_export_menu_open.set(false);
                     } else if sheet_open.get_untracked() {
                         sheet_open.set(false);
                     } else if feather_popover_open.get_untracked() {
                         feather_popover_open.set(false);
                     } else if erase_mode.get_untracked() {
                         stroke_draft.set(None);
-                        zoom_pct.set(1.0);
                         erase_mode.set(false);
                     } else if crop_mode.get_untracked() {
                         crop_drag.set(None);
                         active_handle.set(None);
+                        focused_corner.set(None);
                         snapped_corner.set(None);
+                        snap_lock.set(None);
                         crop_mode.set(false);
                     }
                 }
+            },
+        );
+        let on_resize = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            if let Some(canvas) = preview_canvas_ref.get_untracked() {
+                fit_canvas_display(&canvas);
+            }
+            if erase_mode.get_untracked() {
+                reset_zoom_transform();
+            }
+        });
+        let on_sort_move = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
+            move |ev: web_sys::PointerEvent| {
+                let Some(mut sess) = pointer_sort_session.get_untracked() else {
+                    return;
+                };
+                if ev.pointer_id() != sess.pointer_id {
+                    return;
+                }
+                let cx = ev.client_x() as f32;
+                let cy = ev.client_y() as f32;
+                let dist = (cx - sess.start_x).hypot(cy - sess.start_y);
+                if !sess.active {
+                    if sess.is_mouse {
+                        if dist < 5.0 {
+                            return;
+                        }
+                        sess.active = true;
+                        drag_index.set(Some(sess.index));
+                        over_index.set(Some(sess.index));
+                        sort_ghost.set(Some(SortGhost {
+                            x: cx,
+                            y: cy,
+                            src: sess.src.clone(),
+                            width: sess.width,
+                            height: sess.height,
+                        }));
+                    } else {
+                        if dist > 9.0 {
+                            if let Some(tid) = sess.hold_timer {
+                                if let Some(w) = web_sys::window() {
+                                    w.clear_timeout_with_handle(tid);
+                                }
+                            }
+                            pointer_sort_session.set(None);
+                        }
+                        return;
+                    }
+                }
+                ev.prevent_default();
+                sort_ghost.update(|g| {
+                    if let Some(gh) = g {
+                        gh.x = cx;
+                        gh.y = cy;
+                    }
+                });
+                if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                    if let Some(hit) = doc.element_from_point(cx, cy) {
+                        if let Ok(Some(tile)) = hit.closest("[data-sort-index]") {
+                            if let Some(idx_str) = tile.get_attribute("data-sort-index") {
+                                if let Ok(over) = idx_str.parse::<usize>() {
+                                    if over != sess.over {
+                                        sess.over = over;
+                                        over_index.set(Some(over));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pointer_sort_session.set(Some(sess));
+            },
+        );
+        let on_sort_up = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
+            move |ev: web_sys::PointerEvent| {
+                let Some(sess) = pointer_sort_session.get_untracked() else {
+                    return;
+                };
+                if ev.pointer_id() != sess.pointer_id {
+                    return;
+                }
+                if let Some(tid) = sess.hold_timer {
+                    if let Some(w) = web_sys::window() {
+                        w.clear_timeout_with_handle(tid);
+                    }
+                }
+                pointer_sort_session.set(None);
+                if sess.active {
+                    suppress_sort_click.set(true);
+                    if let Some(w) = web_sys::window() {
+                        let cb = Closure::once_into_js(move || {
+                            suppress_sort_click.set(false);
+                        });
+                        let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(
+                            cb.unchecked_ref(),
+                            0,
+                        );
+                    }
+                    if sess.over != sess.index {
+                        move_page_to(sess.index, sess.over);
+                    }
+                }
+                drag_index.set(None);
+                over_index.set(None);
+                sort_ghost.set(None);
             },
         );
         let on_beforeunload =
@@ -1765,6 +2449,18 @@ pub fn CamScanner(
             "keydown",
             on_keydown.as_ref().unchecked_ref(),
         );
+        let _ =
+            win.add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback(
+            "pointermove",
+            on_sort_move.as_ref().unchecked_ref(),
+        );
+        let _ = win
+            .add_event_listener_with_callback("pointerup", on_sort_up.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback(
+            "pointercancel",
+            on_sort_up.as_ref().unchecked_ref(),
+        );
         let _ = win.add_event_listener_with_callback(
             "beforeunload",
             on_beforeunload.as_ref().unchecked_ref(),
@@ -1776,6 +2472,9 @@ pub fn CamScanner(
             on_orient_all,
             on_crop_all,
             on_keydown,
+            on_resize,
+            on_sort_move,
+            on_sort_up,
             on_beforeunload,
         )));
         on_cleanup(move || {
@@ -1786,6 +2485,9 @@ pub fn CamScanner(
                     cb_orient_all,
                     cb_crop_all,
                     cb_keydown,
+                    cb_resize,
+                    cb_sort_move,
+                    cb_sort_up,
                     cb_beforeunload,
                 )) = slot.take()
                 {
@@ -1806,6 +2508,22 @@ pub fn CamScanner(
                         cb_keydown.as_ref().unchecked_ref(),
                     );
                     let _ = w.remove_event_listener_with_callback(
+                        "resize",
+                        cb_resize.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "pointermove",
+                        cb_sort_move.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "pointerup",
+                        cb_sort_up.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
+                        "pointercancel",
+                        cb_sort_up.as_ref().unchecked_ref(),
+                    );
+                    let _ = w.remove_event_listener_with_callback(
                         "beforeunload",
                         cb_beforeunload.as_ref().unchecked_ref(),
                     );
@@ -1814,33 +2532,100 @@ pub fn CamScanner(
         });
     }
 
-    let move_page_to = move |from: usize, to: usize| {
-        pages.update(|list| {
-            if from < list.len() && to < list.len() && from != to {
-                let item = list.remove(from);
-                list.insert(to, item);
+    let start_pointer_sort = move |ev: web_sys::PointerEvent, idx: usize, src: String| {
+        if ev.button() != 0 || pointer_sort_session.get_untracked().is_some() {
+            return;
+        }
+        if let Some(target_el) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            if target_el.closest("button").ok().flatten().is_some() {
+                return;
             }
-        });
+        }
+        let Some(curr_el) = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        let rect = curr_el.get_bounding_client_rect();
+        let w = (rect.width() as f32).min(180.0).max(48.0);
+        let h = (rect.height() as f32).min(220.0).max(60.0);
+        let sx = ev.client_x() as f32;
+        let sy = ev.client_y() as f32;
+        let pid = ev.pointer_id();
+        let is_mouse = ev.pointer_type() == "mouse";
+        let mut hold_timer = None;
+
+        if !is_mouse {
+            if let Some(win) = web_sys::window() {
+                let src_clone = src.clone();
+                let cb = Closure::once_into_js(move || {
+                    pointer_sort_session.update(|slot| {
+                        if let Some(s) = slot {
+                            if s.pointer_id == pid && !s.active {
+                                s.active = true;
+                                drag_index.set(Some(s.index));
+                                over_index.set(Some(s.index));
+                                sort_ghost.set(Some(SortGhost {
+                                    x: sx,
+                                    y: sy,
+                                    src: src_clone,
+                                    width: w,
+                                    height: h,
+                                }));
+                                trigger_haptic(10);
+                            }
+                        }
+                    });
+                });
+                hold_timer = win
+                    .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 230)
+                    .ok();
+            }
+        }
+
+        pointer_sort_session.set(Some(PointerSortSession {
+            index: idx,
+            pointer_id: pid,
+            is_mouse,
+            start_x: sx,
+            start_y: sy,
+            active: false,
+            over: idx,
+            src,
+            width: w,
+            height: h,
+            hold_timer,
+        }));
     };
 
     let delete_page = move |page_id: String| {
         let mut next_active = None;
+        let mut became_empty = false;
         pages.update(|list| {
             if let Some(pos) = list.iter().position(|p| p.id == page_id) {
                 list.remove(pos);
                 if !list.is_empty() {
                     let idx = pos.min(list.len() - 1);
                     next_active = Some(list[idx].id.clone());
+                } else {
+                    became_empty = true;
                 }
             }
         });
         if active_id.get_untracked().as_deref() == Some(page_id.as_str()) {
             active_id.set(next_active);
         }
+        if became_empty {
+            crop_mode.set(false);
+            arranging.set(false);
+            erase_mode.set(false);
+            stroke_draft.set(None);
+        }
     };
 
     /* ------------------------------------------------------------------
-       Crop Mode Handlers
+       Crop Mode Handlers (`CamScanner.tsx` lines 1700–2043)
        ------------------------------------------------------------------ */
 
     let enter_crop_mode = move |_| {
@@ -1849,7 +2634,6 @@ pub fn CamScanner(
         };
         sheet_open.set(false);
         erase_mode.set(false);
-        zoom_pct.set(1.0);
         let initial = cur
             .quad
             .or(cur.auto_detected_quad)
@@ -1857,6 +2641,8 @@ pub fn CamScanner(
         crop_draft.set(initial);
         crop_manual.set(false);
         snapped_corner.set(None);
+        snap_lock.set(None);
+        focused_corner.set(None);
         active_handle.set(None);
         if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, cur.rotation, 720) {
             local_edge_field.set(Some(prepare_local_edges(&rgba, w as usize, h as usize)));
@@ -1872,7 +2658,7 @@ pub fn CamScanner(
         };
         let draft = crop_draft.get_untracked();
         if !is_sane_quad(&draft) {
-            toast.error("This selection looks invalid — adjust the crop corners first.");
+            toast.error("This selection looks invalid — adjust the crop before switching pages.");
             return false;
         }
         let next_q = if same_quad(&draft, &FULL_IMAGE_QUAD) {
@@ -1892,7 +2678,9 @@ pub fn CamScanner(
     let cancel_crop = move || {
         crop_drag.set(None);
         active_handle.set(None);
+        focused_corner.set(None);
         snapped_corner.set(None);
+        snap_lock.set(None);
         crop_mode.set(false);
     };
 
@@ -1919,6 +2707,10 @@ pub fn CamScanner(
         );
         crop_manual.set(false);
         snapped_corner.set(None);
+        snap_lock.set(None);
+        if let Ok((rgba, w, h)) = decode_rotated_rgba(&next.jpeg_bytes, next.rotation, 720) {
+            local_edge_field.set(Some(prepare_local_edges(&rgba, w as usize, h as usize)));
+        }
     };
 
     let detect_crop_now = move |_| {
@@ -1928,19 +2720,21 @@ pub fn CamScanner(
         if let Some(q) = detect_quad_for_bytes(&cur.jpeg_bytes, cur.rotation) {
             crop_draft.set(q);
             crop_manual.set(false);
+            snapped_corner.set(None);
+            snap_lock.set(None);
             pages.update(|list| {
                 if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
                     item.auto_detected_quad = Some(q);
                 }
             });
-            toast.success("Page edges detected — adjust corners if needed.");
+            toast.success("Page edges detected — adjust if needed.");
         } else {
-            toast.info("Could not find distinct page borders; drag the corners manually.");
+            toast.error("Could not detect the page edges. Drag the corners manually.");
         }
     };
 
     let on_crop_pointer_down = move |ev: web_sys::PointerEvent| {
-        if !crop_mode.get_untracked() {
+        if !crop_mode.get_untracked() || crop_drag.get_untracked().is_some() {
             return;
         }
         let Some(layer) = crop_layer_ref.get_untracked() else {
@@ -1969,6 +2763,7 @@ pub fn CamScanner(
         }
         if let Some(corner) = best_corner {
             ev.prevent_default();
+            ev.stop_propagation();
             if let Some(el) = ev
                 .current_target()
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
@@ -1976,6 +2771,8 @@ pub fn CamScanner(
                 let _ = el.set_pointer_capture(ev.pointer_id());
             }
             crop_manual.set(true);
+            snap_lock.set(None);
+            snap_haptic_fired.set(false);
             active_handle.set(Some(ActiveCropHandle::Corner(corner)));
             crop_drag.set(Some(CropDragState::Corner(corner)));
             return;
@@ -2008,6 +2805,7 @@ pub fn CamScanner(
 
         if let Some(edge) = best_edge {
             ev.prevent_default();
+            ev.stop_propagation();
             if let Some(el) = ev
                 .current_target()
                 .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
@@ -2021,6 +2819,8 @@ pub fn CamScanner(
             let vy = (b.y - a.y) * rh;
             let len = vx.hypot(vy).max(1.0);
             crop_manual.set(true);
+            snap_lock.set(None);
+            snap_haptic_fired.set(false);
             active_handle.set(Some(ActiveCropHandle::Edge(edge)));
             crop_drag.set(Some(CropDragState::Edge {
                 edge,
@@ -2047,38 +2847,64 @@ pub fn CamScanner(
         let rw = (rect.width() as f32).max(1.0);
         let rh = (rect.height() as f32).max(1.0);
 
+        let mark_snapped = |c: QuadCorner| {
+            snapped_corner.set(Some(c));
+            if !snap_haptic_fired.get_untracked() {
+                snap_haptic_fired.set(true);
+                trigger_haptic(8);
+            }
+        };
+
         match drag {
             CropDragState::Corner(corner) => {
-                let mut nx = (((ev.client_x() as f32) - (rect.left() as f32)) / rw).clamp(0.0, 1.0);
-                let mut ny = (((ev.client_y() as f32) - (rect.top() as f32)) / rh).clamp(0.0, 1.0);
-                let mut snapped = None;
+                let raw_x =
+                    (((ev.client_x() as f32) - (rect.left() as f32)) / rw).clamp(0.0, 1.0);
+                let raw_y =
+                    (((ev.client_y() as f32) - (rect.top() as f32)) / rh).clamp(0.0, 1.0);
 
                 if edge_snapping.get_untracked() {
+                    // 34px hysteresis release radius (`CamScanner.tsx` line 1953)
+                    if let Some(lock) = snap_lock.get_untracked() {
+                        if ((raw_x - lock.a.x) * rw).hypot((raw_y - lock.a.y) * rh) <= 34.0 {
+                            crop_draft.update(|q| corner_set(q, corner, lock.a));
+                            mark_snapped(corner);
+                            return;
+                        }
+                    }
+                    snap_lock.set(None);
+
                     if let Some(auto_q) =
                         active_page.get_untracked().and_then(|p| p.auto_detected_quad)
                     {
                         let target = corner_get(&auto_q, corner);
-                        let d_px = ((nx - target.x) * rw).hypot((ny - target.y) * rh);
-                        if d_px <= 18.0 {
-                            nx = target.x;
-                            ny = target.y;
-                            snapped = Some(corner);
+                        let d_px = ((raw_x - target.x) * rw).hypot((raw_y - target.y) * rh);
+                        if d_px <= 22.0 {
+                            snap_lock.set(Some(SnapLock { a: target, b: None }));
+                            crop_draft.update(|q| corner_set(q, corner, target));
+                            mark_snapped(corner);
+                            return;
                         }
                     }
-                    if snapped.is_none() {
-                        if let Some(field) = local_edge_field.get_untracked() {
-                            if let Some(ridge_pt) =
-                                field.snap_point_to_ridge(Pt2 { x: nx, y: ny }, rw, rh, 22.0)
-                            {
-                                nx = ridge_pt.x;
-                                ny = ridge_pt.y;
-                                snapped = Some(corner);
-                            }
+                    if let Some(field) = local_edge_field.get_untracked() {
+                        if let Some(ridge_pt) = field.snap_point_to_ridge(
+                            Pt2 { x: raw_x, y: raw_y },
+                            rw,
+                            rh,
+                            22.0,
+                        ) {
+                            snap_lock.set(Some(SnapLock {
+                                a: ridge_pt,
+                                b: None,
+                            }));
+                            crop_draft.update(|q| corner_set(q, corner, ridge_pt));
+                            mark_snapped(corner);
+                            return;
                         }
                     }
                 }
-                snapped_corner.set(snapped);
-                crop_draft.update(|q| corner_set(q, corner, Pt2 { x: nx, y: ny }));
+                snap_lock.set(None);
+                snapped_corner.set(None);
+                crop_draft.update(|q| corner_set(q, corner, Pt2 { x: raw_x, y: raw_y }));
             }
             CropDragState::Edge {
                 edge,
@@ -2097,30 +2923,49 @@ pub fn CamScanner(
                 let dx = (normal_x * proj) / rect_w.max(1.0);
                 let dy = (normal_y * proj) / rect_h.max(1.0);
                 let (ca, cb) = edge_corners(edge);
-                let mut na = Pt2 {
+                let raw_a = Pt2 {
                     x: (a_start.x + dx).clamp(0.0, 1.0),
                     y: (a_start.y + dy).clamp(0.0, 1.0),
                 };
-                let mut nb = Pt2 {
+                let raw_b = Pt2 {
                     x: (b_start.x + dx).clamp(0.0, 1.0),
                     y: (b_start.y + dy).clamp(0.0, 1.0),
                 };
-                let mut snapped = None;
                 if edge_snapping.get_untracked() {
+                    if let Some(lock) = snap_lock.get_untracked() {
+                        if let Some(lb) = lock.b {
+                            let da = ((raw_a.x - lock.a.x) * rw).hypot((raw_a.y - lock.a.y) * rh);
+                            let db = ((raw_b.x - lb.x) * rw).hypot((raw_b.y - lb.y) * rh);
+                            if da.max(db) <= 34.0 {
+                                crop_draft.update(|q| {
+                                    corner_set(q, ca, lock.a);
+                                    corner_set(q, cb, lb);
+                                });
+                                mark_snapped(ca);
+                                return;
+                            }
+                        }
+                    }
+                    snap_lock.set(None);
                     if let Some(field) = local_edge_field.get_untracked() {
                         if let Some((sa, sb)) =
-                            field.snap_edge_to_ridge(na, nb, rect_w, rect_h, 22.0)
+                            field.snap_edge_to_ridge(raw_a, raw_b, rect_w, rect_h, 22.0)
                         {
-                            na = sa;
-                            nb = sb;
-                            snapped = Some(ca);
+                            snap_lock.set(Some(SnapLock { a: sa, b: Some(sb) }));
+                            crop_draft.update(|q| {
+                                corner_set(q, ca, sa);
+                                corner_set(q, cb, sb);
+                            });
+                            mark_snapped(ca);
+                            return;
                         }
                     }
                 }
-                snapped_corner.set(snapped);
+                snap_lock.set(None);
+                snapped_corner.set(None);
                 crop_draft.update(|q| {
-                    corner_set(q, ca, na);
-                    corner_set(q, cb, nb);
+                    corner_set(q, ca, raw_a);
+                    corner_set(q, cb, raw_b);
                 });
             }
         }
@@ -2130,6 +2975,7 @@ pub fn CamScanner(
         crop_drag.set(None);
         active_handle.set(None);
         snapped_corner.set(None);
+        snap_lock.set(None);
     };
 
     let nudge_crop_corner = move |ev: web_sys::KeyboardEvent, corner: QuadCorner| {
@@ -2173,65 +3019,171 @@ pub fn CamScanner(
         );
         if is_sane_quad(&next) {
             crop_manual.set(true);
+            snap_lock.set(None);
+            snapped_corner.set(None);
             crop_draft.set(next);
         }
     };
 
     /* ------------------------------------------------------------------
-       Clean-Up / Stain Eraser Handlers
+       Clean-Up / Stain Eraser Handlers (`CamScanner.tsx` lines 1029–1429)
        ------------------------------------------------------------------ */
 
     let enter_erase_mode = move |_| {
-        if active_page.get_untracked().is_none() {
+        let Some(cur) = active_page.get_untracked() else {
             return;
-        }
+        };
         sheet_open.set(false);
         crop_mode.set(false);
-        zoom_pct.set(1.0);
+        if cur.eraser.is_empty() {
+            cleanup_brush.set(EraseMode::Erase);
+        }
+        reset_zoom_transform();
         erase_mode.set(true);
     };
 
     let exit_erase_mode = move |_| {
         stroke_draft.set(None);
+        pre_stroke_snapshot.set(None);
         feather_popover_open.set(false);
-        zoom_pct.set(1.0);
+        reset_zoom_transform();
         erase_mode.set(false);
     };
 
+    // Normalize pointer coordinates against `preview_canvas_ref.getBoundingClientRect()`,
+    // which automatically accounts for zoom & pan CSS transforms (`CamScanner.tsx` line 1109)!
+    let erase_pointer_pos = move |client_x: f32, client_y: f32| -> Option<(f32, f32)> {
+        let canvas = preview_canvas_ref.get_untracked()?;
+        let el: &web_sys::Element = &canvas;
+        let rect = el.get_bounding_client_rect();
+        let rw = rect.width() as f32;
+        let rh = rect.height() as f32;
+        if rw < 2.0 || rh < 2.0 {
+            return None;
+        }
+        Some((
+            ((client_x - (rect.left() as f32)) / rw).clamp(0.0, 1.0),
+            ((client_y - (rect.top() as f32)) / rh).clamp(0.0, 1.0),
+        ))
+    };
+
+    // Constant screen-size brush divided by zoomed display size (`CamScanner.tsx` line 1125)
     let brush_norm_radius = move || -> f32 {
-        let Some(layer) = erase_layer_ref.get_untracked() else {
-            return 0.025;
+        let Some(canvas) = preview_canvas_ref.get_untracked() else {
+            return 0.02;
         };
-        let rect = layer.get_bounding_client_rect();
-        let min_side = rect.width().min(rect.height()).max(80.0) as f32;
-        ((brush_px.get_untracked() as f32) * 0.5 / min_side).clamp(0.004, 0.18)
+        let el: &web_sys::Element = &canvas;
+        let rect = el.get_bounding_client_rect();
+        let min_disp = (rect.width().min(rect.height()) as f32).max(1.0);
+        ((brush_px.get_untracked() as f32) / min_disp).max(0.002)
     };
 
     let brush_feather_px = move || -> f32 {
-        // hardness 1.0 => crisp 0.5px feather; hardness 0.0 => soft 8.0px feather
+        // 1:1 port of `0.5 + (1 - brushHardness) * 5.0` (`CamScanner.tsx` line 406)
         let h = brush_hardness.get_untracked().clamp(0.0, 1.0);
-        0.5 + (1.0 - h) * 7.5
+        0.5 + (1.0 - h) * 5.0
+    };
+
+    let update_erase_ring = move |client_x: f32, client_y: f32| {
+        let Some(layer) = erase_layer_ref.get_untracked() else {
+            return;
+        };
+        let rect = layer.get_bounding_client_rect();
+        let lx = client_x - (rect.left() as f32);
+        let ly = client_y - (rect.top() as f32);
+        let diam = brush_px.get_untracked() * 2;
+        ring_style.set(format!(
+            "opacity: 1; width: {diam}px; height: {diam}px; left: {lx:.1}px; top: {ly:.1}px;"
+        ));
+    };
+
+    let cancel_in_progress_stroke = move || {
+        stroke_draft.set(None);
+        if let Some(snap_rgba) = pre_stroke_snapshot.get_untracked() {
+            pre_stroke_snapshot.set(None);
+            cached_live_rgba.update(|slot| {
+                if let Some((rgba, _, w, h)) = slot {
+                    if snap_rgba.len() == rgba.len() {
+                        rgba.copy_from_slice(&snap_rgba);
+                        if let Some(canvas) = preview_canvas_ref.get_untracked() {
+                            paint_rgba_to_canvas(&canvas, rgba, *w, *h);
+                        }
+                    }
+                }
+            });
+        }
     };
 
     let on_erase_pointer_down = move |ev: web_sys::PointerEvent| {
         if !erase_mode.get_untracked() {
             return;
         }
-        let Some(layer) = erase_layer_ref.get_untracked() else {
-            return;
-        };
-        ev.prevent_default();
+        let cx = ev.client_x() as f32;
+        let cy = ev.client_y() as f32;
+        active_pointers.update(|m| {
+            m.insert(ev.pointer_id(), (cx, cy));
+        });
         if let Some(el) = ev
             .current_target()
             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
         {
             let _ = el.set_pointer_capture(ev.pointer_id());
         }
-        let rect = layer.get_bounding_client_rect();
-        let rw = (rect.width() as f32).max(1.0);
-        let rh = (rect.height() as f32).max(1.0);
-        let nx = (((ev.client_x() as f32) - (rect.left() as f32)) / rw).clamp(0.0, 1.0);
-        let ny = (((ev.client_y() as f32) - (rect.top() as f32)) / rh).clamp(0.0, 1.0);
+
+        let ptr_count = active_pointers.with_untracked(|m| m.len());
+        // Two-finger pinch gesture (`CamScanner.tsx` lines 1319–1339)
+        if ptr_count == 2 {
+            cancel_in_progress_stroke();
+            let pts: Vec<(f32, f32)> = active_pointers.with_untracked(|m| m.values().copied().collect());
+            if pts.len() >= 2 {
+                if let Some(canvas) = preview_canvas_ref.get_untracked() {
+                    let el: &web_sys::Element = &canvas;
+                    let rect = el.get_bounding_client_rect();
+                    let (px, py) = pan_xy.get_untracked();
+                    let base_cx = (rect.left() as f32) + (rect.width() as f32) * 0.5 - px;
+                    let base_cy = (rect.top() as f32) + (rect.height() as f32) * 0.5 - py;
+                    let (a, b) = (pts[0], pts[1]);
+                    pinch_gesture.set(Some(PinchGesture {
+                        base_cx,
+                        base_cy,
+                        dist0: (a.0 - b.0).hypot(a.1 - b.1).max(1.0),
+                        m0x: (a.0 + b.0) * 0.5 - base_cx,
+                        m0y: (a.1 + b.1) * 0.5 - base_cy,
+                        t0x: px,
+                        t0y: py,
+                        z0: zoom_pct.get_untracked(),
+                    }));
+                    draw_blocked.set(true);
+                    ring_style.set("opacity: 0;".to_string());
+                }
+            }
+            return;
+        }
+        if ptr_count > 2 || draw_blocked.get_untracked() {
+            return;
+        }
+
+        // Desktop pan: middle-click or Ctrl/Cmd + left-drag (`CamScanner.tsx` line 1343)
+        if ev.button() == 1 || ((ev.ctrl_key() || ev.meta_key()) && ev.button() == 0) {
+            ev.prevent_default();
+            let (px, py) = pan_xy.get_untracked();
+            pan_drag_gesture.set(Some(PanDragGesture {
+                start_x: cx,
+                start_y: cy,
+                t0x: px,
+                t0y: py,
+            }));
+            return;
+        }
+        if ev.button() != 0 {
+            return;
+        }
+
+        let Some((nx, ny)) = erase_pointer_pos(cx, cy) else {
+            return;
+        };
+        ev.prevent_default();
+        update_erase_ring(cx, cy);
         let r_norm = brush_norm_radius();
         let feather = Some(brush_feather_px());
         let mode = Some(cleanup_brush.get_untracked());
@@ -2251,6 +3203,7 @@ pub fn CamScanner(
 
         cached_live_rgba.update(|slot| {
             if let Some((rgba, pre_erase, w, h)) = slot {
+                pre_stroke_snapshot.set(Some(rgba.clone()));
                 apply_erase_strokes_rgba(
                     rgba,
                     Some(pre_erase),
@@ -2266,24 +3219,53 @@ pub fn CamScanner(
     };
 
     let on_erase_pointer_move = move |ev: web_sys::PointerEvent| {
-        let Some(layer) = erase_layer_ref.get_untracked() else {
+        if !erase_mode.get_untracked() {
             return;
-        };
-        let rect = layer.get_bounding_client_rect();
-        let rw = (rect.width() as f32).max(1.0);
-        let rh = (rect.height() as f32).max(1.0);
-        let lx = (ev.client_x() as f32) - (rect.left() as f32);
-        let ly = (ev.client_y() as f32) - (rect.top() as f32);
-        let bpx = brush_px.get_untracked();
-        ring_style.set(format!(
-            "opacity: 1; width: {bpx}px; height: {bpx}px; left: {lx:.1}px; top: {ly:.1}px; transform: translate(-50%, -50%);"
-        ));
+        }
+        let cx = ev.client_x() as f32;
+        let cy = ev.client_y() as f32;
+        active_pointers.update(|m| {
+            if let Some(slot) = m.get_mut(&ev.pointer_id()) {
+                *slot = (cx, cy);
+            }
+        });
+
+        // Live pinch zoom + pan
+        if let Some(p) = pinch_gesture.get_untracked() {
+            let pts: Vec<(f32, f32)> =
+                active_pointers.with_untracked(|m| m.values().copied().collect());
+            if pts.len() >= 2 {
+                let (a, b) = (pts[0], pts[1]);
+                let dist = (a.0 - b.0).hypot(a.1 - b.1);
+                let z = (p.z0 * (dist / p.dist0.max(1.0))).clamp(1.0, 8.0);
+                zoom_pct.set(z);
+                let ratio = z / p.z0.max(0.01);
+                pan_xy.set((
+                    (a.0 + b.0) * 0.5 - p.base_cx - (p.m0x - p.t0x) * ratio,
+                    (a.1 + b.1) * 0.5 - p.base_cy - (p.m0y - p.t0y) * ratio,
+                ));
+                clamp_pan();
+                apply_canvas_zoom_transform();
+                return;
+            }
+        }
+
+        // Desktop pan drag
+        if let Some(pd) = pan_drag_gesture.get_untracked() {
+            pan_xy.set((pd.t0x + (cx - pd.start_x), pd.t0y + (cy - pd.start_y)));
+            clamp_pan();
+            apply_canvas_zoom_transform();
+            return;
+        }
+
+        update_erase_ring(cx, cy);
 
         let Some(mut draft) = stroke_draft.get_untracked() else {
             return;
         };
-        let nx = (lx / rw).clamp(0.0, 1.0);
-        let ny = (ly / rh).clamp(0.0, 1.0);
+        let Some((nx, ny)) = erase_pointer_pos(cx, cy) else {
+            return;
+        };
         let r_norm = brush_norm_radius();
         if let Some(last) = draft.pts.last() {
             if (nx - last.x).hypot(ny - last.y) < r_norm * 0.35 {
@@ -2315,11 +3297,24 @@ pub fn CamScanner(
         });
     };
 
-    let on_erase_pointer_up = move |_: web_sys::PointerEvent| {
+    let on_erase_pointer_up = move |ev: web_sys::PointerEvent| {
+        active_pointers.update(|m| {
+            m.remove(&ev.pointer_id());
+        });
+        let remaining = active_pointers.with_untracked(|m| m.len());
+        if remaining < 2 {
+            pinch_gesture.set(None);
+        }
+        if remaining == 0 {
+            draw_blocked.set(false);
+        }
+        pan_drag_gesture.set(None);
+
         let Some(completed) = stroke_draft.get_untracked() else {
             return;
         };
         stroke_draft.set(None);
+        pre_stroke_snapshot.set(None);
         if completed.pts.is_empty() {
             return;
         }
@@ -2330,42 +3325,6 @@ pub fn CamScanner(
             pages.update(|list| {
                 if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
                     item.eraser.push(completed);
-                }
-            });
-        }
-    };
-
-    let undo_erase = move |_| {
-        let Some(cur) = active_page.get_untracked() else {
-            return;
-        };
-        let mut popped = None;
-        pages.update(|list| {
-            if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
-                popped = item.eraser.pop();
-            }
-        });
-        if let Some(st) = popped {
-            erase_redo_stacks.update(|map| {
-                map.entry(cur.id).or_default().push(st);
-            });
-        }
-    };
-
-    let redo_erase = move |_| {
-        let Some(cur) = active_page.get_untracked() else {
-            return;
-        };
-        let mut restored = None;
-        erase_redo_stacks.update(|map| {
-            if let Some(stack) = map.get_mut(&cur.id) {
-                restored = stack.pop();
-            }
-        });
-        if let Some(st) = restored {
-            pages.update(|list| {
-                if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
-                    item.eraser.push(st);
                 }
             });
         }
@@ -2386,7 +3345,7 @@ pub fn CamScanner(
     };
 
     /* ------------------------------------------------------------------
-       Pure-Rust Export (PDF / JPG / PNG / ZIP)
+       Pure-Rust Export (PDF / JPG / PNG / DOCX / ZIP / Share)
        ------------------------------------------------------------------ */
 
     let run_export = move |fmt: ScanExportFormat| {
@@ -2401,14 +3360,7 @@ pub fn CamScanner(
         let jpeg_q = comp.map(|c| c.quality).unwrap_or(base_q);
         let page_size = st.scan_page_size.unwrap_or(ScanPageSize::Fit);
         let margin_pt = margin_points(st.scan_margin.unwrap_or(ScanMargin::None));
-        let stem = {
-            let s = sanitize_export_stem(&doc_name.get_untracked());
-            if s.is_empty() {
-                "scanned_document".to_string()
-            } else {
-                s
-            }
-        };
+        let stem = safe_file_name(&doc_name.get_untracked());
         let current_uid = auth.user.get_untracked().map(|u| u.uid);
 
         wasm_bindgen_futures::spawn_local(async move {
@@ -2442,21 +3394,7 @@ pub fn CamScanner(
                     Ok((rgba, _, w, h)) => {
                         let (out_rgba, ow, oh) = if let Some(c) = comp {
                             let sc = effective_scale(&c, w.max(h));
-                            if sc < 0.995 {
-                                if let Some(img) = RgbaImage::from_raw(w, h, rgba.clone()) {
-                                    let nw = ((w as f32) * sc).round().max(8.0) as u32;
-                                    let nh = ((h as f32) * sc).round().max(8.0) as u32;
-                                    let r = DynamicImage::ImageRgba8(img)
-                                        .resize_exact(nw, nh, FilterType::Triangle)
-                                        .to_rgba8();
-                                    let (rw, rh) = r.dimensions();
-                                    (r.into_raw(), rw, rh)
-                                } else {
-                                    (rgba, w, h)
-                                }
-                            } else {
-                                (rgba, w, h)
-                            }
+                            resize_rgba_smooth(&rgba, w, h, sc)
                         } else {
                             (rgba, w, h)
                         };
@@ -2486,7 +3424,7 @@ pub fn CamScanner(
                         ScanExportFormat::Pdf => {
                             let median_of = |mut vals: Vec<f32>| -> f32 {
                                 if vals.is_empty() {
-                                    return 595.28;
+                                    return 0.0;
                                 }
                                 vals.sort_by(|a, b| {
                                     a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
@@ -2520,8 +3458,11 @@ pub fn CamScanner(
                                 let (page_w, page_h) = match page_size {
                                     ScanPageSize::Fit => {
                                         let target_w = if w > h { land_med } else { port_med };
-                                        let scale =
-                                            if img_w_pt > 0.0 { target_w / img_w_pt } else { 1.0 };
+                                        let scale = if target_w > 0.0 {
+                                            target_w / img_w_pt
+                                        } else {
+                                            1.0
+                                        };
                                         (
                                             img_w_pt * scale + margin_pt * 2.0,
                                             img_h_pt * scale + margin_pt * 2.0,
@@ -2589,7 +3530,10 @@ pub fn CamScanner(
                                     } else {
                                         encode_rgba_jpeg(rgba, *w, *h, jpeg_q)?
                                     };
-                                    zip.add_file(&format!("{stem}_page_{:03}.{ext}", idx + 1), bytes);
+                                    zip.add_file(
+                                        &format!("{stem}_page_{:03}.{ext}", idx + 1),
+                                        bytes,
+                                    );
                                 }
                                 Ok((
                                     zip.finish(),
@@ -2630,7 +3574,7 @@ pub fn CamScanner(
                         current_uid,
                     );
                     if let Some(win) = web_sys::window() {
-                        let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                        let cb = Closure::once_into_js(move || {
                             progress.set(None);
                         });
                         let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -2661,14 +3605,7 @@ pub fn CamScanner(
             .get_untracked()
             .map(|c| c.quality)
             .unwrap_or_else(|| base_jpeg_quality(&st));
-        let stem = {
-            let s = sanitize_export_stem(&doc_name.get_untracked());
-            if s.is_empty() {
-                "scanned_document".to_string()
-            } else {
-                s
-            }
-        };
+        let stem = safe_file_name(&doc_name.get_untracked());
         match render_scan_page_rgba(&cur, false, 0) {
             Ok((rgba, _, w, h)) => {
                 if as_pdf {
@@ -2718,14 +3655,7 @@ pub fn CamScanner(
             .map(|c| c.quality)
             .unwrap_or_else(|| base_jpeg_quality(&st));
         let title = doc_name.get_untracked();
-        let stem = {
-            let s = sanitize_export_stem(&title);
-            if s.is_empty() {
-                "scanned_document".to_string()
-            } else {
-                s
-            }
-        };
+        let stem = safe_file_name(&title);
         wasm_bindgen_futures::spawn_local(async move {
             busy.set(Some("Preparing PDF to share…".to_string()));
             yield_browser_paint().await;
@@ -2784,23 +3714,27 @@ pub fn CamScanner(
         });
     };
 
+    // CropMagnifier shows on BOTH pointer drag AND keyboard-focused corner (`CamScanner.tsx` line 3101)
     let magnifier_point = Signal::derive(move || -> Option<Pt2> {
         if !crop_mode.get() {
             return None;
         }
         let q = crop_draft.get();
-        match crop_drag.get()? {
-            CropDragState::Corner(c) => Some(corner_get(&q, c)),
-            CropDragState::Edge { edge, .. } => {
-                let (ca, cb) = edge_corners(edge);
-                let a = corner_get(&q, ca);
-                let b = corner_get(&q, cb);
-                Some(Pt2 {
-                    x: (a.x + b.x) * 0.5,
-                    y: (a.y + b.y) * 0.5,
-                })
-            }
+        if let Some(drag) = crop_drag.get() {
+            return match drag {
+                CropDragState::Corner(c) => Some(corner_get(&q, c)),
+                CropDragState::Edge { edge, .. } => {
+                    let (ca, cb) = edge_corners(edge);
+                    let a = corner_get(&q, ca);
+                    let b = corner_get(&q, cb);
+                    Some(Pt2 {
+                        x: (a.x + b.x) * 0.5,
+                        y: (a.y + b.y) * 0.5,
+                    })
+                }
+            };
         }
+        focused_corner.get().map(|fc| corner_get(&q, fc))
     });
 
     let magnifier_rgba_source = Signal::derive(move || -> Option<(Vec<u8>, u32, u32)> {
@@ -2820,6 +3754,21 @@ pub fn CamScanner(
 
     view! {
         <>
+            {/* Floating pointer-sort ghost preview (`usePointerSort.ts` portal equivalent) */}
+            {move || sort_ghost.get().map(|gh| view! {
+                <img
+                    class="scanner-sort-ghost"
+                    src=gh.src
+                    alt=""
+                    aria-hidden="true"
+                    draggable="false"
+                    style=format!(
+                        "left: {:.1}px; top: {:.1}px; width: {:.1}px; height: {:.1}px;",
+                        gh.x, gh.y, gh.width, gh.height
+                    )
+                />
+            })}
+
             {/* Hidden multi-file picker shared across landing & workspace */}
             <input
                 node_ref=file_input_ref
@@ -2837,202 +3786,230 @@ pub fn CamScanner(
                 }
             />
 
-            {move || {
-                let page_list = pages.get();
-                let is_cam = camera_active.get();
-                let is_arranging = arranging.get();
+            {move || match current_screen.get() {
+                ScannerScreen::Camera => view! {
+                    <div class="scanner-page animate-fadeIn">
+                        <ScannerProgressBubble progress=progress />
+                        {move || busy.get().map(|b| view! {
+                            <div class="scanner-busy" role="status">
+                                <Icon kind=IconKind::Loader2 size=15 class="spin" />
+                                <span>{b}</span>
+                            </div>
+                        })}
+                        <div class="scanner-camera">
+                            <video node_ref=video_ref playsinline muted class="scanner-camera-video" />
+                            <div class="scanner-camera-hint">"Position the page inside the frame, then tap the shutter."</div>
+                            <div class="scanner-camera-actions">
+                                <button type="button" class="btn quiet btn-sm" on:click=move |_| stop_camera()>
+                                    <Icon kind=IconKind::X size=15 /><span>"Done"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="scanner-shutter"
+                                    aria-label="Capture page"
+                                    title="Capture page"
+                                    on:click=capture_camera_frame
+                                >
+                                    <Icon kind=IconKind::ScanLine size=24 />
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn quiet btn-sm"
+                                    title="Upload images or a PDF instead"
+                                    on:click=move |_| {
+                                        if let Some(inp) = camera_file_input_ref.get() {
+                                            inp.click();
+                                        }
+                                    }
+                                >
+                                    <Icon kind=IconKind::ImagePlus size=15 /><span>"Upload"</span>
+                                </button>
+                            </div>
+                            {move || {
+                                let n = pages.with(|p| p.len());
+                                (n > 0).then(|| view! {
+                                    <div class="scanner-camera-count chip accent">
+                                        {format!("{n} page{} captured", if n == 1 { "" } else { "s" })}
+                                    </div>
+                                })
+                            }}
+                            <input
+                                node_ref=camera_file_input_ref
+                                type="file"
+                                accept="image/*,application/pdf,.pdf"
+                                multiple
+                                hidden
+                                on:change=move |ev| {
+                                    if let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+                                        if let Some(fl) = input.files() {
+                                            handle_file_list(fl);
+                                        }
+                                        input.set_value("");
+                                    }
+                                }
+                            />
+                        </div>
+                    </div>
+                }.into_any(),
 
-                if page_list.is_empty() || is_cam {
-                    view! {
-                        <div class="scanner-page animate-fadeIn">
-                            <ScannerProgressBubble progress=progress />
-                            {move || busy.get().map(|b| view! {
-                                <div class="scanner-busy" role="status">
-                                    <Icon kind=IconKind::Loader2 size=15 class="spin" />
-                                    <span>{b}</span>
+                ScannerScreen::Landing => view! {
+                    <div class="scanner-page animate-fadeIn">
+                        <ScannerProgressBubble progress=progress />
+                        {move || busy.get().map(|b| view! {
+                            <div class="scanner-busy" role="status">
+                                <Icon kind=IconKind::Loader2 size=15 class="spin" />
+                                <span>{b}</span>
+                            </div>
+                        })}
+                        <div
+                            class=move || if landing_drag_over.get() { "scanner-landing drag" } else { "scanner-landing" }
+                            on:dragover=move |ev| {
+                                ev.prevent_default();
+                                landing_drag_over.set(true);
+                            }
+                            on:dragleave=move |_| landing_drag_over.set(false)
+                            on:drop=move |ev| {
+                                ev.prevent_default();
+                                landing_drag_over.set(false);
+                                if let Some(dt) = ev.data_transfer() {
+                                    if let Some(fl) = dt.files() {
+                                        handle_file_list(fl);
+                                    }
+                                }
+                            }
+                        >
+                            <span class="scanner-landing-icon ch-tint-4">
+                                <Icon kind=IconKind::Camera size=26 />
+                            </span>
+                            <h2>"Cam scanner"</h2>
+                            <p>
+                                "Photograph a page, or upload images or a PDF. Edges are detected, perspective is corrected, and scanner filters make it look like a real office scan — all locally in your browser."
+                            </p>
+                            <div class="scanner-landing-actions">
+                                <button type="button" class="btn primary" on:click=move |_| start_camera()>
+                                    <Icon kind=IconKind::Camera size=16 /><span>"Use camera"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn secondary"
+                                    on:click=move |_| {
+                                        if let Some(inp) = file_input_ref.get() {
+                                            inp.click();
+                                        }
+                                    }
+                                >
+                                    <Icon kind=IconKind::ImagePlus size=16 /><span>"Upload images / PDF"</span>
+                                </button>
+                            </div>
+                            {move || camera_error.get().map(|err| view! {
+                                <div class="scanner-camera-error" role="alert">
+                                    <Icon kind=IconKind::TriangleAlert size=15 />
+                                    <span>{err}</span>
                                 </div>
                             })}
-
-                            {if is_cam {
-                                view! {
-                                    <div class="scanner-camera">
-                                        <video node_ref=video_ref playsinline muted class="scanner-camera-video" />
-                                        <div class="scanner-camera-hint">"Position the page inside the frame, then tap the shutter."</div>
-                                        <div class="scanner-camera-actions">
-                                            <button type="button" class="btn quiet btn-sm" on:click=move |_| stop_camera()>
-                                                <Icon kind=IconKind::X size=15 /><span>"Done"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="scanner-shutter"
-                                                aria-label="Capture page"
-                                                title="Capture page"
-                                                on:click=capture_camera_frame
-                                            >
-                                                <Icon kind=IconKind::ScanLine size=24 />
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="btn quiet btn-sm"
-                                                title="Upload images or a PDF instead"
-                                                on:click=move |_| {
-                                                    if let Some(inp) = camera_file_input_ref.get() {
-                                                        inp.click();
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::ImagePlus size=15 /><span>"Upload"</span>
-                                            </button>
-                                        </div>
-                                        {(!page_list.is_empty()).then(|| view! {
-                                            <div class="scanner-camera-count chip accent">
-                                                {format!("{} page{} captured", page_list.len(), if page_list.len() == 1 { "" } else { "s" })}
-                                            </div>
-                                        })}
-                                        <input
-                                            node_ref=camera_file_input_ref
-                                            type="file"
-                                            accept="image/*,application/pdf,.pdf"
-                                            multiple
-                                            hidden
-                                            on:change=move |ev| {
-                                                if let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) {
-                                                    if let Some(fl) = input.files() {
-                                                        handle_file_list(fl);
-                                                    }
-                                                    input.set_value("");
-                                                }
-                                            }
-                                        />
-                                    </div>
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <div
-                                        class=move || if landing_drag_over.get() { "scanner-landing drag" } else { "scanner-landing" }
-                                        on:dragover=move |ev| {
-                                            ev.prevent_default();
-                                            landing_drag_over.set(true);
-                                        }
-                                        on:dragleave=move |_| landing_drag_over.set(false)
-                                        on:drop=move |ev| {
-                                            ev.prevent_default();
-                                            landing_drag_over.set(false);
-                                            if let Some(dt) = ev.data_transfer() {
-                                                if let Some(fl) = dt.files() {
-                                                    handle_file_list(fl);
-                                                }
-                                            }
-                                        }
-                                    >
-                                        <span class="scanner-landing-icon ch-tint-4">
-                                            <Icon kind=IconKind::Camera size=26 />
-                                        </span>
-                                        <h2>"Cam scanner"</h2>
-                                        <p>
-                                            "Photograph a page, or upload images or a PDF. Edges are detected, perspective is corrected, and scanner filters make it look like a real office scan — all locally in your browser."
-                                        </p>
-                                        <div class="scanner-landing-actions">
-                                            <button type="button" class="btn primary" on:click=move |_| start_camera()>
-                                                <Icon kind=IconKind::Camera size=16 /><span>"Use camera"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="btn secondary"
-                                                on:click=move |_| {
-                                                    if let Some(inp) = file_input_ref.get() {
-                                                        inp.click();
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::ImagePlus size=16 /><span>"Upload images / PDF"</span>
-                                            </button>
-                                        </div>
-                                        {move || camera_error.get().map(|err| view! {
-                                            <div class="scanner-camera-error" role="alert">
-                                                <Icon kind=IconKind::TriangleAlert size=15 />
-                                                <span>{err}</span>
-                                            </div>
-                                        })}
-                                        <span class="scanner-landing-hint">
-                                            "or drop images / a PDF here · JPG, PNG, PDF · multi-page supported"
-                                        </span>
-                                    </div>
-                                }.into_any()
-                            }}
+                            <span class="scanner-landing-hint">
+                                "or drop images / a PDF here · JPG, PNG, PDF · multi-page supported"
+                            </span>
                         </div>
-                    }.into_any()
-                } else if is_arranging {
-                    let selected_arrange = arrange_selected_id
-                        .get()
-                        .and_then(|id| page_list.iter().find(|p| p.id == id).cloned())
-                        .or_else(|| page_list.first().cloned());
-                    view! {
-                        <div class="scanner-page animate-fadeIn">
-                            <ScannerProgressBubble progress=progress />
-                            <div class="scanner-arrange-head">
-                                <div>
-                                    <h2 class="scanner-arrange-title">"Rearrange pages"</h2>
-                                    <span class="text-secondary text-[12.5px]">
-                                        {format!(
-                                            "Drag pages into the order you want — or use the arrows on each page. {} page{}.",
-                                            page_list.len(),
-                                            if page_list.len() == 1 { "" } else { "s" }
-                                        )}
-                                    </span>
-                                </div>
-                                <div class="flex items-center gap-2">
-                                    <button
-                                        type="button"
-                                        class="btn quiet btn-sm"
-                                        disabled=move || busy.get().is_some()
-                                        title="Automatically detect orientation and rotate all pages upright"
-                                        on:click=auto_orient_all
-                                    >
-                                        <Icon kind=IconKind::Compass size=14 /><span>"Auto orient all"</span>
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="btn primary btn-sm"
-                                        on:click=move |_| {
-                                            if let Some(sel) = arrange_selected_id.get_untracked() {
-                                                active_id.set(Some(sel));
-                                            }
-                                            arranging.set(false);
-                                        }
-                                    >
-                                        <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
-                                    </button>
-                                </div>
-                            </div>
+                    </div>
+                }.into_any(),
 
-                            <div class="scanner-arrange-body">
-                                <div class="scanner-arrange-grid" role="listbox" aria-label="Pages to rearrange">
-                                    {page_list.iter().enumerate().map(|(idx, p)| {
+                ScannerScreen::Arranging => view! {
+                    <div class="scanner-page animate-fadeIn">
+                        <ScannerProgressBubble progress=progress />
+                        <div class="scanner-arrange-head">
+                            <div>
+                                <h2 class="scanner-arrange-title">"Rearrange pages"</h2>
+                                <span class="text-secondary text-[12.5px]">
+                                    {move || {
+                                        let n = pages.with(|p| p.len());
+                                        format!(
+                                            "Drag pages into the order you want — or use the arrows on each page. {n} page{}.",
+                                            if n == 1 { "" } else { "s" }
+                                        )
+                                    }}
+                                </span>
+                            </div>
+                            <div class="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    class="btn quiet btn-sm"
+                                    disabled=move || busy.get().is_some()
+                                    title="Automatically detect orientation and rotate all pages upright"
+                                    on:click=auto_orient_all
+                                >
+                                    <Icon kind=IconKind::Compass size=14 /><span>"Auto orient all"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn primary btn-sm"
+                                    on:click=move |_| {
+                                        if let Some(sel) = arrange_selected_id.get_untracked() {
+                                            active_id.set(Some(sel));
+                                        }
+                                        arranging.set(false);
+                                    }
+                                >
+                                    <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="scanner-arrange-body">
+                            <div class="scanner-arrange-grid" role="listbox" aria-label="Pages to rearrange" attr:data-sort-scroll="">
+                                {move || {
+                                    let page_list = pages.get();
+                                    let pthumbs = processed_thumbs.get();
+                                    let sel_id = arrange_selected_id
+                                        .get()
+                                        .or_else(|| page_list.first().map(|p| p.id.clone()));
+                                    let total_len = page_list.len();
+
+                                    page_list.into_iter().enumerate().map(|(idx, p)| {
                                         let pid = p.id.clone();
                                         let pid_del = p.id.clone();
-                                        let thumb = p.thumb_url.clone();
+                                        let processed_url = pthumbs.get(&p.id).map(|(_, u)| u.clone());
+                                        let has_processed = processed_url.is_some();
+                                        let thumb = processed_url.unwrap_or_else(|| p.thumb_url.clone());
+                                        let sort_thumb = thumb.clone();
                                         let rot = p.rotation;
                                         let flabel = filter_label(p.filter);
-                                        let is_sel = selected_arrange.as_ref().map(|s| s.id == p.id).unwrap_or(false);
-                                        let total_len = page_list.len();
+                                        let pname = p.name.clone();
+                                        let is_sel = sel_id.as_deref() == Some(p.id.as_str());
                                         view! {
                                             <div
                                                 role="option"
                                                 aria-selected=is_sel.to_string()
+                                                title=pname
                                                 tabindex="0"
+                                                attr:data-sort-index=idx.to_string()
                                                 draggable="true"
                                                 class=move || {
                                                     let mut cls = String::from("scanner-arrange-tile");
                                                     if is_sel { cls.push_str(" selected"); }
                                                     if drag_index.get() == Some(idx) { cls.push_str(" dragging"); }
-                                                    if over_index.get() == Some(idx) && drag_index.get() != Some(idx) {
+                                                    if over_index.get() == Some(idx) && drag_index.get() != Some(idx) && drag_index.get().is_some() {
                                                         cls.push_str(" over");
                                                     }
                                                     cls
                                                 }
-                                                on:click=move |_| arrange_selected_id.set(Some(pid.clone()))
-                                                on:dragstart=move |_| drag_index.set(Some(idx))
+                                                on:pointerdown=move |ev| start_pointer_sort(ev, idx, sort_thumb.clone())
+                                                on:click=move |ev| {
+                                                    if suppress_sort_click.get_untracked() {
+                                                        ev.prevent_default();
+                                                        ev.stop_propagation();
+                                                        suppress_sort_click.set(false);
+                                                        return;
+                                                    }
+                                                    arrange_selected_id.set(Some(pid.clone()));
+                                                }
+                                                on:dragstart=move |ev| {
+                                                    if pointer_sort_session.get_untracked().is_some() {
+                                                        ev.prevent_default();
+                                                    } else {
+                                                        drag_index.set(Some(idx));
+                                                    }
+                                                }
                                                 on:dragover=move |ev| {
                                                     ev.prevent_default();
                                                     over_index.set(Some(idx));
@@ -3056,7 +4033,7 @@ pub fn CamScanner(
                                                         src=thumb
                                                         alt=format!("Page {} preview", idx + 1)
                                                         draggable="false"
-                                                        style=format!("transform: rotate({rot}deg);")
+                                                        style=if has_processed { String::new() } else { format!("transform: rotate({rot}deg);") }
                                                     />
                                                 </span>
                                                 <span class="scanner-arrange-label">
@@ -3100,19 +4077,25 @@ pub fn CamScanner(
                                                 <Icon kind=IconKind::GripVertical size=15 class="scanner-arrange-grip" />
                                             </div>
                                         }
-                                    }).collect_view()}
-                                </div>
+                                    }).collect_view()
+                                }}
+                            </div>
 
-                                {selected_arrange.map(|sel| {
-                                    let sel_idx = page_list.iter().position(|x| x.id == sel.id).unwrap_or(0) + 1;
+                            {move || {
+                                let page_list = pages.get();
+                                let sel = arrange_selected_id
+                                    .get()
+                                    .and_then(|id| page_list.iter().find(|p| p.id == id).cloned())
+                                    .or_else(|| page_list.first().cloned());
+                                sel.map(|sel_page| {
+                                    let sel_idx = page_list.iter().position(|x| x.id == sel_page.id).unwrap_or(0) + 1;
                                     let total_len = page_list.len();
-                                    let flabel = filter_label(sel.filter);
-                                    let rot = sel.rotation;
-                                    let preview_url = render_scan_page_rgba(&sel, false, 640)
+                                    let flabel = filter_label(sel_page.filter);
+                                    let preview_url = render_scan_page_rgba(&sel_page, false, 840)
                                         .ok()
-                                        .and_then(|(rgba, _, w, h)| encode_rgba_jpeg(&rgba, w, h, 84).ok())
+                                        .and_then(|(rgba, _, w, h)| encode_rgba_jpeg(&rgba, w, h, 86).ok())
                                         .map(|jpg| encode_data_url("image/jpeg", &jpg))
-                                        .unwrap_or_else(|| sel.thumb_url.clone());
+                                        .unwrap_or_else(|| sel_page.thumb_url.clone());
                                     view! {
                                         <aside class="scanner-arrange-preview" aria-label="Selected page preview">
                                             <div class="scanner-arrange-preview-head">
@@ -3124,7 +4107,6 @@ pub fn CamScanner(
                                                     src=preview_url
                                                     alt=format!("Full preview of page {sel_idx}")
                                                     draggable="false"
-                                                    style=(rot != 0 && sel.quad.is_none()).then(|| format!("transform: rotate({rot}deg);")).unwrap_or_default()
                                                 />
                                             </div>
                                             <p class="scanner-side-note">
@@ -3132,1229 +4114,1361 @@ pub fn CamScanner(
                                             </p>
                                         </aside>
                                     }
-                                })}
-                            </div>
+                                })
+                            }}
                         </div>
-                    }.into_any()
-                } else {
-                    /* ---------- Main Editor Workspace ---------- */
-                    view! {
-                        <div
-                            class=move || {
-                                let mut cls = String::from("scanner-page editor-mode animate-fadeIn");
-                                if crop_mode.get() {
-                                    cls.push_str(" crop-active");
-                                } else if erase_mode.get() {
-                                    cls.push_str(" erase-active");
-                                }
-                                if editor_drag_over.get() {
-                                    cls.push_str(" editor-drag-over");
-                                }
-                                cls
+                    </div>
+                }.into_any(),
+
+                ScannerScreen::Editor => view! {
+                    /* ---------- Persistent Main Editor Workspace ---------- */
+                    <div
+                        class=move || {
+                            let mut cls = String::from("scanner-page editor-mode animate-fadeIn");
+                            if crop_mode.get() {
+                                cls.push_str(" crop-active");
+                            } else if erase_mode.get() {
+                                cls.push_str(" erase-active");
                             }
-                            on:dragover=move |ev| {
-                                if drag_index.get_untracked().is_none() {
-                                    ev.prevent_default();
-                                    editor_drag_over.set(true);
-                                }
+                            if editor_drag_over.get() {
+                                cls.push_str(" editor-drag-over");
                             }
-                            on:dragleave=move |_| editor_drag_over.set(false)
-                            on:drop=move |ev| {
-                                if drag_index.get_untracked().is_none() {
-                                    ev.prevent_default();
-                                    editor_drag_over.set(false);
-                                    if let Some(dt) = ev.data_transfer() {
-                                        if let Some(fl) = dt.files() {
-                                            handle_file_list(fl);
-                                        }
+                            cls
+                        }
+                        on:dragover=move |ev| {
+                            if drag_index.get_untracked().is_none() {
+                                ev.prevent_default();
+                                editor_drag_over.set(true);
+                            }
+                        }
+                        on:dragleave=move |_| editor_drag_over.set(false)
+                        on:drop=move |ev| {
+                            if drag_index.get_untracked().is_none() {
+                                ev.prevent_default();
+                                editor_drag_over.set(false);
+                                if let Some(dt) = ev.data_transfer() {
+                                    if let Some(fl) = dt.files() {
+                                        handle_file_list(fl);
                                     }
                                 }
                             }
-                        >
-                            <ScannerProgressBubble progress=progress />
-                            {move || busy.get().map(|b| view! {
-                                <div class="scanner-busy" role="status">
-                                    <Icon kind=IconKind::Loader2 size=15 class="spin" />
-                                    <span>{b}</span>
-                                </div>
-                            })}
+                        }
+                    >
+                        <ScannerProgressBubble progress=progress />
+                        {move || busy.get().map(|b| view! {
+                            <div class="scanner-busy" role="status">
+                                <Icon kind=IconKind::Loader2 size=15 class="spin" />
+                                <span>{b}</span>
+                            </div>
+                        })}
 
-                            {move || editor_drag_over.get().then(|| view! {
-                                <div class="scanner-drop-overlay animate-fadeIn pointer-events-none">
-                                    <div class="scanner-drop-overlay-card">
-                                        <div class="scanner-drop-overlay-icon">
-                                            <Icon kind=IconKind::Plus size=32 />
-                                        </div>
-                                        <h3 class="text-base font-bold text-ink mb-1">"Add to Scanner"</h3>
-                                        <p class="text-xs text-secondary">"Drop image or PDF files to add them as new pages"</p>
+                        {move || editor_drag_over.get().then(|| view! {
+                            <div class="scanner-drop-overlay animate-fadeIn pointer-events-none">
+                                <div class="scanner-drop-overlay-card">
+                                    <div class="scanner-drop-overlay-icon">
+                                        <Icon kind=IconKind::Plus size=32 />
                                     </div>
+                                    <h3 class="text-base font-bold text-ink mb-1">"Add to Scanner"</h3>
+                                    <p class="text-xs text-secondary">"Drop image or PDF files to add them as new pages"</p>
                                 </div>
-                            })}
+                            </div>
+                        })}
 
-                            {/* Top Toolbar */}
-                            <div class=move || {
-                                if crop_mode.get() || erase_mode.get() {
-                                    "scanner-toolbar scanner-toolbar-editing"
-                                } else {
-                                    "scanner-toolbar"
-                                }
-                            }>
-                                <div class="field-group">
-                                    <input
-                                        class="scanner-name-input"
-                                        type="text"
-                                        aria-label="Document name"
-                                        placeholder="Document name"
-                                        prop:value=move || doc_name.get()
-                                        on:input=move |ev| doc_name.set(event_target_value(&ev))
-                                    />
-                                    <div class="scanner-export-wrap">
-                                        <button
-                                            type="button"
-                                            class="btn primary btn-sm"
-                                            aria-haspopup="menu"
-                                            aria-expanded=move || export_menu_open.get().to_string()
-                                            disabled=move || busy.get().is_some()
-                                            on:click=move |_| export_menu_open.update(|o| *o = !*o)
-                                        >
-                                            {move || if busy.get().is_some() {
-                                                view! { <Icon kind=IconKind::Loader2 size=15 class="spin" /> }.into_any()
-                                            } else {
-                                                view! { <Icon kind=IconKind::Download size=15 /> }.into_any()
-                                            }}
-                                            <span>
-                                                {move || {
-                                                    if let Some(p) = progress.get() {
-                                                        if !p.kind_import {
-                                                            return if p.done {
-                                                                "Exported".to_string()
-                                                            } else {
-                                                                format!("Exporting ({}%)", p.percent)
-                                                            };
-                                                        }
+                        {/* Top Toolbar */}
+                        <div class=move || {
+                            if crop_mode.get() || erase_mode.get() {
+                                "scanner-toolbar scanner-toolbar-editing"
+                            } else {
+                                "scanner-toolbar"
+                            }
+                        }>
+                            <div class="field-group">
+                                <input
+                                    class="scanner-name-input"
+                                    type="text"
+                                    aria-label="Document name"
+                                    placeholder="Document name"
+                                    prop:value=move || doc_name.get()
+                                    on:input=move |ev| doc_name.set(event_target_value(&ev))
+                                />
+                                <div class="scanner-export-wrap">
+                                    <button
+                                        type="button"
+                                        class="btn primary btn-sm"
+                                        aria-haspopup="menu"
+                                        aria-expanded=move || export_menu_open.get().to_string()
+                                        disabled=move || busy.get().is_some()
+                                        on:click=move |_| export_menu_open.update(|o| *o = !*o)
+                                    >
+                                        {move || if busy.get().is_some() {
+                                            view! { <Icon kind=IconKind::Loader2 size=15 class="spin" /> }.into_any()
+                                        } else {
+                                            view! { <Icon kind=IconKind::Download size=15 /> }.into_any()
+                                        }}
+                                        <span>
+                                            {move || {
+                                                if let Some(p) = progress.get() {
+                                                    if !p.kind_import {
+                                                        return if p.done {
+                                                            "Exported".to_string()
+                                                        } else {
+                                                            format!("Exporting ({}%)", p.percent)
+                                                        };
                                                     }
-                                                    busy.get().unwrap_or_else(|| "Export".to_string())
-                                                }}
-                                            </span>
-                                            <Icon kind=IconKind::ChevronDown size=14 class="scanner-export-caret" />
-                                        </button>
+                                                }
+                                                busy.get().unwrap_or_else(|| "Export".to_string())
+                                            }}
+                                        </span>
+                                        <Icon kind=IconKind::ChevronDown size=14 class="scanner-export-caret" />
+                                    </button>
 
-                                        {move || export_menu_open.get().then(|| view! {
-                                            <>
-                                                <div class="scanner-menu-backdrop" on:click=move |_| export_menu_open.set(false) />
-                                                <div class="scanner-export-menu" role="menu" aria-label="Export format">
-                                                    <button
-                                                        type="button"
-                                                        role="menuitem"
-                                                        on:click=move |_| {
-                                                            export_menu_open.set(false);
-                                                            run_export(ScanExportFormat::Pdf);
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::FileText size=15 />
-                                                        <span>"Download as PDF"</span>
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        role="menuitem"
-                                                        on:click=move |_| {
-                                                            export_menu_open.set(false);
-                                                            run_export(ScanExportFormat::Jpg);
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::Image size=15 />
-                                                        <span>"Download as JPG"</span>
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        role="menuitem"
-                                                        on:click=move |_| {
-                                                            export_menu_open.set(false);
-                                                            run_export(ScanExportFormat::Png);
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::Image size=15 />
-                                                        <span>"Download as PNG"</span>
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        role="menuitem"
-                                                        on:click=move |_| {
-                                                            export_menu_open.set(false);
-                                                            run_export(ScanExportFormat::Docx);
-                                                        }
-                                                    >
-                                                        <Icon kind=IconKind::FileText size=15 />
-                                                        <span>"Download as DOCX"</span>
-                                                    </button>
-                                                    {move || (pages.get().len() > 1).then(|| view! {
-                                                        <>
-                                                            <button
-                                                                type="button"
-                                                                role="menuitem"
-                                                                on:click=move |_| {
-                                                                    export_menu_open.set(false);
-                                                                    export_active_single(true);
-                                                                }
-                                                            >
-                                                                <Icon kind=IconKind::FileText size=15 />
-                                                                <span>"Current page as PDF"</span>
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                role="menuitem"
-                                                                on:click=move |_| {
-                                                                    export_menu_open.set(false);
-                                                                    export_active_single(false);
-                                                                }
-                                                            >
-                                                                <Icon kind=IconKind::Image size=15 />
-                                                                <span>"Current page as JPG"</span>
-                                                            </button>
-                                                        </>
-                                                    })}
-                                                    {move || can_web_share.get().then(|| view! {
+                                    {move || export_menu_open.get().then(|| view! {
+                                        <>
+                                            <div class="scanner-menu-backdrop" on:click=move |_| export_menu_open.set(false) />
+                                            <div class="scanner-export-menu" role="menu" aria-label="Export format">
+                                                <button
+                                                    type="button"
+                                                    role="menuitem"
+                                                    on:click=move |_| {
+                                                        export_menu_open.set(false);
+                                                        run_export(ScanExportFormat::Pdf);
+                                                    }
+                                                >
+                                                    <Icon kind=IconKind::FileText size=15 />
+                                                    <span>"Download as PDF"</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    role="menuitem"
+                                                    on:click=move |_| {
+                                                        export_menu_open.set(false);
+                                                        run_export(ScanExportFormat::Jpg);
+                                                    }
+                                                >
+                                                    <Icon kind=IconKind::Image size=15 />
+                                                    <span>"Download as JPG"</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    role="menuitem"
+                                                    on:click=move |_| {
+                                                        export_menu_open.set(false);
+                                                        run_export(ScanExportFormat::Png);
+                                                    }
+                                                >
+                                                    <Icon kind=IconKind::Image size=15 />
+                                                    <span>"Download as PNG"</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    role="menuitem"
+                                                    on:click=move |_| {
+                                                        export_menu_open.set(false);
+                                                        run_export(ScanExportFormat::Docx);
+                                                    }
+                                                >
+                                                    <Icon kind=IconKind::FileText size=15 />
+                                                    <span>"Download as DOCX"</span>
+                                                </button>
+                                                {move || (pages.with(|p| p.len()) > 1).then(|| view! {
+                                                    <>
                                                         <button
                                                             type="button"
                                                             role="menuitem"
                                                             on:click=move |_| {
                                                                 export_menu_open.set(false);
-                                                                share_pdf_document();
+                                                                export_active_single(true);
                                                             }
                                                         >
-                                                            <Icon kind=IconKind::Share2 size=15 />
-                                                            <span>"Share PDF…"</span>
+                                                            <Icon kind=IconKind::FileText size=15 />
+                                                            <span>"Current page as PDF"</span>
                                                         </button>
-                                                    })}
-                                                </div>
-                                            </>
-                                        })}
-                                    </div>
-
-                                    <button
-                                        type="button"
-                                        class="icon-button bordered scanner-rename-btn scanner-rename-btn-compact"
-                                        aria-label="Rename document"
-                                        title="Rename document"
-                                        on:click=move |_| {
-                                            rename_draft.set(doc_name.get_untracked());
-                                            rename_open.set(true);
-                                        }
-                                    >
-                                        <Icon kind=IconKind::Pencil size=15 />
-                                    </button>
-                                </div>
-
-                                {move || {
-                                    if !erase_mode.get() && !crop_mode.get() {
-                                        view! {
-                                            <div class="field-group">
-                                                <button type="button" class="btn secondary btn-sm" on:click=move |_| start_camera()>
-                                                    <Icon kind=IconKind::Camera size=15 /><span class="hide-sm">"Camera"</span>
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="btn secondary btn-sm"
-                                                    on:click=move |_| {
-                                                        if let Some(inp) = file_input_ref.get() {
-                                                            inp.click();
+                                                        <button
+                                                            type="button"
+                                                            role="menuitem"
+                                                            on:click=move |_| {
+                                                                export_menu_open.set(false);
+                                                                export_active_single(false);
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::Image size=15 />
+                                                            <span>"Current page as JPG"</span>
+                                                        </button>
+                                                    </>
+                                                })}
+                                                {move || can_web_share.get().then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        role="menuitem"
+                                                        on:click=move |_| {
+                                                            export_menu_open.set(false);
+                                                            share_pdf_document();
                                                         }
-                                                    }
-                                                >
-                                                    <Icon kind=IconKind::Plus size=15 /><span class="hide-sm">"Add images / PDF"</span>
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="btn secondary btn-sm"
-                                                    disabled=move || pages.get().len() < 2
-                                                    title="Reorder pages"
-                                                    on:click=move |_| {
-                                                        arrange_selected_id.set(active_page.get_untracked().map(|p| p.id));
-                                                        arranging.set(true);
-                                                    }
-                                                >
-                                                    <Icon kind=IconKind::ListOrdered size=15 /><span class="hide-sm">"Rearrange"</span>
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class=move || if compression.get().is_some() { "btn btn-sm" } else { "btn secondary btn-sm" }
-                                                    aria-label="Compress"
-                                                    title=move || match compression.get() {
-                                                        Some(c) => format!("Compression on ({}%)", c.level),
-                                                        None => "Compress file size".to_string(),
-                                                    }
-                                                    on:click=move |_| compress_open.set(true)
-                                                >
-                                                    <Icon kind=IconKind::Minimize2 size=15 /><span class="hide-sm">"Compress"</span>
-                                                </button>
-                                            </div>
-                                        }.into_any()
-                                    } else {
-                                        let idx = active_page_index.get() + 1;
-                                        let tot = pages.get().len();
-                                        let is_erase = erase_mode.get();
-                                        view! {
-                                            <div class="field-group scanner-mode-status">
-                                                <span class="scanner-mode-chip">
-                                                    {if is_erase {
-                                                        view! {
-                                                            <>
-                                                                <Icon kind=IconKind::Eraser size=13 />
-                                                                <span>{format!("Clean up · Page {idx} of {tot}")}</span>
-                                                            </>
-                                                        }.into_any()
-                                                    } else {
-                                                        view! {
-                                                            <>
-                                                                <Icon kind=IconKind::Crop size=13 />
-                                                                <span>{format!("Crop · Page {idx} of {tot}")}</span>
-                                                            </>
-                                                        }.into_any()
-                                                    }}
-                                                </span>
-                                                {move || (crop_mode.get() && snapped_corner.get().is_some() && edge_snapping.get()).then(|| view! {
-                                                    <span class="scanner-snap-status" role="status">
-                                                        <Icon kind=IconKind::Magnet size=13 />
-                                                        <span>"Snap edges"</span>
-                                                    </span>
+                                                    >
+                                                        <Icon kind=IconKind::Share2 size=15 />
+                                                        <span>"Share PDF…"</span>
+                                                    </button>
                                                 })}
                                             </div>
-                                        }.into_any()
+                                        </>
+                                    })}
+                                </div>
+
+                                <button
+                                    type="button"
+                                    class="icon-button bordered scanner-rename-btn scanner-rename-btn-compact"
+                                    aria-label="Rename document"
+                                    title="Rename document"
+                                    on:click=move |_| {
+                                        rename_draft.set(doc_name.get_untracked());
+                                        rename_open.set(true);
                                     }
-                                }}
+                                >
+                                    <Icon kind=IconKind::Pencil size=15 />
+                                </button>
                             </div>
 
-                            {/* Workspace Grid: Preview Column + Side Panel */}
-                            <div class="scanner-workspace">
-                                <div class="scanner-preview-col">
-                                    <div class="scanner-canvas-wrap">
-                                        <div class="scanner-canvas-frame">
-                                            <canvas node_ref=preview_canvas_ref class="scanner-canvas" aria-label="Scanned page preview" />
-
-                                            {/* Perspective Crop Overlay */}
-                                            {move || crop_mode.get().then(|| {
-                                                let q = crop_draft.get();
-                                                let mask_d = format!(
-                                                    "M0 0 H100 V100 H0 Z M{:.3} {:.3} L{:.3} {:.3} L{:.3} {:.3} L{:.3} {:.3} Z",
-                                                    q.tl.x * 100.0, q.tl.y * 100.0,
-                                                    q.tr.x * 100.0, q.tr.y * 100.0,
-                                                    q.br.x * 100.0, q.br.y * 100.0,
-                                                    q.bl.x * 100.0, q.bl.y * 100.0,
-                                                );
-                                                let poly_pts = format!(
-                                                    "{:.3},{:.3} {:.3},{:.3} {:.3},{:.3} {:.3},{:.3}",
-                                                    q.tl.x * 100.0, q.tl.y * 100.0,
-                                                    q.tr.x * 100.0, q.tr.y * 100.0,
-                                                    q.br.x * 100.0, q.br.y * 100.0,
-                                                    q.bl.x * 100.0, q.bl.y * 100.0,
-                                                );
-                                                view! {
-                                                    <div
-                                                        node_ref=crop_layer_ref
-                                                        class="scanner-crop-layer"
-                                                        role="application"
-                                                        aria-label="Crop outline. Drag corner or edge handles."
-                                                        on:pointerdown=on_crop_pointer_down
-                                                        on:pointermove=on_crop_pointer_move
-                                                        on:pointerup=on_crop_pointer_up
-                                                        on:pointercancel=on_crop_pointer_up
-                                                        on:contextmenu=move |ev| ev.prevent_default()
-                                                    >
-                                                        <CropMagnifier
-                                                            rgba_source=magnifier_rgba_source
-                                                            point=magnifier_point
-                                                        />
-                                                        <svg class="scanner-crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
-                                                            <path class="scanner-crop-mask" fill-rule="evenodd" d=mask_d />
-                                                            <polygon
-                                                                class="scanner-crop-polygon"
-                                                                points=poly_pts
-                                                                fill="none"
-                                                                stroke="#22c55e"
-                                                                stroke-width="0.8"
-                                                                vector-effect="non-scaling-stroke"
-                                                            />
-                                                            {active_handle.get().is_some().then(|| view! {
-                                                                <g class="scanner-crop-grid" stroke="rgba(255, 255, 255, 0.45)" stroke-width="0.5" stroke-dasharray="1.5 1.5" vector-effect="non-scaling-stroke">
-                                                                    <line
-                                                                        x1=((q.tl.x * 2.0 + q.tr.x) / 3.0 * 100.0).to_string()
-                                                                        y1=((q.tl.y * 2.0 + q.tr.y) / 3.0 * 100.0).to_string()
-                                                                        x2=((q.bl.x * 2.0 + q.br.x) / 3.0 * 100.0).to_string()
-                                                                        y2=((q.bl.y * 2.0 + q.br.y) / 3.0 * 100.0).to_string()
-                                                                    />
-                                                                    <line
-                                                                        x1=((q.tl.x + q.tr.x * 2.0) / 3.0 * 100.0).to_string()
-                                                                        y1=((q.tl.y + q.tr.y * 2.0) / 3.0 * 100.0).to_string()
-                                                                        x2=((q.bl.x + q.br.x * 2.0) / 3.0 * 100.0).to_string()
-                                                                        y2=((q.bl.y + q.br.y * 2.0) / 3.0 * 100.0).to_string()
-                                                                    />
-                                                                    <line
-                                                                        x1=((q.tl.x * 2.0 + q.bl.x) / 3.0 * 100.0).to_string()
-                                                                        y1=((q.tl.y * 2.0 + q.bl.y) / 3.0 * 100.0).to_string()
-                                                                        x2=((q.tr.x * 2.0 + q.br.x) / 3.0 * 100.0).to_string()
-                                                                        y2=((q.tr.y * 2.0 + q.br.y) / 3.0 * 100.0).to_string()
-                                                                    />
-                                                                    <line
-                                                                        x1=((q.tl.x + q.bl.x * 2.0) / 3.0 * 100.0).to_string()
-                                                                        y1=((q.tl.y + q.bl.y * 2.0) / 3.0 * 100.0).to_string()
-                                                                        x2=((q.tr.x + q.br.x * 2.0) / 3.0 * 100.0).to_string()
-                                                                        y2=((q.tr.y + q.br.y * 2.0) / 3.0 * 100.0).to_string()
-                                                                    />
-                                                                </g>
-                                                            })}
-                                                            {snapped_corner.get().map(|sc| {
-                                                                let spt = corner_get(&q, sc);
-                                                                view! {
-                                                                    <g class="scanner-snap-reticle">
-                                                                        <circle
-                                                                            cx=(spt.x * 100.0).to_string()
-                                                                            cy=(spt.y * 100.0).to_string()
-                                                                            r="3.5"
-                                                                            fill="none"
-                                                                            stroke="#10b981"
-                                                                            stroke-width="1"
-                                                                            stroke-dasharray="1.2 1.2"
-                                                                            vector-effect="non-scaling-stroke"
-                                                                        />
-                                                                    </g>
-                                                                }
-                                                            })}
-                                                        </svg>
-
-                                                        {/* 4 Corner Handles */}
-                                                        {[
-                                                            (QuadCorner::Tl, "Top left"),
-                                                            (QuadCorner::Tr, "Top right"),
-                                                            (QuadCorner::Br, "Bottom right"),
-                                                            (QuadCorner::Bl, "Bottom left"),
-                                                        ].into_iter().map(|(c, name)| {
-                                                            let pt = corner_get(&q, c);
-                                                            let is_act = active_handle.get() == Some(ActiveCropHandle::Corner(c));
-                                                            let is_snap = snapped_corner.get() == Some(c);
-                                                            let mut cls = String::from("scanner-crop-handle");
-                                                            if is_act { cls.push_str(" active"); }
-                                                            if is_snap { cls.push_str(" snapped"); }
-                                                            view! {
-                                                                <button
-                                                                    type="button"
-                                                                    aria-label=format!("{name} crop corner. Arrow keys move 1px; Shift moves 10px.")
-                                                                    class=cls
-                                                                    style=format!("left: {:.3}%; top: {:.3}%;", pt.x * 100.0, pt.y * 100.0)
-                                                                    on:keydown=move |ev| nudge_crop_corner(ev, c)
-                                                                />
-                                                            }
-                                                        }).collect_view()}
-
-                                                        {/* 4 Mid-Edge Handles */}
-                                                        {[
-                                                            QuadEdge::Top,
-                                                            QuadEdge::Right,
-                                                            QuadEdge::Bottom,
-                                                            QuadEdge::Left,
-                                                        ].into_iter().map(|edge| {
-                                                            let (ca, cb) = edge_corners(edge);
-                                                            let a = corner_get(&q, ca);
-                                                            let b = corner_get(&q, cb);
-                                                            let is_act = active_handle.get() == Some(ActiveCropHandle::Edge(edge));
-                                                            view! {
-                                                                <span
-                                                                    class=if is_act { "scanner-crop-handle mid active" } else { "scanner-crop-handle mid" }
-                                                                    style=format!("left: {:.3}%; top: {:.3}%;", (a.x + b.x) * 50.0, (a.y + b.y) * 50.0)
-                                                                />
-                                                            }
-                                                        }).collect_view()}
-                                                    </div>
+                            {move || {
+                                if !erase_mode.get() && !crop_mode.get() {
+                                    view! {
+                                        <div class="field-group">
+                                            <button type="button" class="btn secondary btn-sm" on:click=move |_| start_camera()>
+                                                <Icon kind=IconKind::Camera size=15 /><span class="hide-sm">"Camera"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn secondary btn-sm"
+                                                on:click=move |_| {
+                                                    if let Some(inp) = file_input_ref.get() {
+                                                        inp.click();
+                                                    }
                                                 }
-                                            })}
-
-                                            {/* Clean-up / Stain Eraser Overlay */}
-                                            {move || erase_mode.get().then(|| view! {
-                                                <div
-                                                    node_ref=erase_layer_ref
-                                                    class="scanner-erase-layer"
-                                                    role="application"
-                                                    aria-label="Clean-up stain eraser brush"
-                                                    on:pointerdown=on_erase_pointer_down
-                                                    on:pointermove=on_erase_pointer_move
-                                                    on:pointerup=on_erase_pointer_up
-                                                    on:pointercancel=on_erase_pointer_up
-                                                    on:pointerleave=move |_| ring_style.set("opacity: 0;".to_string())
-                                                >
-                                                    <div class="scanner-erase-ring" style=move || ring_style.get() />
-                                                </div>
+                                            >
+                                                <Icon kind=IconKind::Plus size=15 /><span class="hide-sm">"Add images / PDF"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn secondary btn-sm"
+                                                disabled=move || pages.with(|p| p.len()) < 2
+                                                title=move || if pages.with(|p| p.len()) < 2 { "Add at least two pages to rearrange" } else { "Reorder pages" }
+                                                on:click=move |_| {
+                                                    crop_mode.set(false);
+                                                    arrange_selected_id.set(active_page.get_untracked().map(|p| p.id));
+                                                    arranging.set(true);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::ListOrdered size=15 /><span class="hide-sm">"Rearrange"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class=move || if compression.get().is_some() { "btn btn-sm" } else { "btn secondary btn-sm" }
+                                                aria-label="Compress"
+                                                disabled=move || busy.get().is_some()
+                                                title=move || match compression.get() {
+                                                    Some(c) => format!("Compression on ({}%)", c.level),
+                                                    None => "Compress file size".to_string(),
+                                                }
+                                                on:click=move |_| compress_open.set(true)
+                                            >
+                                                <Icon kind=IconKind::Minimize2 size=15 /><span class="hide-sm">"Compress"</span>
+                                            </button>
+                                        </div>
+                                    }.into_any()
+                                } else {
+                                    let idx = active_page_index.get() + 1;
+                                    let tot = pages.with(|p| p.len());
+                                    let is_erase = erase_mode.get();
+                                    view! {
+                                        <div class="field-group scanner-mode-status">
+                                            <span class="scanner-mode-chip">
+                                                {if is_erase {
+                                                    view! {
+                                                        <>
+                                                            <Icon kind=IconKind::Eraser size=13 />
+                                                            <span>{format!("Clean up · Page {idx} of {tot}")}</span>
+                                                        </>
+                                                    }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <>
+                                                            <Icon kind=IconKind::Crop size=13 />
+                                                            <span>{format!("Crop · Page {idx} of {tot}")}</span>
+                                                        </>
+                                                    }.into_any()
+                                                }}
+                                            </span>
+                                            {move || (crop_mode.get() && snapped_corner.get().is_some() && edge_snapping.get() && active_handle.get().is_some()).then(|| view! {
+                                                <span class="scanner-snap-status" role="status" aria-live="polite">
+                                                    <Icon kind=IconKind::Magnet size=13 />
+                                                    <span>"Snap edges"</span>
+                                                </span>
                                             })}
                                         </div>
+                                    }.into_any()
+                                }
+                            }}
+                        </div>
+
+                        {/* Workspace Grid: Preview Column + Side Panel */}
+                        <div class="scanner-workspace">
+                            <div class="scanner-preview-col">
+                                <div class="scanner-canvas-wrap">
+                                    <div class="scanner-canvas-frame">
+                                        <canvas node_ref=preview_canvas_ref class="scanner-canvas" aria-label="Scanned page preview" />
+
+                                        {/* Perspective Crop Overlay */}
+                                        {move || crop_mode.get().then(|| {
+                                            let q = crop_draft.get();
+                                            let mask_d = format!(
+                                                "M0 0 H100 V100 H0 Z M{:.3} {:.3} L{:.3} {:.3} L{:.3} {:.3} L{:.3} {:.3} Z",
+                                                q.tl.x * 100.0, q.tl.y * 100.0,
+                                                q.tr.x * 100.0, q.tr.y * 100.0,
+                                                q.br.x * 100.0, q.br.y * 100.0,
+                                                q.bl.x * 100.0, q.bl.y * 100.0,
+                                            );
+                                            let poly_pts = format!(
+                                                "{:.3},{:.3} {:.3},{:.3} {:.3},{:.3} {:.3},{:.3}",
+                                                q.tl.x * 100.0, q.tl.y * 100.0,
+                                                q.tr.x * 100.0, q.tr.y * 100.0,
+                                                q.br.x * 100.0, q.br.y * 100.0,
+                                                q.bl.x * 100.0, q.bl.y * 100.0,
+                                            );
+                                            view! {
+                                                <div
+                                                    node_ref=crop_layer_ref
+                                                    class="scanner-crop-layer"
+                                                    role="application"
+                                                    aria-label="Crop outline. Drag the corner handles to set the page corners, or the side handles to move an edge."
+                                                    on:pointerdown=on_crop_pointer_down
+                                                    on:pointermove=on_crop_pointer_move
+                                                    on:pointerup=on_crop_pointer_up
+                                                    on:pointercancel=on_crop_pointer_up
+                                                    on:dragstart=move |ev| ev.prevent_default()
+                                                    on:contextmenu=move |ev| ev.prevent_default()
+                                                >
+                                                    <CropMagnifier
+                                                        rgba_source=magnifier_rgba_source
+                                                        point=magnifier_point
+                                                    />
+                                                    <svg class="scanner-crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+                                                        <path class="scanner-crop-mask" fill-rule="evenodd" d=mask_d />
+                                                        <polygon
+                                                            class="scanner-crop-polygon"
+                                                            points=poly_pts
+                                                            fill="none"
+                                                            stroke="#22c55e"
+                                                            stroke-width="0.8"
+                                                            vector-effect="non-scaling-stroke"
+                                                        />
+                                                        {active_handle.get().is_some().then(|| view! {
+                                                            <g class="scanner-crop-grid" stroke="rgba(255, 255, 255, 0.45)" stroke-width="0.5" stroke-dasharray="1.5 1.5" vector-effect="non-scaling-stroke">
+                                                                <line
+                                                                    x1=((q.tl.x * 2.0 + q.tr.x) / 3.0 * 100.0).to_string()
+                                                                    y1=((q.tl.y * 2.0 + q.tr.y) / 3.0 * 100.0).to_string()
+                                                                    x2=((q.bl.x * 2.0 + q.br.x) / 3.0 * 100.0).to_string()
+                                                                    y2=((q.bl.y * 2.0 + q.br.y) / 3.0 * 100.0).to_string()
+                                                                />
+                                                                <line
+                                                                    x1=((q.tl.x + q.tr.x * 2.0) / 3.0 * 100.0).to_string()
+                                                                    y1=((q.tl.y + q.tr.y * 2.0) / 3.0 * 100.0).to_string()
+                                                                    x2=((q.bl.x + q.br.x * 2.0) / 3.0 * 100.0).to_string()
+                                                                    y2=((q.bl.y + q.br.y * 2.0) / 3.0 * 100.0).to_string()
+                                                                />
+                                                                <line
+                                                                    x1=((q.tl.x * 2.0 + q.bl.x) / 3.0 * 100.0).to_string()
+                                                                    y1=((q.tl.y * 2.0 + q.bl.y) / 3.0 * 100.0).to_string()
+                                                                    x2=((q.tr.x * 2.0 + q.br.x) / 3.0 * 100.0).to_string()
+                                                                    y2=((q.tr.y * 2.0 + q.br.y) / 3.0 * 100.0).to_string()
+                                                                />
+                                                                <line
+                                                                    x1=((q.tl.x + q.bl.x * 2.0) / 3.0 * 100.0).to_string()
+                                                                    y1=((q.tl.y + q.bl.y * 2.0) / 3.0 * 100.0).to_string()
+                                                                    x2=((q.tr.x + q.br.x * 2.0) / 3.0 * 100.0).to_string()
+                                                                    y2=((q.tr.y + q.br.y * 2.0) / 3.0 * 100.0).to_string()
+                                                                />
+                                                            </g>
+                                                        })}
+                                                        {snapped_corner.get().map(|sc| {
+                                                            let spt = corner_get(&q, sc);
+                                                            view! {
+                                                                <g class="scanner-snap-reticle">
+                                                                    <circle
+                                                                        cx=(spt.x * 100.0).to_string()
+                                                                        cy=(spt.y * 100.0).to_string()
+                                                                        r="3.5"
+                                                                        fill="none"
+                                                                        stroke="#10b981"
+                                                                        stroke-width="1"
+                                                                        stroke-dasharray="1.2 1.2"
+                                                                        vector-effect="non-scaling-stroke"
+                                                                    />
+                                                                </g>
+                                                            }
+                                                        })}
+                                                    </svg>
+
+                                                    {/* 4 Corner Handles */}
+                                                    {[
+                                                        (QuadCorner::Tl, "Top left"),
+                                                        (QuadCorner::Tr, "Top right"),
+                                                        (QuadCorner::Br, "Bottom right"),
+                                                        (QuadCorner::Bl, "Bottom left"),
+                                                    ].into_iter().map(|(c, name)| {
+                                                        let pt = corner_get(&q, c);
+                                                        let is_act = active_handle.get() == Some(ActiveCropHandle::Corner(c));
+                                                        let is_snap = snapped_corner.get() == Some(c);
+                                                        let mut cls = String::from("scanner-crop-handle");
+                                                        if is_act { cls.push_str(" active"); }
+                                                        if is_snap { cls.push_str(" snapped"); }
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                aria-label=format!("{name} crop corner. Arrow keys move one pixel; Shift moves ten.")
+                                                                class=cls
+                                                                style=format!("left: {:.3}%; top: {:.3}%;", pt.x * 100.0, pt.y * 100.0)
+                                                                on:focus=move |_| focused_corner.set(Some(c))
+                                                                on:blur=move |_| focused_corner.set(None)
+                                                                on:keydown=move |ev| nudge_crop_corner(ev, c)
+                                                            />
+                                                        }
+                                                    }).collect_view()}
+
+                                                    {/* 4 Mid-Edge Handles */}
+                                                    {[
+                                                        QuadEdge::Top,
+                                                        QuadEdge::Right,
+                                                        QuadEdge::Bottom,
+                                                        QuadEdge::Left,
+                                                    ].into_iter().map(|edge| {
+                                                        let (ca, cb) = edge_corners(edge);
+                                                        let a = corner_get(&q, ca);
+                                                        let b = corner_get(&q, cb);
+                                                        let is_act = active_handle.get() == Some(ActiveCropHandle::Edge(edge));
+                                                        view! {
+                                                            <span
+                                                                class=if is_act { "scanner-crop-handle mid active" } else { "scanner-crop-handle mid" }
+                                                                style=format!("left: {:.3}%; top: {:.3}%;", (a.x + b.x) * 50.0, (a.y + b.y) * 50.0)
+                                                            />
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                            }
+                                        })}
+
+                                        {/* Clean-up / Stain Eraser Overlay */}
+                                        {move || erase_mode.get().then(|| view! {
+                                            <div
+                                                node_ref=erase_layer_ref
+                                                class="scanner-erase-layer"
+                                                role="application"
+                                                aria-label=move || if cleanup_brush.get() == EraseMode::Erase {
+                                                    "Erase brush. Brush over marks or stains to remove them."
+                                                } else {
+                                                    "Restore brush. Brush over erased areas to restore the original pixels."
+                                                }
+                                                on:pointerdown=on_erase_pointer_down
+                                                on:pointermove=on_erase_pointer_move
+                                                on:pointerup=on_erase_pointer_up
+                                                on:pointercancel=on_erase_pointer_up
+                                                on:pointerleave=move |_| ring_style.set("opacity: 0;".to_string())
+                                                on:wheel=move |ev: web_sys::WheelEvent| {
+                                                    ev.prevent_default();
+                                                    let factor = (-(ev.delta_y() as f32) * 0.0015).exp();
+                                                    zoom_at_point(
+                                                        ev.client_x() as f32,
+                                                        ev.client_y() as f32,
+                                                        zoom_pct.get_untracked() * factor,
+                                                    );
+                                                }
+                                            >
+                                                <div
+                                                    class="scanner-erase-ring"
+                                                    attr:data-mode=move || if cleanup_brush.get() == EraseMode::Erase { "erase" } else { "restore" }
+                                                    style=move || ring_style.get()
+                                                />
+                                            </div>
+                                        })}
                                     </div>
+                                </div>
 
-                                    {/* Bottom Contextual Action Bar under Canvas */}
-                                    {move || {
-                                        if crop_mode.get() {
-                                            let idx = active_page_index.get() + 1;
-                                            let tot = pages.get().len();
-                                            view! {
-                                                <div class="scanner-crop-actions">
-                                                    <div class="scanner-crop-navigation" role="group" aria-label="Crop page navigation">
-                                                        <button
-                                                            type="button"
-                                                            class="scanner-crop-nav"
-                                                            disabled=tot < 2
-                                                            aria-label="Previous page"
-                                                            on:click=move |_| shift_crop_page(-1)
-                                                        >
-                                                            <Icon kind=IconKind::ChevronLeft size=20 />
-                                                        </button>
-                                                        <span class="scanner-crop-pagechip">
-                                                            {format!("Page {idx} of {tot}")}
-                                                        </span>
-                                                        <button
-                                                            type="button"
-                                                            class="scanner-crop-nav"
-                                                            disabled=tot < 2
-                                                            aria-label="Next page"
-                                                            on:click=move |_| shift_crop_page(1)
-                                                        >
-                                                            <Icon kind=IconKind::ChevronRight size=20 />
-                                                        </button>
-                                                    </div>
-                                                    <span class="scanner-crop-hint scanner-detection-status" role="status">
-                                                        {move || if crop_manual.get() {
-                                                            "Manual outline · Arrow keys: 1px · Shift + arrow: 10px."
-                                                        } else {
-                                                            "Drag corners or edges to fine-tune the document outline."
-                                                        }}
-                                                    </span>
-                                                    <div class="spacer" />
-                                                    <div class="scanner-crop-tools">
-                                                        <button
-                                                            type="button"
-                                                            class=move || if edge_snapping.get() {
-                                                                "btn quiet btn-sm scanner-crop-tool-btn active text-emerald-400"
-                                                            } else {
-                                                                "btn quiet btn-sm scanner-crop-tool-btn opacity-70"
-                                                            }
-                                                            on:click=move |_| edge_snapping.update(|v| *v = !*v)
-                                                        >
-                                                            <Icon kind=IconKind::Magnet size=14 />
-                                                            <span class="hide-sm">
-                                                                {move || if edge_snapping.get() { "Snap: ON" } else { "Snap: OFF" }}
-                                                            </span>
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="btn quiet btn-sm scanner-crop-tool-btn"
-                                                            title="Rotate counter-clockwise 90°"
-                                                            on:click=move |_| rotate_active(-1)
-                                                        >
-                                                            <Icon kind=IconKind::RotateCcw size=14 />
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="btn quiet btn-sm scanner-crop-tool-btn"
-                                                            title="Rotate clockwise 90°"
-                                                            on:click=move |_| rotate_active(1)
-                                                        >
-                                                            <Icon kind=IconKind::RotateCw size=14 />
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="btn quiet btn-sm scanner-crop-tool-btn"
-                                                            title="Auto-detect text direction and orient upright"
-                                                            on:click=auto_orient_active
-                                                        >
-                                                            <Icon kind=IconKind::Compass size=14 />
-                                                            <span class="hide-sm">"Auto orient"</span>
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="btn quiet btn-sm scanner-crop-tool-btn"
-                                                            title="Use the whole image"
-                                                            on:click=move |_| {
-                                                                crop_manual.set(true);
-                                                                crop_draft.set(FULL_IMAGE_QUAD);
-                                                            }
-                                                        >
-                                                            <Icon kind=IconKind::Maximize2 size=14 />
-                                                            <span class="hide-sm">"Whole image"</span>
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="btn quiet btn-sm scanner-crop-tool-btn"
-                                                            title="Auto-detect page edges"
-                                                            on:click=detect_crop_now
-                                                        >
-                                                            <Icon kind=IconKind::ScanLine size=14 />
-                                                            <span class="hide-sm">"Auto detect"</span>
-                                                        </button>
-                                                    </div>
-                                                    <div class="scanner-crop-confirm-actions">
-                                                        <button type="button" class="btn quiet btn-sm" on:click=move |_| cancel_crop()>
-                                                            <Icon kind=IconKind::X size=14 /><span>"Cancel"</span>
-                                                        </button>
-                                                        <button type="button" class="btn primary btn-sm scanner-crop-done-btn" on:click=apply_crop>
-                                                            <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
-                                                        </button>
-                                                    </div>
-                                                </div>
-                                            }.into_any()
-                                        } else if erase_mode.get() {
-                                            view! {
-                                                <div class="scanner-erase-bar" role="toolbar" aria-label="Erase and restore tools">
-                                                    <div class="scanner-erase-row-main">
-                                                        <div class="scanner-brush-switch" role="group" aria-label="Brush mode">
-                                                            <button
-                                                                type="button"
-                                                                class=move || if cleanup_brush.get() == EraseMode::Erase { "scanner-brush-btn active" } else { "scanner-brush-btn" }
-                                                                on:click=move |_| cleanup_brush.set(EraseMode::Erase)
-                                                            >
-                                                                <Icon kind=IconKind::Eraser size=13 /><span>"Erase"</span>
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                class=move || if cleanup_brush.get() == EraseMode::Restore { "scanner-brush-btn active" } else { "scanner-brush-btn" }
-                                                                on:click=move |_| cleanup_brush.set(EraseMode::Restore)
-                                                            >
-                                                                <Icon kind=IconKind::Undo2 size=13 /><span>"Restore"</span>
-                                                            </button>
-                                                        </div>
-
-                                                        <div class="scanner-erase-sep hide-sm" />
-
-                                                        <div class="scanner-erase-size">
-                                                            <span class="scanner-erase-label">"Size"</span>
-                                                            <input
-                                                                type="range"
-                                                                min="8"
-                                                                max="60"
-                                                                step="2"
-                                                                aria-label="Brush size"
-                                                                class="scanner-erase-slider"
-                                                                prop:value=move || brush_px.get().to_string()
-                                                                on:input=move |ev| {
-                                                                    if let Ok(v) = event_target_value(&ev).parse::<u32>() {
-                                                                        brush_px.set(v.clamp(8, 60));
-                                                                    }
-                                                                }
-                                                            />
-                                                            <span class="scanner-erase-val">{move || format!("{}px", brush_px.get())}</span>
-                                                        </div>
-
-                                                        <div class="scanner-erase-sep hide-sm" />
-
-                                                        <button
-                                                            type="button"
-                                                            class=move || if feather_popover_open.get() {
-                                                                "btn quiet btn-sm scanner-hardness-btn active"
-                                                            } else {
-                                                                "btn quiet btn-sm scanner-hardness-btn"
-                                                            }
-                                                            title="Brush edge hardness (feathering)"
-                                                            on:click=move |_| feather_popover_open.update(|o| *o = !*o)
-                                                        >
-                                                            <Icon kind=IconKind::Feather size=13 />
-                                                            <span>{move || format!("{}%", (brush_hardness.get() * 100.0).round() as u32)}</span>
-                                                        </button>
-
-                                                        <div class="scanner-erase-sep hide-sm" />
-
-                                                        <div class="hidden md:flex items-center gap-0.5">
-                                                            <button
-                                                                type="button"
-                                                                class="btn quiet btn-sm px-1.5"
-                                                                title="Zoom out"
-                                                                disabled=move || zoom_pct.get() <= 1.01
-                                                                on:click=move |_| zoom_pct.update(|z| *z = (*z / 1.4).clamp(1.0, 8.0))
-                                                            >
-                                                                <Icon kind=IconKind::ZoomOut size=13 />
-                                                            </button>
-                                                            <span class="scanner-zoom-label text-xs font-semibold px-1">
-                                                                {move || format!("{}%", (zoom_pct.get() * 100.0).round() as u32)}
-                                                            </span>
-                                                            <button
-                                                                type="button"
-                                                                class="btn quiet btn-sm px-1.5"
-                                                                title="Zoom in"
-                                                                disabled=move || !((zoom_pct.get()) < 7.99)
-                                                                on:click=move |_| zoom_pct.update(|z| *z = (*z * 1.4).clamp(1.0, 8.0))
-                                                            >
-                                                                <Icon kind=IconKind::ZoomIn size=13 />
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                class="btn quiet btn-sm px-1.5"
-                                                                title="Fit page"
-                                                                disabled=move || zoom_pct.get() <= 1.01
-                                                                on:click=move |_| zoom_pct.set(1.0)
-                                                            >
-                                                                <Icon kind=IconKind::Maximize2 size=13 />
-                                                            </button>
-                                                        </div>
-
-                                                        <div class="spacer hide-sm" />
-
-                                                        <div class="scanner-erase-actions">
-                                                            <div class="scanner-erase-actions-history">
-                                                                <button
-                                                                    type="button"
-                                                                    class="btn quiet btn-sm"
-                                                                    disabled=move || active_page.get().map(|p| p.eraser.is_empty()).unwrap_or(true)
-                                                                    on:click=undo_erase
-                                                                >
-                                                                    <Icon kind=IconKind::Undo2 size=13 /><span>"Undo"</span>
-                                                                </button>
-                                                                <button
-                                                                    type="button"
-                                                                    class="btn quiet btn-sm"
-                                                                    disabled=move || redo_count.get() == 0
-                                                                    on:click=redo_erase
-                                                                >
-                                                                    <Icon kind=IconKind::Redo2 size=13 /><span>"Redo"</span>
-                                                                </button>
-                                                                <button
-                                                                    type="button"
-                                                                    class="btn quiet btn-sm text-danger"
-                                                                    disabled=move || active_page.get().map(|p| p.eraser.is_empty()).unwrap_or(true)
-                                                                    on:click=clear_erase
-                                                                >
-                                                                    <Icon kind=IconKind::Trash2 size=13 /><span>"Clear"</span>
-                                                                </button>
-                                                            </div>
-                                                            <button type="button" class="btn primary btn-sm scanner-erase-done" on:click=exit_erase_mode>
-                                                                <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
-                                                            </button>
-                                                        </div>
-                                                    </div>
-
-                                                    {move || feather_popover_open.get().then(|| view! {
-                                                        <div class="scanner-hardness-drawer animate-fadeIn" role="region" aria-label="Brush hardness settings">
-                                                            <div class="scanner-hardness-drawer-title">
-                                                                <Icon kind=IconKind::Feather size=13 />
-                                                                <span>"Hardness:"</span>
-                                                            </div>
-                                                            <span class="text-[11px] text-secondary">"Soft"</span>
-                                                            <input
-                                                                type="range"
-                                                                min="0"
-                                                                max="1"
-                                                                step="0.05"
-                                                                aria-label="Brush hardness"
-                                                                class="scanner-hardness-slider"
-                                                                prop:value=move || brush_hardness.get().to_string()
-                                                                on:input=move |ev| {
-                                                                    if let Ok(v) = event_target_value(&ev).parse::<f32>() {
-                                                                        brush_hardness.set(v.clamp(0.0, 1.0));
-                                                                    }
-                                                                }
-                                                            />
-                                                            <span class="text-[11px] text-secondary">"Hard"</span>
-                                                            <span class="scanner-erase-val">
-                                                                {move || format!("{}%", (brush_hardness.get() * 100.0).round() as u32)}
-                                                            </span>
-                                                            <button
-                                                                type="button"
-                                                                class="scanner-hardness-close"
-                                                                aria-label="Close hardness slider"
-                                                                on:click=move |_| feather_popover_open.set(false)
-                                                            >
-                                                                <Icon kind=IconKind::X size=14 />
-                                                            </button>
-                                                        </div>
-                                                    })}
-                                                </div>
-                                            }.into_any()
-                                        } else {
-                                            view! {
-                                                <div class="scanner-page-actions">
-                                                    <button type="button" class="btn quiet btn-sm" title="Crop / perspective" on:click=enter_crop_mode>
-                                                        <Icon kind=IconKind::Crop size=14 /><span class="hide-sm">"Crop"</span>
-                                                    </button>
+                                {/* Bottom Contextual Action Bar under Canvas */}
+                                {move || {
+                                    if crop_mode.get() {
+                                        let idx = active_page_index.get() + 1;
+                                        let tot = pages.with(|p| p.len());
+                                        view! {
+                                            <div class="scanner-crop-actions">
+                                                <div class="scanner-crop-navigation" role="group" aria-label="Crop page navigation">
                                                     <button
                                                         type="button"
-                                                        class="btn quiet btn-sm"
-                                                        title="Clean up — erase marks and selectively restore erased parts"
-                                                        on:click=enter_erase_mode
+                                                        class="scanner-crop-nav"
+                                                        disabled=tot < 2
+                                                        aria-label="Previous page — edits are applied automatically"
+                                                        title="Apply edits and go to previous page"
+                                                        on:click=move |_| shift_crop_page(-1)
                                                     >
-                                                        <Icon kind=IconKind::Eraser size=14 /><span class="hide-sm">"Clean up"</span>
+                                                        <Icon kind=IconKind::ChevronLeft size=20 />
+                                                    </button>
+                                                    <span class="scanner-crop-pagechip" aria-live="polite">
+                                                        {format!("Page {idx} of {tot}")}
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        class="scanner-crop-nav"
+                                                        disabled=tot < 2
+                                                        aria-label="Next page — edits are applied automatically"
+                                                        title="Apply edits and go to next page"
+                                                        on:click=move |_| shift_crop_page(1)
+                                                    >
+                                                        <Icon kind=IconKind::ChevronRight size=20 />
+                                                    </button>
+                                                </div>
+                                                <span class="scanner-crop-hint scanner-detection-status" role="status">
+                                                    {move || if crop_manual.get() {
+                                                        "Manual outline · Arrow keys: 1 pixel. Shift + arrow: 10 pixels."
+                                                    } else {
+                                                        "Drag the corners onto the page edges, or focus a corner and use arrow keys."
+                                                    }}
+                                                </span>
+                                                <div class="spacer" />
+                                                <div class="scanner-crop-tools">
+                                                    <button
+                                                        type="button"
+                                                        aria-pressed=move || edge_snapping.get().to_string()
+                                                        title=move || if edge_snapping.get() {
+                                                            "Edge snapping is ON (auto-aligns to high-contrast edges)"
+                                                        } else {
+                                                            "Edge snapping is OFF"
+                                                        }
+                                                        class=move || if edge_snapping.get() {
+                                                            "btn quiet btn-sm scanner-crop-tool-btn active text-emerald-400"
+                                                        } else {
+                                                            "btn quiet btn-sm scanner-crop-tool-btn opacity-70"
+                                                        }
+                                                        on:click=move |_| edge_snapping.update(|v| *v = !*v)
+                                                    >
+                                                        <Icon kind=IconKind::Magnet size=14 />
+                                                        <span class="hide-sm">
+                                                            {move || if edge_snapping.get() { "Snap: ON" } else { "Snap: OFF" }}
+                                                        </span>
                                                     </button>
                                                     <button
                                                         type="button"
-                                                        class="btn quiet btn-sm"
+                                                        class="btn quiet btn-sm scanner-crop-tool-btn"
                                                         title="Rotate counter-clockwise 90°"
+                                                        aria-label="Rotate counter-clockwise"
                                                         on:click=move |_| rotate_active(-1)
                                                     >
                                                         <Icon kind=IconKind::RotateCcw size=14 />
                                                     </button>
                                                     <button
                                                         type="button"
-                                                        class="btn quiet btn-sm"
-                                                        title="Rotate 90° clockwise"
+                                                        class="btn quiet btn-sm scanner-crop-tool-btn"
+                                                        title="Rotate clockwise 90°"
+                                                        aria-label="Rotate clockwise"
                                                         on:click=move |_| rotate_active(1)
                                                     >
-                                                        <Icon kind=IconKind::RotateCw size=14 /><span class="hide-sm">"Rotate"</span>
+                                                        <Icon kind=IconKind::RotateCw size=14 />
                                                     </button>
                                                     <button
                                                         type="button"
-                                                        class="btn quiet btn-sm"
-                                                        title="Automatically detect orientation and rotate all pages upright"
-                                                        on:click=auto_orient_all
+                                                        class="btn quiet btn-sm scanner-crop-tool-btn"
+                                                        title="Auto-detect text direction and orient upright"
+                                                        aria-label="Auto orient"
+                                                        on:click=auto_orient_active
                                                     >
-                                                        <Icon kind=IconKind::Compass size=14 /><span class="hide-sm">"Auto-orient all"</span>
+                                                        <Icon kind=IconKind::Compass size=14 />
+                                                        <span class="hide-sm">"Auto orient"</span>
                                                     </button>
                                                     <button
                                                         type="button"
-                                                        class="btn quiet btn-sm"
-                                                        title="Detect page edges and auto-crop all pages"
-                                                        on:click=move |_| auto_crop_all()
-                                                    >
-                                                        <Icon kind=IconKind::ScanLine size=14 /><span class="hide-sm">"Auto-crop all"</span>
-                                                    </button>
-                                                    <div class="spacer" />
-                                                    <button
-                                                        type="button"
-                                                        class="btn quiet btn-sm danger-text"
-                                                        title="Delete this page"
+                                                        class="btn quiet btn-sm scanner-crop-tool-btn"
+                                                        title="Use the whole image"
+                                                        aria-label="Use the whole image"
                                                         on:click=move |_| {
-                                                            if let Some(cur) = active_page.get_untracked() {
-                                                                delete_page(cur.id);
-                                                            }
+                                                            crop_manual.set(true);
+                                                            snapped_corner.set(None);
+                                                            snap_lock.set(None);
+                                                            crop_draft.set(FULL_IMAGE_QUAD);
                                                         }
                                                     >
-                                                        <Icon kind=IconKind::Trash2 size=14 /><span class="hide-sm">"Delete page"</span>
+                                                        <Icon kind=IconKind::Maximize2 size=14 />
+                                                        <span class="hide-sm">"Whole image"</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn quiet btn-sm scanner-crop-tool-btn"
+                                                        title="Auto-detect page edges"
+                                                        aria-label="Auto-detect page edges"
+                                                        on:click=detect_crop_now
+                                                    >
+                                                        <Icon kind=IconKind::ScanLine size=14 />
+                                                        <span class="hide-sm">"Auto detect"</span>
                                                     </button>
                                                 </div>
-                                            }.into_any()
-                                        }
-                                    }}
-                                </div>
+                                                <div class="scanner-crop-confirm-actions">
+                                                    <button type="button" class="btn quiet btn-sm" on:click=move |_| cancel_crop()>
+                                                        <Icon kind=IconKind::X size=14 /><span>"Cancel"</span>
+                                                    </button>
+                                                    <button type="button" class="btn primary btn-sm scanner-crop-done-btn" on:click=apply_crop>
+                                                        <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        }.into_any()
+                                    } else if erase_mode.get() {
+                                        view! {
+                                            <div class="scanner-erase-bar" role="toolbar" aria-label="Erase and restore tools">
+                                                <div class="scanner-erase-row-main">
+                                                    <div class="scanner-brush-switch" role="group" aria-label="Brush mode">
+                                                        <button
+                                                            type="button"
+                                                            aria-pressed=move || (cleanup_brush.get() == EraseMode::Erase).to_string()
+                                                            title="Erase unwanted marks or dust"
+                                                            class=move || if cleanup_brush.get() == EraseMode::Erase { "scanner-brush-btn active" } else { "scanner-brush-btn" }
+                                                            on:click=move |_| cleanup_brush.set(EraseMode::Erase)
+                                                        >
+                                                            <Icon kind=IconKind::Eraser size=13 /><span>"Erase"</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            aria-pressed=move || (cleanup_brush.get() == EraseMode::Restore).to_string()
+                                                            title="Restore original pixels"
+                                                            class=move || if cleanup_brush.get() == EraseMode::Restore { "scanner-brush-btn active" } else { "scanner-brush-btn" }
+                                                            on:click=move |_| cleanup_brush.set(EraseMode::Restore)
+                                                        >
+                                                            <Icon kind=IconKind::Undo2 size=13 /><span>"Restore"</span>
+                                                        </button>
+                                                    </div>
 
-                                {/* Right Sidebar / Mobile Bottom Sheet: Filters & Adjustments */}
-                                {move || sheet_open.get().then(|| view! {
-                                    <div class="scanner-sheet-backdrop" on:click=move |_| sheet_open.set(false) />
-                                })}
+                                                    <div class="scanner-erase-sep hide-sm" />
 
-                                <aside class=move || if sheet_open.get() { "scanner-side sheet-open" } else { "scanner-side" }>
-                                    <div class="scanner-sheet-head">
-                                        <strong>"Filters & Adjust"</strong>
-                                        <button type="button" class="btn primary btn-sm" on:click=move |_| sheet_open.set(false)>
-                                            <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
-                                        </button>
-                                    </div>
+                                                    <div class="scanner-erase-size">
+                                                        <span class="scanner-erase-label">"Size"</span>
+                                                        <input
+                                                            type="range"
+                                                            min="8"
+                                                            max="60"
+                                                            step="2"
+                                                            aria-label="Brush size"
+                                                            class="scanner-erase-slider"
+                                                            prop:value=move || brush_px.get().to_string()
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                                                    brush_px.set(v.clamp(8, 60));
+                                                                }
+                                                            }
+                                                        />
+                                                        <span class="scanner-erase-val">{move || format!("{}px", brush_px.get())}</span>
+                                                    </div>
 
-                                    <section class="scanner-panel">
-                                        <h3 class="scanner-panel-title">
-                                            <Icon kind=IconKind::ScanLine size=14 />
-                                            " Filter"
-                                        </h3>
-                                        <div class="scanner-filter-grid" role="group" aria-label="Scanner filters">
-                                            {FILTER_META.into_iter().map(|(fid, label, hint)| {
-                                                view! {
+                                                    <div class="scanner-erase-sep hide-sm" />
+
                                                     <button
                                                         type="button"
-                                                        class=move || {
-                                                            if active_page.get().map(|p| p.filter == fid).unwrap_or(false) {
-                                                                "scanner-filter-tile on"
-                                                            } else {
-                                                                "scanner-filter-tile"
-                                                            }
+                                                        aria-expanded=move || feather_popover_open.get().to_string()
+                                                        class=move || if feather_popover_open.get() {
+                                                            "btn quiet btn-sm scanner-hardness-btn active"
+                                                        } else {
+                                                            "btn quiet btn-sm scanner-hardness-btn"
                                                         }
-                                                        title=hint
-                                                        on:click=move |_| {
-                                                            if let Some(cur) = active_page.get_untracked() {
-                                                                pages.update(|list| {
-                                                                    if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
-                                                                        item.filter = fid;
-                                                                    }
-                                                                });
-                                                            }
-                                                        }
+                                                        title="Brush edge hardness (feathering)"
+                                                        on:click=move |_| feather_popover_open.update(|o| *o = !*o)
                                                     >
-                                                        <span class="scanner-filter-thumb">
-                                                            {move || match filter_thumbs.get().get(&fid).cloned() {
-                                                                Some(src) => view! { <img src=src alt="" /> }.into_any(),
-                                                                None => view! {
-                                                                    <span class="scanner-filter-thumb-ph">
-                                                                        <Icon kind=IconKind::Loader2 size=14 class="spin" />
-                                                                    </span>
-                                                                }.into_any(),
-                                                            }}
-                                                        </span>
-                                                        <span class="scanner-filter-name">{label}</span>
+                                                        <Icon kind=IconKind::Feather size=13 />
+                                                        <span>{move || format!("{}%", (brush_hardness.get() * 100.0).round() as u32)}</span>
                                                     </button>
-                                                }
-                                            }).collect_view()}
-                                        </div>
 
-                                        <p class="scanner-filter-hint">
-                                            {move || active_page.get().map(|p| filter_hint(p.filter)).unwrap_or_default()}
-                                        </p>
+                                                    <div class="scanner-erase-sep hide-sm" />
 
-                                        <h3 class="scanner-panel-title" style="margin-top: 1.5rem;">
-                                            <Icon kind=IconKind::Sliders size=14 />
-                                            " Adjust"
-                                        </h3>
+                                                    <div class="hidden md:flex items-center gap-0.5">
+                                                        <button
+                                                            type="button"
+                                                            class="btn quiet btn-sm px-1.5"
+                                                            title="Zoom out"
+                                                            disabled=move || zoom_pct.get() <= 1.001
+                                                            on:click=move |_| zoom_step(1.0 / 1.4)
+                                                        >
+                                                            <Icon kind=IconKind::ZoomOut size=13 />
+                                                        </button>
+                                                        <span class="scanner-zoom-label text-xs font-semibold px-1">
+                                                            {move || format!("{}%", (zoom_pct.get() * 100.0).round() as u32)}
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            class="btn quiet btn-sm px-1.5"
+                                                            title="Zoom in"
+                                                            disabled=move || !((zoom_pct.get()) < 7.999)
+                                                            on:click=move |_| zoom_step(1.4)
+                                                        >
+                                                            <Icon kind=IconKind::ZoomIn size=13 />
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="btn quiet btn-sm px-1.5"
+                                                            title="Fit page"
+                                                            disabled=move || zoom_pct.get() <= 1.001
+                                                            on:click=move |_| reset_zoom_transform()
+                                                        >
+                                                            <Icon kind=IconKind::Maximize2 size=13 />
+                                                        </button>
+                                                    </div>
 
-                                        <label class="scanner-slider">
-                                            <span>"Brightness"</span>
-                                            <input
-                                                type="range"
-                                                min="0"
-                                                max="100"
-                                                prop:value=move || active_page.get().map(|p| p.adj.brightness.round() as i32).unwrap_or(50).to_string()
-                                                on:input=move |ev| {
-                                                    if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
-                                                        pages.update(|list| {
-                                                            if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
-                                                                it.adj.brightness = v;
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                            />
-                                        </label>
-                                        <label class="scanner-slider">
-                                            <span>"Contrast"</span>
-                                            <input
-                                                type="range"
-                                                min="0"
-                                                max="100"
-                                                prop:value=move || active_page.get().map(|p| p.adj.contrast.round() as i32).unwrap_or(50).to_string()
-                                                on:input=move |ev| {
-                                                    if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
-                                                        pages.update(|list| {
-                                                            if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
-                                                                it.adj.contrast = v;
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                            />
-                                        </label>
-                                        <label class="scanner-slider">
-                                            <span>"Sharpness"</span>
-                                            <input
-                                                type="range"
-                                                min="0"
-                                                max="100"
-                                                prop:value=move || active_page.get().map(|p| p.adj.sharpen.round() as i32).unwrap_or(0).to_string()
-                                                on:input=move |ev| {
-                                                    if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
-                                                        pages.update(|list| {
-                                                            if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
-                                                                it.adj.sharpen = v;
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                            />
-                                        </label>
-                                        <label class="scanner-slider">
-                                            <span>"Saturation"</span>
-                                            <input
-                                                type="range"
-                                                min="0"
-                                                max="100"
-                                                prop:value=move || active_page.get().map(|p| p.adj.saturation.round() as i32).unwrap_or(50).to_string()
-                                                on:input=move |ev| {
-                                                    if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
-                                                        pages.update(|list| {
-                                                            if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
-                                                                it.adj.saturation = v;
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                            />
-                                        </label>
+                                                    <div class="spacer hide-sm" />
 
-                                        <div class="scanner-panel-actions" style="margin-top: 1rem; border-top: 1px solid var(--line); padding-top: 1rem; display: flex; flex-wrap: wrap; gap: 6px;">
-                                            <button
-                                                type="button"
-                                                class="btn quiet btn-sm"
-                                                on:click=move |_| {
-                                                    if let Some(cur) = active_page.get_untracked() {
-                                                        pages.update(|list| {
-                                                            if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
-                                                                it.adj = ScanAdjustments::default();
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::RefreshCcw size=13 /><span>"Reset"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="btn quiet btn-sm"
-                                                on:click=move |_| {
-                                                    if let Some(cur) = active_page.get_untracked() {
-                                                        pages.update(|list| {
-                                                            for it in list.iter_mut() {
-                                                                it.filter = cur.filter;
-                                                            }
-                                                        });
-                                                        toast.success("Applied filter to all pages.");
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Copy size=13 /><span>"Filter -> All"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="btn quiet btn-sm"
-                                                on:click=move |_| {
-                                                    if let Some(cur) = active_page.get_untracked() {
-                                                        pages.update(|list| {
-                                                            for it in list.iter_mut() {
-                                                                it.adj = cur.adj;
-                                                            }
-                                                        });
-                                                        toast.success("Applied adjustments to all pages.");
-                                                    }
-                                                }
-                                            >
-                                                <Icon kind=IconKind::Sliders size=13 /><span>"Adjust -> All"</span>
-                                            </button>
-                                        </div>
-                                    </section>
+                                                    <div class="scanner-erase-actions">
+                                                        <div class="scanner-erase-actions-history">
+                                                            <button
+                                                                type="button"
+                                                                class="btn quiet btn-sm"
+                                                                title="Undo last stroke"
+                                                                disabled=move || active_page.get().map(|p| p.eraser.is_empty()).unwrap_or(true)
+                                                                on:click=move |_| undo_erase_action()
+                                                            >
+                                                                <Icon kind=IconKind::Undo2 size=13 /><span>"Undo"</span>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class="btn quiet btn-sm"
+                                                                title="Redo stroke"
+                                                                disabled=move || redo_count.get() == 0
+                                                                on:click=move |_| redo_erase_action()
+                                                            >
+                                                                <Icon kind=IconKind::Redo2 size=13 /><span>"Redo"</span>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class="btn quiet btn-sm text-danger"
+                                                                title="Clear all strokes on this page"
+                                                                disabled=move || active_page.get().map(|p| p.eraser.is_empty()).unwrap_or(true)
+                                                                on:click=clear_erase
+                                                            >
+                                                                <Icon kind=IconKind::Trash2 size=13 /><span>"Clear"</span>
+                                                            </button>
+                                                        </div>
+                                                        <button type="button" class="btn primary btn-sm scanner-erase-done" on:click=exit_erase_mode>
+                                                            <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
+                                                        </button>
+                                                    </div>
+                                                </div>
 
-                                    <p class="scanner-side-note">
-                                        "Viewing "
-                                        <strong>{move || active_page.get().map(|p| filter_label(p.filter)).unwrap_or("SuperScan")}</strong>
-                                        ". Exports always use the full-resolution capture, not the preview."
-                                    </p>
-                                </aside>
-                            </div>
-
-                            {/* Bottom Filmstrip */}
-                            {move || (!erase_mode.get() && !crop_mode.get()).then(|| {
-                                let list = pages.get();
-                                let cur_id = active_page.get().map(|p| p.id);
-                                let total_len = list.len();
-                                view! {
-                                    <div class="scanner-strip" role="listbox" aria-label="Scanned pages">
-                                        {list.into_iter().enumerate().map(|(idx, p)| {
-                                            let pid = p.id.clone();
-                                            let pid_del = p.id.clone();
-                                            let is_on = cur_id.as_deref() == Some(p.id.as_str());
-                                            let flabel = filter_label(p.filter);
-                                            let rot = p.rotation;
-                                            let thumb = p.thumb_url;
-                                            view! {
-                                                <div
-                                                    role="option"
-                                                    aria-selected=is_on.to_string()
-                                                    tabindex="0"
-                                                    draggable="true"
-                                                    class=move || {
-                                                        let mut cls = String::from("scanner-thumb");
-                                                        if is_on { cls.push_str(" on"); }
-                                                        if drag_index.get() == Some(idx) { cls.push_str(" dragging"); }
-                                                        if over_index.get() == Some(idx) && drag_index.get() != Some(idx) {
-                                                            cls.push_str(" over");
+                                                {move || feather_popover_open.get().then(|| view! {
+                                                    <div class="scanner-hardness-drawer animate-fadeIn" role="region" aria-label="Brush hardness settings">
+                                                        <div class="scanner-hardness-drawer-title">
+                                                            <Icon kind=IconKind::Feather size=13 />
+                                                            <span>"Hardness:"</span>
+                                                        </div>
+                                                        <span class="text-[11px] text-secondary">"Soft"</span>
+                                                        <input
+                                                            type="range"
+                                                            min="0"
+                                                            max="1"
+                                                            step="0.05"
+                                                            aria-label="Brush hardness"
+                                                            class="scanner-hardness-slider"
+                                                            prop:value=move || brush_hardness.get().to_string()
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                                    brush_hardness.set(v.clamp(0.0, 1.0));
+                                                                }
+                                                            }
+                                                        />
+                                                        <span class="text-[11px] text-secondary">"Hard"</span>
+                                                        <span class="scanner-erase-val">
+                                                            {move || format!("{}%", (brush_hardness.get() * 100.0).round() as u32)}
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            class="scanner-hardness-close"
+                                                            aria-label="Close hardness slider"
+                                                            title="Close hardness slider"
+                                                            on:click=move |_| feather_popover_open.set(false)
+                                                        >
+                                                            <Icon kind=IconKind::X size=14 />
+                                                        </button>
+                                                    </div>
+                                                })}
+                                            </div>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <div class="scanner-page-actions">
+                                                <button type="button" class="btn quiet btn-sm" title="Crop / perspective" on:click=enter_crop_mode>
+                                                    <Icon kind=IconKind::Crop size=14 /><span class="hide-sm">"Crop"</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn quiet btn-sm"
+                                                    title="Clean up — erase marks and selectively restore erased parts"
+                                                    on:click=enter_erase_mode
+                                                >
+                                                    <Icon kind=IconKind::Eraser size=14 /><span class="hide-sm">"Clean up"</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn quiet btn-sm"
+                                                    title="Rotate counter-clockwise 90°"
+                                                    on:click=move |_| rotate_active(-1)
+                                                >
+                                                    <Icon kind=IconKind::RotateCcw size=14 />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn quiet btn-sm"
+                                                    title="Rotate 90° clockwise"
+                                                    on:click=move |_| rotate_active(1)
+                                                >
+                                                    <Icon kind=IconKind::RotateCw size=14 /><span class="hide-sm">"Rotate"</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn quiet btn-sm"
+                                                    title="Automatically detect orientation and rotate all pages upright"
+                                                    on:click=auto_orient_all
+                                                >
+                                                    <Icon kind=IconKind::Compass size=14 /><span class="hide-sm">"Auto-orient all"</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn quiet btn-sm"
+                                                    title="Detect page edges and auto-crop all pages"
+                                                    on:click=move |_| auto_crop_all()
+                                                >
+                                                    <Icon kind=IconKind::ScanLine size=14 /><span class="hide-sm">"Auto-crop all"</span>
+                                                </button>
+                                                <div class="spacer" />
+                                                <button
+                                                    type="button"
+                                                    class="btn quiet btn-sm danger-text"
+                                                    title="Delete this page"
+                                                    on:click=move |_| {
+                                                        if let Some(cur) = active_page.get_untracked() {
+                                                            delete_page(cur.id);
                                                         }
-                                                        cls
-                                                    }
-                                                    on:click=move |_| active_id.set(Some(pid.clone()))
-                                                    on:dragstart=move |_| drag_index.set(Some(idx))
-                                                    on:dragover=move |ev| {
-                                                        ev.prevent_default();
-                                                        over_index.set(Some(idx));
-                                                    }
-                                                    on:drop=move |ev| {
-                                                        ev.prevent_default();
-                                                        if let Some(from) = drag_index.get_untracked() {
-                                                            move_page_to(from, idx);
-                                                        }
-                                                        drag_index.set(None);
-                                                        over_index.set(None);
-                                                    }
-                                                    on:dragend=move |_| {
-                                                        drag_index.set(None);
-                                                        over_index.set(None);
                                                     }
                                                 >
-                                                    <span class="scanner-thumb-num">{idx + 1}</span>
-                                                    <img
-                                                        src=thumb
-                                                        alt=format!("Page {}", idx + 1)
-                                                        draggable="false"
-                                                        style=format!("transform: rotate({rot}deg);")
-                                                    />
-                                                    <span class="scanner-thumb-filter">{flabel}</span>
-                                                    <span class="scanner-thumb-actions">
-                                                        <button
-                                                            type="button"
-                                                            title="Move earlier"
-                                                            disabled=idx == 0
-                                                            on:click=move |ev| {
-                                                                ev.stop_propagation();
-                                                                if idx > 0 { move_page_to(idx, idx - 1); }
-                                                            }
-                                                        >
-                                                            <Icon kind=IconKind::ArrowLeft size=12 />
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            title="Move later"
-                                                            disabled=!(idx + 1 < total_len)
-                                                            on:click=move |ev| {
-                                                                ev.stop_propagation();
-                                                                if idx + 1 < total_len { move_page_to(idx, idx + 1); }
-                                                            }
-                                                        >
-                                                            <Icon kind=IconKind::ArrowRight size=12 />
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="danger-text"
-                                                            title="Delete page"
-                                                            on:click=move |ev| {
-                                                                ev.stop_propagation();
-                                                                delete_page(pid_del.clone());
-                                                            }
-                                                        >
-                                                            <Icon kind=IconKind::Trash2 size=12 />
-                                                        </button>
-                                                    </span>
-                                                </div>
-                                            }
-                                        }).collect_view()}
-
-                                        <button
-                                            type="button"
-                                            class="scanner-thumb scanner-thumb-add"
-                                            title="Add images or a PDF"
-                                            aria-label="Add more pages"
-                                            on:click=move |_| {
-                                                if let Some(inp) = file_input_ref.get() {
-                                                    inp.click();
-                                                }
-                                            }
-                                        >
-                                            <Icon kind=IconKind::Plus size=20 />
-                                        </button>
-                                    </div>
-                                }
-                            })}
-
-                            {/* Mobile Bottom Action Bar */}
-                            <div class="scanner-mobile-bar" role="toolbar" aria-label="Scan actions">
-                                <button
-                                    type="button"
-                                    class="bar-btn"
-                                    title="Back"
-                                    on:click=move |_| {
-                                        if crop_mode.get_untracked() {
-                                            cancel_crop();
-                                        } else if erase_mode.get_untracked() {
-                                            stroke_draft.set(None);
-                                            feather_popover_open.set(false);
-                                            zoom_pct.set(1.0);
-                                            erase_mode.set(false);
-                                        } else if sheet_open.get_untracked() {
-                                            sheet_open.set(false);
-                                        } else {
-                                            on_change_mode.run(AppMode::Dashboard);
-                                        }
+                                                    <Icon kind=IconKind::Trash2 size=14 /><span class="hide-sm">"Delete page"</span>
+                                                </button>
+                                            </div>
+                                        }.into_any()
                                     }
-                                >
-                                    <Icon kind=IconKind::ArrowLeft size=20 />
-                                    <span>"Back"</span>
-                                </button>
-                                <button type="button" class="bar-btn" on:click=enter_crop_mode>
-                                    <Icon kind=IconKind::Crop size=20 /><span>"Crop"</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    class=move || if sheet_open.get() { "bar-btn active" } else { "bar-btn" }
-                                    on:click=move |_| sheet_open.update(|o| *o = !*o)
-                                >
-                                    <Icon kind=IconKind::Sliders size=20 />
-                                    <span class="bar-label-wrap">"Filters & Adjust"</span>
-                                </button>
-                                <button type="button" class="bar-btn" on:click=enter_erase_mode>
-                                    <Icon kind=IconKind::Eraser size=20 /><span>"Erase"</span>
-                                </button>
-                                <div class="scanner-export-wrap up">
-                                    <button
-                                        type="button"
-                                        class="bar-btn primary"
-                                        on:click=move |_| export_menu_open.update(|o| *o = !*o)
-                                    >
-                                        <Icon kind=IconKind::Download size=20 />
-                                        <span>"Export"</span>
-                                    </button>
-                                </div>
+                                }}
                             </div>
 
-                            {/* Compress Modal */}
-                            {move || compress_open.get().then(|| view! {
-                                <CompressDialog
-                                    format=export_format.get()
-                                    base_quality=base_jpeg_quality(&settings.get())
-                                    current=compression.get()
-                                    pages=pages.get()
-                                    on_apply=Callback::new(move |s: Option<CompressionSettings>| {
-                                        compression.set(s);
-                                        compress_open.set(false);
-                                        if s.is_some() {
-                                            toast.success("Compression will be applied to your next export.");
-                                        } else {
-                                            toast.success("Compression removed.");
-                                        }
-                                    })
-                                    on_close=Callback::new(move |_| compress_open.set(false))
-                                />
+                            {/* Right Sidebar / Mobile Bottom Sheet: Filters & Adjustments */}
+                            {move || sheet_open.get().then(|| view! {
+                                <div class="scanner-sheet-backdrop" on:click=move |_| sheet_open.set(false) />
                             })}
 
-                            {/* Rename Modal (for mobile compact pencil button) */}
-                            {move || rename_open.get().then(|| view! {
-                                <Modal
-                                    title="Rename document"
-                                    close_label="Close rename dialog"
-                                    width="sm"
-                                    on_close=Callback::new(move |_| rename_open.set(false))
-                                    footer=Box::new(move || view! {
-                                        <button type="button" class="btn secondary btn-sm" on:click=move |_| rename_open.set(false)>
-                                            "Cancel"
+                            <aside class=move || if sheet_open.get() { "scanner-side sheet-open" } else { "scanner-side" }>
+                                <div class="scanner-sheet-head">
+                                    <strong>"Filters & Adjust"</strong>
+                                    <button type="button" class="btn primary btn-sm" on:click=move |_| sheet_open.set(false)>
+                                        <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
+                                    </button>
+                                </div>
+
+                                <section class="scanner-panel">
+                                    <h3 class="scanner-panel-title">
+                                        <Icon kind=IconKind::ScanLine size=14 />
+                                        " Filter"
+                                    </h3>
+                                    <div class="scanner-filter-grid" role="group" aria-label="Scanner filters">
+                                        {FILTER_META.into_iter().map(|(fid, label, hint)| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    aria-pressed=move || active_page.get().map(|p| p.filter == fid).unwrap_or(false).to_string()
+                                                    class=move || {
+                                                        if active_page.get().map(|p| p.filter == fid).unwrap_or(false) {
+                                                            "scanner-filter-tile on"
+                                                        } else {
+                                                            "scanner-filter-tile"
+                                                        }
+                                                    }
+                                                    title=hint
+                                                    on:click=move |_| {
+                                                        if let Some(cur) = active_page.get_untracked() {
+                                                            pages.update(|list| {
+                                                                if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
+                                                                    item.filter = fid;
+                                                                }
+                                                            });
+                                                        }
+                                                    }
+                                                >
+                                                    <span class="scanner-filter-thumb">
+                                                        {move || match filter_thumbs.get().get(&fid).cloned() {
+                                                            Some(src) => view! { <img src=src alt="" /> }.into_any(),
+                                                            None => view! {
+                                                                <span class="scanner-filter-thumb-ph">
+                                                                    <Icon kind=IconKind::Loader2 size=14 class="spin" />
+                                                                </span>
+                                                            }.into_any(),
+                                                        }}
+                                                    </span>
+                                                    <span class="scanner-filter-name">{label}</span>
+                                                </button>
+                                            }
+                                        }).collect_view()}
+                                    </div>
+
+                                    <p class="scanner-filter-hint">
+                                        {move || active_page.get().map(|p| filter_hint(p.filter)).unwrap_or_default()}
+                                    </p>
+
+                                    <h3 class="scanner-panel-title" style="margin-top: 1.5rem;">
+                                        <Icon kind=IconKind::Sliders size=14 />
+                                        " Adjust"
+                                    </h3>
+
+                                    <label class="scanner-slider">
+                                        <span>"Brightness"</span>
+                                        <input
+                                            type="range"
+                                            min="0"
+                                            max="100"
+                                            prop:value=move || active_page.get().map(|p| p.adj.brightness.round() as i32).unwrap_or(50).to_string()
+                                            on:input=move |ev| {
+                                                if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
+                                                    pages.update(|list| {
+                                                        if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
+                                                            it.adj.brightness = v;
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        />
+                                    </label>
+                                    <label class="scanner-slider">
+                                        <span>"Contrast"</span>
+                                        <input
+                                            type="range"
+                                            min="0"
+                                            max="100"
+                                            prop:value=move || active_page.get().map(|p| p.adj.contrast.round() as i32).unwrap_or(50).to_string()
+                                            on:input=move |ev| {
+                                                if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
+                                                    pages.update(|list| {
+                                                        if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
+                                                            it.adj.contrast = v;
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        />
+                                    </label>
+                                    <label class="scanner-slider">
+                                        <span>"Sharpness"</span>
+                                        <input
+                                            type="range"
+                                            min="0"
+                                            max="100"
+                                            prop:value=move || active_page.get().map(|p| p.adj.sharpen.round() as i32).unwrap_or(0).to_string()
+                                            on:input=move |ev| {
+                                                if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
+                                                    pages.update(|list| {
+                                                        if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
+                                                            it.adj.sharpen = v;
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        />
+                                    </label>
+                                    <label class="scanner-slider">
+                                        <span>"Saturation"</span>
+                                        <input
+                                            type="range"
+                                            min="0"
+                                            max="100"
+                                            prop:value=move || active_page.get().map(|p| p.adj.saturation.round() as i32).unwrap_or(50).to_string()
+                                            on:input=move |ev| {
+                                                if let (Some(cur), Ok(v)) = (active_page.get_untracked(), event_target_value(&ev).parse::<f32>()) {
+                                                    pages.update(|list| {
+                                                        if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
+                                                            it.adj.saturation = v;
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        />
+                                    </label>
+
+                                    <div class="scanner-panel-actions" style="margin-top: 1rem; border-top: 1px solid var(--line); padding-top: 1rem; display: flex; flex-wrap: wrap; gap: 6px;">
+                                        <button
+                                            type="button"
+                                            class="btn quiet btn-sm"
+                                            on:click=move |_| {
+                                                if let Some(cur) = active_page.get_untracked() {
+                                                    pages.update(|list| {
+                                                        if let Some(it) = list.iter_mut().find(|p| p.id == cur.id) {
+                                                            it.adj = ScanAdjustments::default();
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        >
+                                            <Icon kind=IconKind::RefreshCcw size=13 /><span>"Reset"</span>
                                         </button>
                                         <button
                                             type="button"
-                                            class="btn primary btn-sm"
+                                            class="btn quiet btn-sm"
                                             on:click=move |_| {
-                                                let trimmed = rename_draft.get_untracked().trim().to_string();
-                                                if !trimmed.is_empty() {
-                                                    doc_name.set(trimmed);
+                                                if let Some(cur) = active_page.get_untracked() {
+                                                    let lbl = filter_label(cur.filter);
+                                                    pages.update(|list| {
+                                                        for it in list.iter_mut() {
+                                                            it.filter = cur.filter;
+                                                            it.adj = cur.adj;
+                                                        }
+                                                    });
+                                                    toast.success(format!("Applied “{lbl}” & adjustments to all pages."));
                                                 }
-                                                rename_open.set(false);
                                             }
                                         >
-                                            "Save"
+                                            <Icon kind=IconKind::Copy size=13 /><span>"Apply All to All Pages"</span>
                                         </button>
-                                    }.into_any())
-                                >
-                                    <label class="field-label" for="scanner-rename-dialog-input">"Document name"</label>
-                                    <input
-                                        id="scanner-rename-dialog-input"
-                                        type="text"
-                                        class="input w-full"
-                                        prop:value=move || rename_draft.get()
-                                        on:input=move |ev| rename_draft.set(event_target_value(&ev))
-                                        on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                            if ev.key() == "Enter" && !ev.is_composing() && ev.key_code() != 229 {
-                                                ev.prevent_default();
-                                                let trimmed = rename_draft.get_untracked().trim().to_string();
-                                                if !trimmed.is_empty() {
-                                                    doc_name.set(trimmed);
+                                    </div>
+                                </section>
+
+                                <p class="scanner-side-note">
+                                    "Viewing "
+                                    <strong>{move || active_page.get().map(|p| filter_label(p.filter)).unwrap_or("SuperScan")}</strong>
+                                    ". Exports always use the full-resolution capture, not the preview."
+                                </p>
+                            </aside>
+                        </div>
+
+                        {/* Bottom Filmstrip with processed thumbnails & pointer sort */}
+                        {move || (!erase_mode.get() && !crop_mode.get()).then(|| {
+                            let list = pages.get();
+                            let pthumbs = processed_thumbs.get();
+                            let cur_id = active_page.get().map(|p| p.id);
+                            let total_len = list.len();
+                            view! {
+                                <div class="scanner-strip" role="listbox" aria-label="Scanned pages" attr:data-sort-scroll="">
+                                    {list.into_iter().enumerate().map(|(idx, p)| {
+                                        let pid = p.id.clone();
+                                        let pid_key = p.id.clone();
+                                        let pid_del = p.id.clone();
+                                        let is_on = cur_id.as_deref() == Some(p.id.as_str());
+                                        let flabel = filter_label(p.filter);
+                                        let rot = p.rotation;
+                                        let processed_url = pthumbs.get(&p.id).map(|(_, u)| u.clone());
+                                        let has_processed = processed_url.is_some();
+                                        let thumb = processed_url.unwrap_or(p.thumb_url);
+                                        let sort_thumb = thumb.clone();
+                                        let pname = p.name;
+                                        view! {
+                                            <div
+                                                role="option"
+                                                aria-selected=is_on.to_string()
+                                                title=pname
+                                                tabindex="0"
+                                                attr:data-sort-index=idx.to_string()
+                                                draggable="true"
+                                                class=move || {
+                                                    let mut cls = String::from("scanner-thumb");
+                                                    if is_on { cls.push_str(" on"); }
+                                                    if drag_index.get() == Some(idx) { cls.push_str(" dragging"); }
+                                                    if over_index.get() == Some(idx) && drag_index.get() != Some(idx) && drag_index.get().is_some() {
+                                                        cls.push_str(" over");
+                                                    }
+                                                    cls
                                                 }
-                                                rename_open.set(false);
+                                                on:pointerdown=move |ev| start_pointer_sort(ev, idx, sort_thumb.clone())
+                                                on:click=move |ev| {
+                                                    if suppress_sort_click.get_untracked() {
+                                                        ev.prevent_default();
+                                                        ev.stop_propagation();
+                                                        suppress_sort_click.set(false);
+                                                        return;
+                                                    }
+                                                    active_id.set(Some(pid.clone()));
+                                                    crop_mode.set(false);
+                                                    erase_mode.set(false);
+                                                }
+                                                on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                    if ev.key() == "Enter" || ev.key() == " " {
+                                                        ev.prevent_default();
+                                                        active_id.set(Some(pid_key.clone()));
+                                                        crop_mode.set(false);
+                                                        erase_mode.set(false);
+                                                    }
+                                                }
+                                                on:dragstart=move |ev| {
+                                                    if pointer_sort_session.get_untracked().is_some() {
+                                                        ev.prevent_default();
+                                                    } else {
+                                                        drag_index.set(Some(idx));
+                                                    }
+                                                }
+                                                on:dragover=move |ev| {
+                                                    ev.prevent_default();
+                                                    over_index.set(Some(idx));
+                                                }
+                                                on:drop=move |ev| {
+                                                    ev.prevent_default();
+                                                    if let Some(from) = drag_index.get_untracked() {
+                                                        move_page_to(from, idx);
+                                                    }
+                                                    drag_index.set(None);
+                                                    over_index.set(None);
+                                                }
+                                                on:dragend=move |_| {
+                                                    drag_index.set(None);
+                                                    over_index.set(None);
+                                                }
+                                            >
+                                                <span class="scanner-thumb-num">{idx + 1}</span>
+                                                <img
+                                                    src=thumb
+                                                    alt=format!("Page {}", idx + 1)
+                                                    draggable="false"
+                                                    loading="lazy"
+                                                    decoding="async"
+                                                    style=if has_processed { String::new() } else { format!("transform: rotate({rot}deg);") }
+                                                />
+                                                <span class="scanner-thumb-filter">{flabel}</span>
+                                                <span class="scanner-thumb-actions">
+                                                    <button
+                                                        type="button"
+                                                        title="Move earlier"
+                                                        aria-label=format!("Move page {} earlier", idx + 1)
+                                                        disabled=idx == 0
+                                                        on:click=move |ev| {
+                                                            ev.stop_propagation();
+                                                            if idx > 0 { move_page_to(idx, idx - 1); }
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::ArrowLeft size=12 />
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        title="Move later"
+                                                        aria-label=format!("Move page {} later", idx + 1)
+                                                        disabled=!(idx + 1 < total_len)
+                                                        on:click=move |ev| {
+                                                            ev.stop_propagation();
+                                                            if idx + 1 < total_len { move_page_to(idx, idx + 1); }
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::ArrowRight size=12 />
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="danger-text"
+                                                        title="Delete page"
+                                                        aria-label=format!("Delete page {}", idx + 1)
+                                                        on:click=move |ev| {
+                                                            ev.stop_propagation();
+                                                            delete_page(pid_del.clone());
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::Trash2 size=12 />
+                                                    </button>
+                                                </span>
+                                            </div>
+                                        }
+                                    }).collect_view()}
+
+                                    <button
+                                        type="button"
+                                        class="scanner-thumb scanner-thumb-add"
+                                        title="Add images or a PDF"
+                                        aria-label="Add more pages"
+                                        on:click=move |_| {
+                                            if let Some(inp) = file_input_ref.get() {
+                                                inp.click();
                                             }
                                         }
-                                    />
-                                </Modal>
-                            })}
+                                    >
+                                        <Icon kind=IconKind::Plus size=20 />
+                                    </button>
+                                </div>
+                            }
+                        })}
+
+                        {/* Mobile Bottom Action Bar with upward Export menu (`CamScanner.tsx` lines 3596–3663) */}
+                        <div class="scanner-mobile-bar" role="toolbar" aria-label="Scan actions">
+                            <button
+                                type="button"
+                                class="bar-btn"
+                                title="Back"
+                                on:click=move |_| {
+                                    if crop_mode.get_untracked() {
+                                        cancel_crop();
+                                    } else if erase_mode.get_untracked() {
+                                        stroke_draft.set(None);
+                                        pre_stroke_snapshot.set(None);
+                                        feather_popover_open.set(false);
+                                        reset_zoom_transform();
+                                        erase_mode.set(false);
+                                    } else if sheet_open.get_untracked() {
+                                        sheet_open.set(false);
+                                    } else {
+                                        on_change_mode.run(AppMode::Dashboard);
+                                    }
+                                }
+                            >
+                                <Icon kind=IconKind::ArrowLeft size=20 />
+                                <span>"Back"</span>
+                            </button>
+                            <button type="button" class="bar-btn" disabled=move || busy.get().is_some() on:click=enter_crop_mode>
+                                <Icon kind=IconKind::Crop size=20 /><span>"Crop"</span>
+                            </button>
+                            <button
+                                type="button"
+                                aria-label="Filters and adjustments"
+                                aria-expanded=move || sheet_open.get().to_string()
+                                class=move || if sheet_open.get() { "bar-btn active" } else { "bar-btn" }
+                                on:click=move |_| sheet_open.update(|o| *o = !*o)
+                            >
+                                <Icon kind=IconKind::Sliders size=20 />
+                                <span class="bar-label-wrap">"Filters & Adjust"</span>
+                            </button>
+                            <button type="button" class="bar-btn" disabled=move || busy.get().is_some() on:click=enter_erase_mode>
+                                <Icon kind=IconKind::Eraser size=20 /><span>"Erase"</span>
+                            </button>
+                            <div class="scanner-export-wrap up">
+                                <button
+                                    type="button"
+                                    class="bar-btn primary"
+                                    aria-haspopup="menu"
+                                    aria-expanded=move || mobile_export_menu_open.get().to_string()
+                                    disabled=move || busy.get().is_some()
+                                    on:click=move |_| mobile_export_menu_open.update(|o| *o = !*o)
+                                >
+                                    {move || if busy.get().is_some() {
+                                        view! { <Icon kind=IconKind::Loader2 size=20 class="spin" /> }.into_any()
+                                    } else {
+                                        view! { <Icon kind=IconKind::Download size=20 /> }.into_any()
+                                    }}
+                                    <span>"Export"</span>
+                                </button>
+                                {move || mobile_export_menu_open.get().then(|| view! {
+                                    <>
+                                        <div class="scanner-menu-backdrop" on:click=move |_| mobile_export_menu_open.set(false) />
+                                        <div class="scanner-export-menu" role="menu" aria-label="Export format">
+                                            <button
+                                                type="button"
+                                                role="menuitem"
+                                                on:click=move |_| {
+                                                    mobile_export_menu_open.set(false);
+                                                    run_export(ScanExportFormat::Pdf);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::FileText size=15 />
+                                                <span>"Download as PDF"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                role="menuitem"
+                                                on:click=move |_| {
+                                                    mobile_export_menu_open.set(false);
+                                                    run_export(ScanExportFormat::Jpg);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Image size=15 />
+                                                <span>"Download as JPG"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                role="menuitem"
+                                                on:click=move |_| {
+                                                    mobile_export_menu_open.set(false);
+                                                    run_export(ScanExportFormat::Png);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::Image size=15 />
+                                                <span>"Download as PNG"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                role="menuitem"
+                                                on:click=move |_| {
+                                                    mobile_export_menu_open.set(false);
+                                                    run_export(ScanExportFormat::Docx);
+                                                }
+                                            >
+                                                <Icon kind=IconKind::FileText size=15 />
+                                                <span>"Download as DOCX"</span>
+                                            </button>
+                                        </div>
+                                    </>
+                                })}
+                            </div>
                         </div>
-                    }.into_any()
-                }
+
+                        {/* Compress Modal */}
+                        {move || compress_open.get().then(|| view! {
+                            <CompressDialog
+                                format=export_format.get()
+                                base_quality=base_jpeg_quality(&settings.get())
+                                current=compression.get()
+                                pages=pages.get()
+                                on_apply=Callback::new(move |s: Option<CompressionSettings>| {
+                                    compression.set(s);
+                                    compress_open.set(false);
+                                    if s.is_some() {
+                                        toast.success("Compression will be applied to your next export.");
+                                    } else {
+                                        toast.success("Compression removed.");
+                                    }
+                                })
+                                on_close=Callback::new(move |_| compress_open.set(false))
+                            />
+                        })}
+
+                        {/* Rename Modal (for mobile compact pencil button) */}
+                        {move || rename_open.get().then(|| view! {
+                            <Modal
+                                title="Rename document"
+                                close_label="Close rename dialog"
+                                width="sm"
+                                on_close=Callback::new(move |_| rename_open.set(false))
+                                footer=Box::new(move || view! {
+                                    <button type="button" class="btn secondary btn-sm" on:click=move |_| rename_open.set(false)>
+                                        "Cancel"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn primary btn-sm"
+                                        on:click=move |_| {
+                                            let trimmed = rename_draft.get_untracked().trim().to_string();
+                                            if !trimmed.is_empty() {
+                                                doc_name.set(trimmed);
+                                            }
+                                            rename_open.set(false);
+                                        }
+                                    >
+                                        "Save"
+                                    </button>
+                                }.into_any())
+                            >
+                                <label class="field-label" for="scanner-rename-dialog-input">"Document name"</label>
+                                <input
+                                    id="scanner-rename-dialog-input"
+                                    type="text"
+                                    class="input w-full"
+                                    prop:value=move || rename_draft.get()
+                                    on:input=move |ev| rename_draft.set(event_target_value(&ev))
+                                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                        if ev.key() == "Enter" && !ev.is_composing() && ev.key_code() != 229 {
+                                            ev.prevent_default();
+                                            let trimmed = rename_draft.get_untracked().trim().to_string();
+                                            if !trimmed.is_empty() {
+                                                doc_name.set(trimmed);
+                                            }
+                                            rename_open.set(false);
+                                        }
+                                    }
+                                />
+                            </Modal>
+                        })}
+                    </div>
+                }.into_any(),
             }}
         </>
     }
