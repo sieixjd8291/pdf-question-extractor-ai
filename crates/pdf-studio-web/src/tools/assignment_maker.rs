@@ -5,7 +5,9 @@
 use crate::components::modal::{ConfirmDialog, Modal};
 use crate::components::toast::{use_toast, ToastKind};
 use crate::icons::{Icon, IconKind};
-use crate::storage::{next_uid, now_ms};
+use crate::pdf_interop::revoke_blob_url_delayed;
+use crate::storage::{next_uid, now_ms, storage_get, storage_set};
+use crate::tools::sample_font::{register_font_bytes_in_browser, SampleFontDialog};
 use handwriting_engine::{filters as hw_filters, layout as hw_layout, paper as hw_paper, text as hw_text};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -21,9 +23,37 @@ use wasm_bindgen::{Clamped, JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
 const DRAFT_STORAGE_KEY: &str = "assignment-maker-draft-v1";
+const CUSTOM_FONTS_STORAGE_KEY: &str = "assignment-custom-fonts-v1";
 const HISTORY_LIMIT: usize = 120;
 const COALESCE_MS: u64 = 600;
 const FONT_CSS_HREF: &str = "/fonts/handwriting/fonts.css";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCustomFont {
+    name: String,
+    bytes_b64: String,
+}
+
+fn load_stored_custom_fonts() -> Vec<StoredCustomFont> {
+    storage_get(CUSTOM_FONTS_STORAGE_KEY)
+        .and_then(|raw| serde_json::from_str::<Vec<StoredCustomFont>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_stored_custom_font(name: &str, bytes: &[u8]) {
+    let mut list = load_stored_custom_fonts();
+    let clean = name.trim().trim_start_matches("Custom ").to_string();
+    let label = if clean.is_empty() { "Handwriting".to_string() } else { clean };
+    list.retain(|f| f.name != label);
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    list.insert(0, StoredCustomFont { name: label, bytes_b64: b64 });
+    if list.len() > 8 {
+        list.truncate(8);
+    }
+    if let Ok(json) = serde_json::to_string(&list) {
+        let _ = storage_set(CUSTOM_FONTS_STORAGE_KEY, &json);
+    }
+}
 
 pub const SAMPLE_TEXT: &str = "# Newton's Laws of Motion\n\n\
 Newton's first law states that an object at rest stays at rest, and an object in motion stays in motion with the same speed and direction, unless acted upon by an unbalanced force. This tendency is called inertia.\n\n\
@@ -867,41 +897,382 @@ async fn register_custom_font_file(file: &web_sys::File) -> Result<String, Strin
         .trim_end_matches(".woff2")
         .trim_end_matches(".woff");
     let clean: String = stem.chars().take(40).collect();
-    let family = format!("Custom {}", if clean.is_empty() { "Handwriting" } else { &clean });
+    let label = if clean.is_empty() { "Handwriting" } else { &clean };
     let ab = JsFuture::from(file.array_buffer())
         .await
         .map_err(|_| "Could not read font buffer.".to_string())?;
-
-    let win = web_sys::window().ok_or_else(|| "Window unavailable.".to_string())?;
-    let font_face_ctor = js_sys::Reflect::get(&win, &JsValue::from_str("FontFace"))
-        .map_err(|_| "FontFace API unavailable.".to_string())?
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| "FontFace constructor unavailable.".to_string())?;
-    let args = js_sys::Array::of2(&JsValue::from_str(&family), &ab);
-    let face = js_sys::Reflect::construct(&font_face_ctor, &args)
-        .map_err(|_| "Invalid font file.".to_string())?;
-    let load_fn = js_sys::Reflect::get(&face, &JsValue::from_str("load"))
-        .map_err(|_| "FontFace.load unavailable.".to_string())?
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| "FontFace.load invalid.".to_string())?;
-    let promise = load_fn
-        .call0(&face)
-        .map_err(|_| "FontFace load failed.".to_string())?
-        .dyn_into::<js_sys::Promise>()
-        .map_err(|_| "FontFace load did not return Promise.".to_string())?;
-    let loaded_face = JsFuture::from(promise)
-        .await
-        .map_err(|_| "Font file could not be decoded. Use a valid .ttf or .otf font.".to_string())?;
-
-    let doc = win.document().ok_or_else(|| "Document unavailable.".to_string())?;
-    let fonts = js_sys::Reflect::get(&doc, &JsValue::from_str("fonts"))
-        .map_err(|_| "document.fonts unavailable.".to_string())?;
-    let add_fn = js_sys::Reflect::get(&fonts, &JsValue::from_str("add"))
-        .map_err(|_| "document.fonts.add unavailable.".to_string())?
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| "document.fonts.add invalid.".to_string())?;
-    let _ = add_fn.call1(&fonts, &loaded_face);
+    let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+    let family = register_font_bytes_in_browser(label, &bytes).await?;
+    save_stored_custom_font(label, &bytes);
     Ok(family)
+}
+
+// ============================================================================
+// Rich Clipboard HTML Paste (`pasteHtml.ts` 1:1 Pure-Rust Port via `DomParser`)
+// ============================================================================
+
+fn should_convert_html(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("katex")
+        || lower.contains("mathjax")
+        || lower.contains("mjx")
+        || lower.contains("<math")
+        || lower.contains("<h1")
+        || lower.contains("<h2")
+        || lower.contains("<h3")
+        || lower.contains("<h4")
+        || lower.contains("<h5")
+        || lower.contains("<h6")
+        || lower.contains("<li")
+        || lower.contains("<table")
+        || lower.contains("<pre")
+        || lower.contains("<blockquote")
+        || lower.contains("<strong")
+        || lower.contains("<b ")
+        || lower.contains("<b>")
+        || lower.contains("<em")
+        || lower.contains("<u ")
+        || lower.contains("<u>")
+}
+
+fn is_math_element(el: &web_sys::Element) -> bool {
+    let tag = el.tag_name().to_ascii_uppercase();
+    if tag == "MJX-CONTAINER" || tag == "MATH" {
+        return true;
+    }
+    let cls = el.class_name();
+    cls.split_whitespace().any(|t| {
+        matches!(
+            t,
+            "katex"
+                | "katex-display"
+                | "MathJax"
+                | "MathJax_Display"
+                | "MathJax_Preview"
+                | "math-inline"
+                | "math-display"
+        )
+    })
+}
+
+fn is_display_math(el: &web_sys::Element) -> bool {
+    let cls = el.class_name();
+    if cls.contains("katex-display") || cls.contains("MathJax_Display") || cls.contains("math-display") {
+        return true;
+    }
+    if matches!(el.get_attribute("display").as_deref(), Some("block") | Some("true")) {
+        return true;
+    }
+    el.query_selector("math[display=\"block\"]").ok().flatten().is_some()
+}
+
+fn extract_tex_annotation(el: &web_sys::Element) -> Option<String> {
+    if let Ok(Some(ann)) = el.query_selector("annotation[encoding=\"application/x-tex\"], annotation[encoding=\"TeX\"]") {
+        if let Some(txt) = ann.text_content() {
+            let tr = txt.trim();
+            if !tr.is_empty() {
+                return Some(tr.to_string());
+            }
+        }
+    }
+    if let Ok(Some(sc)) = el.query_selector("script[type^=\"math/tex\"]") {
+        if let Some(txt) = sc.text_content() {
+            let tr = txt.trim();
+            if !tr.is_empty() {
+                return Some(tr.to_string());
+            }
+        }
+    }
+    let alt = el
+        .get_attribute("data-tex")
+        .or_else(|| el.get_attribute("alttext"))
+        .or_else(|| {
+            el.query_selector("[alttext]")
+                .ok()
+                .flatten()
+                .and_then(|x| x.get_attribute("alttext"))
+        });
+    alt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn walk_paste_children(node: &web_sys::Node, latex: bool, list_depth: usize) -> String {
+    let mut out = String::new();
+    let children = node.child_nodes();
+    for i in 0..children.length() {
+        if let Some(child) = children.get(i) {
+            out.push_str(&walk_paste_node(&child, latex, list_depth));
+        }
+    }
+    out
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn walk_paste_node(node: &web_sys::Node, latex: bool, list_depth: usize) -> String {
+    let nt = node.node_type();
+    if nt == web_sys::Node::TEXT_NODE {
+        return collapse_ws(&node.text_content().unwrap_or_default());
+    }
+    if nt != web_sys::Node::ELEMENT_NODE {
+        return String::new();
+    }
+    let Ok(el) = node.clone().dyn_into::<web_sys::Element>() else {
+        return String::new();
+    };
+    let tag = el.tag_name().to_ascii_uppercase();
+    if matches!(
+        tag.as_str(),
+        "SCRIPT"
+            | "STYLE"
+            | "BUTTON"
+            | "SVG"
+            | "NOSCRIPT"
+            | "TEMPLATE"
+            | "IMG"
+            | "VIDEO"
+            | "AUDIO"
+            | "CANVAS"
+            | "IFRAME"
+            | "META"
+            | "LINK"
+            | "TITLE"
+            | "HEAD"
+    ) {
+        return String::new();
+    }
+    if el.get_attribute("aria-hidden").as_deref() == Some("true") && !is_math_element(&el) {
+        return String::new();
+    }
+
+    if is_math_element(&el) {
+        let disp = is_display_math(&el);
+        if latex {
+            if let Some(tex) = extract_tex_annotation(&el) {
+                return if disp {
+                    format!("\n\n\\[{tex}\\]\n\n")
+                } else {
+                    format!("\\({tex}\\)")
+                };
+            }
+        }
+        let target = el
+            .query_selector(".katex-mathml math, math")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| el.clone());
+        let plain = collapse_ws(&target.text_content().unwrap_or_default()).trim().to_string();
+        return if disp { format!("\n\n{plain}\n\n") } else { plain };
+    }
+
+    match tag.as_str() {
+        "BR" => "\n".to_string(),
+        "HR" => "\n\n---\n\n".to_string(),
+        "H1" | "H2" | "H3" | "H4" | "H5" | "H6" => {
+            let lvl = tag[1..].parse::<usize>().unwrap_or(1).clamp(1, 6);
+            let txt = walk_paste_children(node, latex, list_depth)
+                .replace('\n', " ")
+                .replace("**", "");
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                format!("\n\n{} {trimmed}\n\n", "#".repeat(lvl))
+            }
+        }
+        "STRONG" | "B" => {
+            let inner = walk_paste_children(node, latex, list_depth);
+            let trimmed = inner.trim();
+            if trimmed.is_empty() || trimmed.contains('\n') {
+                inner
+            } else {
+                let lead = if inner.starts_with(char::is_whitespace) { " " } else { "" };
+                let trail = if inner.ends_with(char::is_whitespace) { " " } else { "" };
+                format!("{lead}**{}**{trail}", trimmed.replace("**", ""))
+            }
+        }
+        "EM" | "I" => {
+            let inner = walk_paste_children(node, latex, list_depth);
+            let trimmed = inner.trim();
+            if trimmed.is_empty() || trimmed.contains('\n') {
+                inner
+            } else {
+                let lead = if inner.starts_with(char::is_whitespace) { " " } else { "" };
+                let trail = if inner.ends_with(char::is_whitespace) { " " } else { "" };
+                format!("{lead}*{trimmed}*{trail}")
+            }
+        }
+        "SUP" => {
+            let inner = walk_paste_children(node, latex, list_depth);
+            if latex { format!("^{{{}}}", inner.trim()) } else { inner }
+        }
+        "SUB" => {
+            let inner = walk_paste_children(node, latex, list_depth);
+            if latex { format!("_{{{}}}", inner.trim()) } else { inner }
+        }
+        "CODE" => {
+            if el.closest("pre").ok().flatten().is_some() {
+                el.text_content().unwrap_or_default()
+            } else {
+                format!("`{}`", el.text_content().unwrap_or_default().replace('`', "'"))
+            }
+        }
+        "PRE" => {
+            let target = el.query_selector("code").ok().flatten().unwrap_or(el);
+            let code = target.text_content().unwrap_or_default();
+            format!("\n\n```\n{}\n```\n\n", code.trim_end_matches('\n'))
+        }
+        "BLOCKQUOTE" => {
+            let inner = walk_paste_children(node, latex, list_depth);
+            let quoted: Vec<String> = inner
+                .trim()
+                .lines()
+                .map(|l| if l.trim().is_empty() { ">".to_string() } else { format!("> {}", l.trim()) })
+                .collect();
+            format!("\n\n{}\n\n", quoted.join("\n"))
+        }
+        "UL" | "OL" => {
+            let ordered = tag == "OL";
+            let mut num = el
+                .get_attribute("start")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1);
+            let indent = "    ".repeat(list_depth);
+            let mut lines = Vec::new();
+            let kids = el.children();
+            for i in 0..kids.length() {
+                let Some(li) = kids.item(i) else { continue };
+                if li.tag_name().to_ascii_uppercase() != "LI" {
+                    continue;
+                }
+                let marker = if ordered {
+                    let cur = num;
+                    num += 1;
+                    format!("{cur}. ")
+                } else {
+                    "- ".to_string()
+                };
+                let li_node: &web_sys::Node = li.as_ref();
+                let body = walk_paste_children(li_node, latex, list_depth + 1);
+                let mut parts = body.trim().lines();
+                let first = parts.next().unwrap_or("").trim();
+                lines.push(format!("{indent}{marker}{first}"));
+                for rest_line in parts {
+                    if !rest_line.trim().is_empty() {
+                        if rest_line.starts_with("    ") {
+                            lines.push(rest_line.to_string());
+                        } else {
+                            lines.push(format!("{indent}    {}", rest_line.trim()));
+                        }
+                    }
+                }
+            }
+            let joined = lines.join("\n");
+            if list_depth == 0 {
+                format!("\n\n{joined}\n\n")
+            } else {
+                format!("\n{joined}\n")
+            }
+        }
+        "TABLE" => {
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            if let Ok(tr_list) = el.query_selector_all("tr") {
+                for i in 0..tr_list.length() {
+                    let Some(tr_node) = tr_list.get(i) else { continue };
+                    let Ok(tr_el) = tr_node.dyn_into::<web_sys::Element>() else { continue };
+                    if tr_el.closest("table").ok().flatten().as_ref() != Some(&el) {
+                        continue;
+                    }
+                    let mut cells = Vec::new();
+                    let kids = tr_el.children();
+                    for c in 0..kids.length() {
+                        let Some(cell) = kids.item(c) else { continue };
+                        let ct = cell.tag_name().to_ascii_uppercase();
+                        if ct == "TD" || ct == "TH" {
+                            let cn: &web_sys::Node = cell.as_ref();
+                            let val = walk_paste_children(cn, latex, list_depth)
+                                .replace('\n', " ")
+                                .replace('|', "\\|")
+                                .trim()
+                                .to_string();
+                            cells.push(val);
+                        }
+                    }
+                    if !cells.is_empty() {
+                        rows.push(cells);
+                    }
+                }
+            }
+            if rows.is_empty() {
+                return String::new();
+            }
+            let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
+            let fmt_row = |r: &[String]| -> String {
+                let padded: Vec<&str> = (0..cols)
+                    .map(|idx| r.get(idx).map(|s| s.as_str()).unwrap_or(""))
+                    .collect();
+                format!("| {} |", padded.join(" | "))
+            };
+            let mut out = Vec::with_capacity(rows.len() + 1);
+            out.push(fmt_row(&rows[0]));
+            out.push(format!("|{}", " --- |".repeat(cols)));
+            for r in &rows[1..] {
+                out.push(fmt_row(r));
+            }
+            format!("\n\n{}\n\n", out.join("\n"))
+        }
+        "P" | "DIV" | "SECTION" | "ARTICLE" | "HEADER" | "FOOTER" | "MAIN" | "ASIDE"
+        | "FIGURE" | "FIGCAPTION" | "DETAILS" | "SUMMARY" | "DL" | "DT" | "DD" => {
+            let inner = walk_paste_children(node, latex, list_depth);
+            let tr = inner.trim();
+            if tr.is_empty() { String::new() } else { format!("\n\n{tr}\n\n") }
+        }
+        _ => walk_paste_children(node, latex, list_depth),
+    }
+}
+
+fn html_to_assignment_text(html: &str, latex: bool) -> String {
+    let Ok(parser) = web_sys::DomParser::new() else {
+        return String::new();
+    };
+    let Ok(parsed_doc) = parser.parse_from_string(html, web_sys::SupportedType::TextHtml) else {
+        return String::new();
+    };
+    let Some(body) = parsed_doc.body() else {
+        return String::new();
+    };
+    let body_node: &web_sys::Node = body.as_ref();
+    let raw = walk_paste_children(body_node, latex, 0);
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    let mut blank_run = 0usize;
+    for line in raw.lines() {
+        let trimmed_end = line.trim_end();
+        let norm = trimmed_end.strip_prefix(' ').unwrap_or(trimmed_end);
+        if norm.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !cleaned_lines.is_empty() {
+                cleaned_lines.push(String::new());
+            }
+        } else {
+            blank_run = 0;
+            cleaned_lines.push(norm.to_string());
+        }
+    }
+    cleaned_lines.join("\n").trim().to_string()
 }
 
 /// Pre-normalizes pasted Markdown / ChatGPT / LaTeX blocks before `hw_text::prepare`.
@@ -1660,6 +2031,7 @@ pub fn compute_page_number_placement(
     page: usize,
     text_w: f64,
     font_px: f64,
+    paper: Option<&PaperChoice>,
 ) -> PageNumberBox {
     let (pw, ph, _, _, _) = s.page_size.dimensions();
     let w = pw as f64;
@@ -1669,13 +2041,68 @@ pub fn compute_page_number_placement(
         s.page_number_position,
         PageNumberPosition::TopLeft | PageNumberPosition::TopCenter | PageNumberPosition::TopRight
     );
+    let rule_scale = w / 1240.0;
+    let rule_offset = 2.0 * rule_scale;
+    let top_limit = (l.line_height * 1.1).max(h * 0.05);
+
+    let mut base_x_opt: Option<f64> = None;
     let base_y = if is_top {
-        (font_px * 1.1).max((l.margin_top - (l.line_height * 0.95).max(font_px * 1.3)).min(l.margin_top * 0.62))
+        match paper {
+            Some(PaperChoice::Stock { id }) if id == "spiral-notebook" => {
+                let k = (w / 1240.0).max(h / 1754.0);
+                let ox = (w - 1240.0 * k) * 0.5;
+                let oy = (h - 1754.0 * k) * 0.5;
+                if s.page_number_position == PageNumberPosition::TopRight {
+                    if matches!(
+                        s.page_number_format,
+                        PageNumberFormat::Number
+                            | PageNumberFormat::Slash
+                            | PageNumberFormat::Circled
+                            | PageNumberFormat::Dash
+                    ) {
+                        base_x_opt = Some(ox + 1079.0 * k - text_w * 0.5);
+                        oy + 132.0 * k
+                    } else {
+                        (font_px * 1.1).max(l.margin_top - l.line_height)
+                    }
+                } else {
+                    oy + 146.0 * k
+                }
+            }
+            Some(PaperChoice::Template { template: 8 }) => {
+                let header_y = (top_limit * 0.6).max(l.margin_top - l.line_height * 1.35);
+                (font_px * 1.05).max(header_y - (16.0f64).max(l.line_height * 0.34))
+            }
+            Some(PaperChoice::Template { template: 1 | 2 | 5 | 9 }) => {
+                let mut top_rule = l.margin_top;
+                while top_rule - l.line_height + rule_offset >= top_limit {
+                    top_rule -= l.line_height.max(6.0);
+                }
+                if top_rule < l.margin_top - 4.0 {
+                    top_rule
+                } else {
+                    (font_px * 1.05).max((top_rule - font_px * 0.25) * 0.64)
+                }
+            }
+            _ => (font_px * 1.1).max((l.margin_top - (l.line_height * 0.95).max(font_px * 1.3)).min(l.margin_top * 0.62)),
+        }
+    } else if matches!(paper, Some(PaperChoice::Template { template: 1 | 2 | 5 | 8 | 9 })) {
+        let mut y = l.margin_top;
+        while y <= h - l.margin_bottom + 0.5 {
+            y += l.line_height.max(6.0);
+        }
+        if y + rule_offset < h - l.line_height * 0.35 {
+            y
+        } else {
+            (h - (22.0f64).max(font_px * 0.42))
+                .min((h - l.margin_bottom + font_px * 1.15).max(h - l.margin_bottom * 0.42))
+        }
     } else {
         (h - (24.0f64).max(font_px * 0.45))
             .min((h - l.margin_bottom + font_px * 1.15).max(h - l.margin_bottom * 0.45))
     };
-    let base_x = match s.page_number_position {
+
+    let base_x = base_x_opt.unwrap_or_else(|| match s.page_number_position {
         PageNumberPosition::TopLeft | PageNumberPosition::BottomLeft => (24.0f64).max(l.margin_left),
         PageNumberPosition::TopCenter | PageNumberPosition::BottomCenter => {
             (l.margin_left + (w - l.margin_right)) / 2.0 - text_w / 2.0
@@ -1683,7 +2110,7 @@ pub fn compute_page_number_placement(
         PageNumberPosition::TopRight | PageNumberPosition::BottomRight => {
             w - (42.0f64).max(l.margin_right) - text_w
         }
-    };
+    });
     let x = (base_x + s.page_number_offset_x).clamp(8.0, (w - text_w - 8.0).max(8.0));
     let y = (base_y + s.page_number_offset_y).clamp(font_px * 0.85, h - 10.0);
     PageNumberBox {
@@ -1738,6 +2165,8 @@ pub struct RenderPageParams<'a> {
     pub doc_photo: Option<&'a web_sys::HtmlImageElement>,
     pub page_images: &'a HashMap<String, web_sys::HtmlImageElement>,
     pub diagram_images: &'a HashMap<String, web_sys::HtmlImageElement>,
+    pub tinted_diagrams: Option<&'a HashMap<String, (String, web_sys::HtmlImageElement)>>,
+    pub include_diagrams: bool,
     pub page: usize,
     pub scale: f64,
     pub guides: bool,
@@ -1899,6 +2328,7 @@ pub fn render_page_to_canvas(
         }
 
         // Handwritten page numbers
+        let mut pnum_box_opt: Option<PageNumberBox> = None;
         if s.page_numbers {
             let num_scale = if s.page_number_scale > 0.1 { s.page_number_scale } else { 0.82 };
             let font_px = s.font_size * num_scale * font_a.size_adjust;
@@ -1909,7 +2339,9 @@ pub fn render_page_to_canvas(
                 .map(|m| m.width() / p.scale)
                 .unwrap_or(label.len() as f64 * font_px * 0.48)
                 .max(12.0);
-            let pbox = compute_page_number_placement(s, &p.doc.overrides, p.page, measured_w, font_px);
+            let page_paper = paper_for_page(s, &p.doc.page_papers, p.page);
+            let pbox = compute_page_number_placement(s, &p.doc.overrides, p.page, measured_w, font_px, page_paper.as_ref());
+            pnum_box_opt = Some(pbox);
             ink_ctx.set_global_alpha(s.ink_opacity.clamp(0.25, 1.0));
             let _ = ink_ctx.fill_text(&label, pbox.x * p.scale, pbox.y * p.scale);
 
@@ -1962,22 +2394,52 @@ pub fn render_page_to_canvas(
             ctx.set_global_alpha(1.0);
         }
         let _ = ctx.draw_image_with_html_canvas_element(&ink_canvas, 0.0, 0.0);
+
+        if let Some(pbox) = pnum_box_opt {
+            if p.guides || p.active_guide == Some(ActiveGuide::PageNumber) {
+                let _ = ctx.set_global_composite_operation("source-over");
+                ctx.save();
+                let pad_x = 10.0 * p.scale;
+                let pad_y = 6.0 * p.scale;
+                let bx = pbox.x * p.scale - pad_x;
+                let by = (pbox.y - pbox.h * 0.85) * p.scale - pad_y;
+                let bw = pbox.w * p.scale + pad_x * 2.0;
+                let bh = pbox.h * 1.1 * p.scale + pad_y * 2.0;
+                ctx.set_stroke_style_str("#b9541a");
+                ctx.set_fill_style_str("rgba(185, 84, 26, 0.08)");
+                ctx.set_line_width((1.6 * p.scale).max(1.2));
+                ctx.fill_rect(bx, by, bw, bh);
+                ctx.stroke_rect(bx, by, bw, bh);
+                ctx.restore();
+                let _ = ctx.set_global_composite_operation("multiply");
+            }
+        }
     }
 
-    // 3. Diagram overlays
-    for d in &p.doc.diagrams {
-        if d.page != p.page {
-            continue;
-        }
-        if let Some(img) = p.diagram_images.get(&d.id) {
-            ctx.set_global_alpha(d.opacity);
-            let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
-                img,
-                d.x * p.scale,
-                d.y * p.scale,
-                d.w * p.scale,
-                d.h * p.scale,
-            );
+    // 3. Diagram overlays (baked into canvas during export; rendered as interactive DOM in live preview)
+    if p.include_diagrams {
+        let ink_hex = s.ink_color();
+        for d in &p.doc.diagrams {
+            if d.page != p.page {
+                continue;
+            }
+            let tinted_img = if d.tint {
+                p.tinted_diagrams
+                    .and_then(|m| m.get(&format!("{}|{ink_hex}", d.id)))
+                    .map(|(_, im)| im)
+            } else {
+                None
+            };
+            if let Some(img) = tinted_img.or_else(|| p.diagram_images.get(&d.id)) {
+                ctx.set_global_alpha(d.opacity);
+                let _ = ctx.draw_image_with_html_image_element_and_dw_and_dh(
+                    img,
+                    d.x * p.scale,
+                    d.y * p.scale,
+                    d.w * p.scale,
+                    d.h * p.scale,
+                );
+            }
         }
     }
     ctx.set_global_alpha(1.0);
@@ -2163,7 +2625,43 @@ fn trigger_browser_download(bytes: &[u8], mime: &str, filename: &str) {
             }
         }
     }
-    let _ = web_sys::Url::revoke_object_url(&url);
+    revoke_blob_url_delayed(url, 4000);
+}
+
+fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() >= 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(31);
+        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(62);
+        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(166);
+        (r, g, b)
+    } else {
+        (31, 62, 166)
+    }
+}
+
+async fn tint_diagram_data_url(src: &str, hex_color: &str) -> Option<(String, web_sys::HtmlImageElement)> {
+    let img = load_html_image(src).await.ok()?;
+    let w = img.natural_width().max(1);
+    let h = img.natural_height().max(1);
+    let (canvas, ctx) = make_canvas(w, h)?;
+    ctx.draw_image_with_html_image_element(&img, 0.0, 0.0).ok()?;
+    let img_data = ctx.get_image_data(0.0, 0.0, w as f64, h as f64).ok()?;
+    let mut d = img_data.data().0;
+    let (tr, tg, tb) = parse_hex_rgb(hex_color);
+    for px in d.chunks_exact_mut(4) {
+        let lum = (px[0] as f64 * 0.299 + px[1] as f64 * 0.587 + px[2] as f64 * 0.114) / 255.0;
+        let a = (1.0 - lum).max(0.0).powf(0.75) * (px[3] as f64 / 255.0);
+        px[0] = tr;
+        px[1] = tg;
+        px[2] = tb;
+        px[3] = ((a * 1.35).min(1.0) * 255.0).round() as u8;
+    }
+    let out_data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&d), w, h).ok()?;
+    ctx.put_image_data(&out_data, 0.0, 0.0).ok()?;
+    let url = canvas.to_data_url_with_type("image/png").ok()?;
+    let tinted_img = load_html_image(&url).await.ok()?;
+    Some((url, tinted_img))
 }
 
 fn safe_filename(raw: &str) -> String {
@@ -2426,6 +2924,7 @@ pub fn AssignmentMaker() -> impl IntoView {
     let doc_photo = RwSignal::new(Option::<web_sys::HtmlImageElement>::None);
     let page_images = RwSignal::new(HashMap::<String, web_sys::HtmlImageElement>::new());
     let diagram_images = RwSignal::new(HashMap::<String, web_sys::HtmlImageElement>::new());
+    let tinted_diagrams = RwSignal::new(HashMap::<String, (String, web_sys::HtmlImageElement)>::new());
     let custom_fonts = RwSignal::new(Vec::<HandwritingFont>::new());
     let template_thumbs = RwSignal::new(HashMap::<String, String>::new());
 
@@ -2441,6 +2940,7 @@ pub fn AssignmentMaker() -> impl IntoView {
     let page_paper_dialog = RwSignal::new(Option::<usize>::None);
     let layout_dialog_page = RwSignal::new(Option::<usize>::None);
     let adjust_dialog_page = RwSignal::new(Option::<usize>::None);
+    let sample_font_slot = RwSignal::new(Option::<FontSlot>::None);
     let help_open = RwSignal::new(false);
     let rename_open = RwSignal::new(false);
     let rename_draft = RwSignal::new(String::new());
@@ -2448,6 +2948,81 @@ pub fn AssignmentMaker() -> impl IntoView {
     let export_busy = RwSignal::new(Option::<String>::None);
     let fullscreen = RwSignal::new(false);
     let font_ready_tick = RwSignal::new(0u32);
+
+    // Restore persisted custom handwriting fonts + diagram images from saved draft on mount
+    Effect::new(move |ran: Option<bool>| {
+        if ran.unwrap_or(false) {
+            return true;
+        }
+        let stored_fonts = load_stored_custom_fonts();
+        if !stored_fonts.is_empty() {
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut restored = Vec::new();
+                for sf in stored_fonts {
+                    if let Ok(bytes) = base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        sf.bytes_b64.trim(),
+                    ) {
+                        if let Ok(family) = register_font_bytes_in_browser(&sf.name, &bytes).await {
+                            restored.push(HandwritingFont {
+                                family,
+                                label: sf.name,
+                                category: FontCategory::Print,
+                                size_adjust: 1.0,
+                                scripts: None,
+                                custom: true,
+                            });
+                        }
+                    }
+                }
+                if !restored.is_empty() {
+                    custom_fonts.update(|list| {
+                        for entry in restored {
+                            list.retain(|x| x.family != entry.family);
+                            list.push(entry);
+                        }
+                    });
+                    font_ready_tick.update(|t| *t = t.wrapping_add(1));
+                }
+            });
+        }
+        let existing_diagrams = doc.get_untracked().diagrams;
+        for dg in existing_diagrams {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(img) = load_html_image(&dg.src).await {
+                    diagram_images.update(|m| {
+                        m.insert(dg.id, img);
+                    });
+                }
+            });
+        }
+        true
+    });
+
+    // Generate ink-tinted diagram variants reactively whenever `d.tint` or active ink color changes
+    Effect::new(move |_| {
+        let d = doc.get();
+        let ink_hex = d.settings.ink_color();
+        let known = tinted_diagrams.get_untracked();
+        for dg in d.diagrams {
+            if !dg.tint {
+                continue;
+            }
+            let key = format!("{}|{ink_hex}", dg.id);
+            if known.contains_key(&key) {
+                continue;
+            }
+            let src = dg.src.clone();
+            let hex = ink_hex.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Some(pair) = tint_diagram_data_url(&src, &hex).await {
+                    tinted_diagrams.update(|m| {
+                        m.insert(key, pair);
+                    });
+                }
+            });
+        }
+    });
 
     // File input refs
     let root_ref = NodeRef::<leptos::html::Div>::new();
@@ -2580,6 +3155,18 @@ pub fn AssignmentMaker() -> impl IntoView {
                 return;
             }
 
+            if matches!(ev.key().as_str(), "Delete" | "Backspace") {
+                if let Some(sel_dg) = selected_diagram.get_untracked() {
+                    ev.prevent_default();
+                    update_doc.run((
+                        Box::new(move |d| d.diagrams.retain(|x| x.id != sel_dg)),
+                        false,
+                    ));
+                    selected_diagram.set(None);
+                    return;
+                }
+            }
+
             let (_sel_pg, sel_ids) = arrange_sel.get_untracked();
             if !sel_ids.is_empty() {
                 if ev.key() == "Escape" {
@@ -2632,6 +3219,7 @@ pub fn AssignmentMaker() -> impl IntoView {
         let d_photo = doc_photo.get_untracked();
         let p_imgs = page_images.get_untracked();
         let dg_imgs = diagram_images.get_untracked();
+        let tn_imgs = tinted_diagrams.get_untracked();
 
         let total = comp.pages.max(1);
         let pages_list: Vec<usize> = if active_only {
@@ -2695,6 +3283,8 @@ pub fn AssignmentMaker() -> impl IntoView {
                     doc_photo: d_photo.as_ref(),
                     page_images: &p_imgs,
                     diagram_images: &dg_imgs,
+                    tinted_diagrams: Some(&tn_imgs),
+                    include_diagrams: true,
                     page: pg,
                     scale,
                     guides: false,
@@ -2811,6 +3401,49 @@ pub fn AssignmentMaker() -> impl IntoView {
         } else if let Some(root) = root_ref.get() {
             let _ = root.request_fullscreen();
             fullscreen.set(true);
+        }
+    };
+
+    let has_paper = Memo::new(move |_| doc.with(|d| d.settings.paper.is_some()));
+    let page_w_sig = Signal::derive(move || doc.with(|d| d.settings.page_size.dimensions().0));
+    let page_h_sig = Signal::derive(move || doc.with(|d| d.settings.page_size.dimensions().1));
+
+    let insert_at_textarea_cursor = move |snippet: String| {
+        if let Some(ta) = textarea_ref.get() {
+            let cur_text = doc.get_untracked().text;
+            let chars: Vec<char> = cur_text.chars().collect();
+            let start_u16 = ta.selection_start().ok().flatten().unwrap_or(cur_text.encode_utf16().count() as u32) as usize;
+            let end_u16 = ta.selection_end().ok().flatten().unwrap_or(start_u16 as u32) as usize;
+            // Convert UTF-16 code-unit offsets from HTMLTextAreaElement to Rust char indices
+            let u16_to_char = |target_u16: usize| -> usize {
+                let mut acc = 0usize;
+                for (ci, &ch) in chars.iter().enumerate() {
+                    if acc >= target_u16 {
+                        return ci;
+                    }
+                    acc += ch.len_utf16();
+                }
+                chars.len()
+            };
+            let c_start = u16_to_char(start_u16);
+            let c_end = u16_to_char(end_u16).max(c_start);
+            let mut next = String::with_capacity(cur_text.len() + snippet.len());
+            next.extend(&chars[..c_start]);
+            next.push_str(&snippet);
+            next.extend(&chars[c_end..]);
+            let new_caret = (start_u16 + snippet.encode_utf16().count()) as u32;
+            update_doc.run((Box::new(move |d| d.text = next), false));
+            if let Some(win) = web_sys::window() {
+                let ta_clone = ta.clone();
+                let cb = Closure::once(move || {
+                    let _ = ta_clone.focus();
+                    let _ = ta_clone.set_selection_range(new_caret, new_caret);
+                });
+                let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                cb.forget();
+            }
+        } else {
+            update_doc.run((Box::new(move |d| d.text.push_str(&snippet)), false));
         }
     };
 
@@ -3203,17 +3836,10 @@ pub fn AssignmentMaker() -> impl IntoView {
             >
                 <div class="am-stage">
                     {move || {
-                        let d = doc.get();
-                        if d.settings.paper.is_none() {
+                        if !has_paper.get() {
                             // ====================================================
                             // PaperPicker View (`PaperPicker.tsx` 1:1 `.am-picker`)
                             // ====================================================
-                            let ps_key = match d.settings.page_size {
-                                PageSizeId::A4 => "a4",
-                                PageSizeId::Letter => "letter",
-                                PageSizeId::B5 => "b5",
-                            };
-                            let thumbs = template_thumbs.get();
                             view! {
                                 <div class="am-picker">
                                     <div
@@ -3300,7 +3926,6 @@ pub fn AssignmentMaker() -> impl IntoView {
                                     </div>
                                     <div class="am-template-grid">
                                         {PAPER_TEMPLATES.into_iter().map(|t| {
-                                            let thumb_url = thumbs.get(&format!("{ps_key}|{}", t.id)).cloned();
                                             view! {
                                                 <button
                                                     type="button"
@@ -3308,9 +3933,16 @@ pub fn AssignmentMaker() -> impl IntoView {
                                                     on:click=move |_| pick_template.run(t.id)
                                                 >
                                                     <span class="am-template-thumb">
-                                                        {match thumb_url {
-                                                            Some(u) => view! { <img src=u alt="" /> }.into_any(),
-                                                            None => view! { <span class="am-thumb-loading" /> }.into_any(),
+                                                        {move || {
+                                                            let ps_key = match doc.with(|d| d.settings.page_size) {
+                                                                PageSizeId::A4 => "a4",
+                                                                PageSizeId::Letter => "letter",
+                                                                PageSizeId::B5 => "b5",
+                                                            };
+                                                            match template_thumbs.get().get(&format!("{ps_key}|{}", t.id)).cloned() {
+                                                                Some(u) => view! { <img src=u alt="" /> }.into_any(),
+                                                                None => view! { <span class="am-thumb-loading" /> }.into_any(),
+                                                            }
                                                         }}
                                                         {t.recommended.then(|| view! { <span class="am-template-badge">"Best alignment"</span> })}
                                                     </span>
@@ -3326,36 +3958,32 @@ pub fn AssignmentMaker() -> impl IntoView {
                             }.into_any()
                         } else {
                             // ====================================================
-                            // Live Multi-Page Handwriting Canvas Stage (`.am-pages`)
+                            // Persistent Multi-Page Handwriting Canvas Stage (`.am-pages`)
+                            // Decoupled from `doc.get()` so `<canvas>` NEVER unmounts on edits!
                             // ====================================================
-                            let paper_name = match &d.settings.paper {
-                                Some(PaperChoice::Photo { .. }) => "Your photo".to_string(),
-                                Some(PaperChoice::Stock { id }) => find_stock_paper(id).map(|p| p.name.to_string()).unwrap_or_else(|| "Paper photo".to_string()),
-                                Some(PaperChoice::Template { template }) => PAPER_TEMPLATES.iter().find(|t| t.id == *template).map(|t| t.name.to_string()).unwrap_or_else(|| "Template".to_string()),
-                                None => "Paper".to_string(),
-                            };
-                            let (pw, ph, size_lbl, _, _) = d.settings.page_size.dimensions();
-                            let moved_count = d.text_offsets.len();
-                            let pc = page_count.get();
-
                             view! {
                                 <div class="am-pages">
                                     <div class="am-stage-bar">
                                         <button type="button" class="am-paper-chip" on:click=move |_| paper_dialog.set(true)>
                                             <Icon kind=IconKind::FileImage size=14 />
-                                            {paper_name}
+                                            {move || doc.with(|d| match &d.settings.paper {
+                                                Some(PaperChoice::Photo { .. }) => "Your photo".to_string(),
+                                                Some(PaperChoice::Stock { id }) => find_stock_paper(id).map(|p| p.name.to_string()).unwrap_or_else(|| "Paper photo".to_string()),
+                                                Some(PaperChoice::Template { template }) => PAPER_TEMPLATES.iter().find(|t| t.id == *template).map(|t| t.name.to_string()).unwrap_or_else(|| "Template".to_string()),
+                                                None => "Paper".to_string(),
+                                            })}
                                             <span>"Change"</span>
                                         </button>
                                         <div class="am-arrange-bar">
                                             <span class="am-arrange-hint hide-sm">
                                                 <Icon kind=IconKind::Move size=13 />
                                                 {move || match arrange_mode.get() {
-                                                    ArrangeMode::Line => "Click lines & use arrow keys to nudge",
-                                                    ArrangeMode::Word => "Click words & use arrow keys to nudge",
-                                                    ArrangeMode::Page => "Click page text & use arrow keys to nudge",
+                                                    ArrangeMode::Line => view! { <>"Drag lines · "<kbd>"Shift"</kbd>"+click to group"</> }.into_any(),
+                                                    ArrangeMode::Word => view! { <>"Drag words · "<kbd>"Shift"</kbd>"+click to group"</> }.into_any(),
+                                                    ArrangeMode::Page => view! { <>"Drag the page text"</> }.into_any(),
                                                 }}
                                             </span>
-                                            {(moved_count > 0).then(|| view! {
+                                            {move || (doc.with(|d| !d.text_offsets.is_empty())).then(|| view! {
                                                 <button
                                                     type="button"
                                                     class="am-arrange-reset"
@@ -3369,51 +3997,60 @@ pub fn AssignmentMaker() -> impl IntoView {
                                                 </button>
                                             })}
                                             <span class="am-status" aria-live="polite">
-                                                {format!("{pc} {} · {size_lbl}", if pc == 1 { "page" } else { "pages" })}
+                                                {move || {
+                                                    let pc = page_count.get();
+                                                    let (_, _, size_lbl, _, _) = doc.with(|d| d.settings.page_size.dimensions());
+                                                    format!("{pc} {} · {size_lbl}", if pc == 1 { "page" } else { "pages" })
+                                                }}
                                             </span>
                                         </div>
                                     </div>
 
-                                    {d.text.trim().is_empty().then(|| view! {
+                                    {move || doc.with(|d| d.text.trim().is_empty()).then(|| view! {
                                         <p class="am-empty-hint">"Start typing in the panel to see your handwriting appear."</p>
                                     })}
 
-                                    {(0..pc).map(|pg_idx| {
-                                        view! {
-                                            <HandwritingPageArticle
-                                                page_index=pg_idx
-                                                page_count=pc
-                                                page_w=pw
-                                                page_h=ph
-                                                doc=doc
-                                                composed=composed
-                                                font_ready_tick=font_ready_tick
-                                                custom_fonts=custom_fonts
-                                                doc_photo=doc_photo
-                                                page_images=page_images
-                                                diagram_images=diagram_images
-                                                active_page=active_page
-                                                active_guide=active_guide
-                                                arrange_mode=arrange_mode
-                                                arrange_sel=arrange_sel
-                                                selected_diagram=selected_diagram
-                                                on_customize=Callback::new(move |_| layout_dialog_page.set(Some(pg_idx)))
-                                                on_adjust=Callback::new(move |_| {
-                                                    active_page.set(pg_idx);
-                                                    adjust_dialog_page.set(Some(pg_idx));
-                                                })
-                                                on_change_paper=Callback::new(move |_| {
-                                                    active_page.set(pg_idx);
-                                                    page_paper_dialog.set(Some(pg_idx));
-                                                })
-                                                on_download_jpg=Callback::new(move |_| {
-                                                    active_page.set(pg_idx);
-                                                    run_export.run((ExportFormat::Jpg, true));
-                                                })
-                                                update_doc=update_doc
-                                            />
+                                    <For
+                                        each=move || 0..page_count.get()
+                                        key=|idx| *idx
+                                        children=move |pg_idx| {
+                                            view! {
+                                                <HandwritingPageArticle
+                                                    page_index=pg_idx
+                                                    page_count=page_count
+                                                    page_w=page_w_sig
+                                                    page_h=page_h_sig
+                                                    doc=doc
+                                                    composed=composed
+                                                    font_ready_tick=font_ready_tick
+                                                    custom_fonts=custom_fonts
+                                                    doc_photo=doc_photo
+                                                    page_images=page_images
+                                                    diagram_images=diagram_images
+                                                    tinted_diagrams=tinted_diagrams
+                                                    active_page=active_page
+                                                    active_guide=active_guide
+                                                    arrange_mode=arrange_mode
+                                                    arrange_sel=arrange_sel
+                                                    selected_diagram=selected_diagram
+                                                    on_customize=Callback::new(move |_| layout_dialog_page.set(Some(pg_idx)))
+                                                    on_adjust=Callback::new(move |_| {
+                                                        active_page.set(pg_idx);
+                                                        adjust_dialog_page.set(Some(pg_idx));
+                                                    })
+                                                    on_change_paper=Callback::new(move |_| {
+                                                        active_page.set(pg_idx);
+                                                        page_paper_dialog.set(Some(pg_idx));
+                                                    })
+                                                    on_download_jpg=Callback::new(move |_| {
+                                                        active_page.set(pg_idx);
+                                                        run_export.run((ExportFormat::Jpg, true));
+                                                    })
+                                                    update_doc=update_doc
+                                                />
+                                            }
                                         }
-                                    }).collect_view()}
+                                    />
                                 </div>
                             }.into_any()
                         }
@@ -3437,6 +4074,24 @@ pub fn AssignmentMaker() -> impl IntoView {
                                 let val = event_target_value(&ev);
                                 update_doc.run((Box::new(move |d| d.text = val), true));
                             }
+                            on:paste=move |ev: web_sys::Event| {
+                                let Some(ev) = ev.dyn_ref::<web_sys::ClipboardEvent>() else { return };
+                                let s = doc.get_untracked().settings;
+                                if !s.markdown && !s.latex {
+                                    return;
+                                }
+                                let Some(dt) = ev.clipboard_data() else { return };
+                                let Ok(html) = dt.get_data("text/html") else { return };
+                                if html.is_empty() || !should_convert_html(&html) {
+                                    return;
+                                }
+                                let converted = html_to_assignment_text(&html, s.latex);
+                                if converted.is_empty() {
+                                    return;
+                                }
+                                ev.prevent_default();
+                                insert_at_textarea_cursor(converted);
+                            }
                         />
                         <div class="am-text-stats" aria-live="polite">
                             <span>
@@ -3459,7 +4114,7 @@ pub fn AssignmentMaker() -> impl IntoView {
                                 type="button"
                                 class="btn quiet btn-sm"
                                 on:click=move |_| {
-                                    update_doc.run((Box::new(|d| d.text.push_str("\n\\newpage\n")), false));
+                                    insert_at_textarea_cursor("\n\\newpage\n".to_string());
                                 }
                             >
                                 <Icon kind=IconKind::SeparatorHorizontal size=14 />
@@ -3791,7 +4446,13 @@ pub fn AssignmentMaker() -> impl IntoView {
                                                     />
                                                 </div>
                                                 <div class="am-seg" role="radiogroup" aria-label="Font category">
-                                                    {[("all", "All"), ("cursive", "Cursive"), ("print", "Print"), ("world", "World")]
+                                                    {{
+                                                        let mut tabs = vec![("all", "All"), ("cursive", "Cursive"), ("print", "Print"), ("world", "World")];
+                                                        if !cf.is_empty() {
+                                                            tabs.push(("custom", "Mine"));
+                                                        }
+                                                        tabs
+                                                    }
                                                         .into_iter()
                                                         .map(|(k, lbl)| {
                                                             let active = font_filter.get() == k;
@@ -3858,23 +4519,57 @@ pub fn AssignmentMaker() -> impl IntoView {
                                 }
                             };
 
+                            let render_sources = move |slot: FontSlot, compact: bool| {
+                                let btns = view! {
+                                    <>
+                                        <button
+                                            type="button"
+                                            class="btn secondary btn-sm am-full"
+                                            on:click=move |_| {
+                                                font_upload_slot.set(slot);
+                                                if let Some(inp) = font_input_ref.get() {
+                                                    inp.click();
+                                                }
+                                            }
+                                        >
+                                            <Icon kind=IconKind::Upload size=14 />
+                                            {if compact { "Upload font" } else { "Upload your handwriting (.ttf / .otf)" }}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="btn secondary btn-sm am-full"
+                                            on:click=move |_| sample_font_slot.set(Some(slot))
+                                        >
+                                            <Icon kind=IconKind::WandSparkles size=14 />
+                                            {if compact { "From sample" } else { "Make a font from a handwriting sample" }}
+                                        </button>
+                                    </>
+                                };
+                                if compact {
+                                    view! { <div class="am-font-sources" style="margin-top: 8px;">{btns}</div> }.into_any()
+                                } else {
+                                    view! { <div style="display:grid;gap:6px;margin-top:8px;">{btns}</div> }.into_any()
+                                }
+                            };
+
                             view! {
                                 <div>
-                                    {render_slot(FontSlot::A, font_a)}
-                                    <button
-                                        type="button"
-                                        class="btn secondary btn-sm am-full"
-                                        style="margin-top: 8px;"
-                                        on:click=move |_| {
-                                            font_upload_slot.set(FontSlot::A);
-                                            if let Some(inp) = font_input_ref.get() {
-                                                inp.click();
-                                            }
-                                        }
-                                    >
-                                        <Icon kind=IconKind::Upload size=14 />
-                                        "Upload your handwriting (.ttf / .otf)"
-                                    </button>
+                                    {if s.combine_fonts {
+                                        view! {
+                                            <div class="am-font-slot">
+                                                <span class="am-font-slot-title">"First font"</span>
+                                                {render_slot(FontSlot::A, font_a)}
+                                                {render_sources(FontSlot::A, true)}
+                                            </div>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <>
+                                                {render_slot(FontSlot::A, font_a)}
+                                                {render_sources(FontSlot::A, false)}
+                                            </>
+                                        }.into_any()
+                                    }}
                                     <AmToggle
                                         checked=Signal::derive(move || doc.get().settings.combine_fonts)
                                         on_change=Callback::new(move |v| update_doc.run((Box::new(move |d| d.settings.combine_fonts = v), false)))
@@ -3885,8 +4580,9 @@ pub fn AssignmentMaker() -> impl IntoView {
                                         <div class="am-font-slot" style="margin-top: 8px;">
                                             <span class="am-font-slot-title">"Second font"</span>
                                             {render_slot(FontSlot::B, font_b)}
+                                            {render_sources(FontSlot::B, true)}
                                             <AmSlider
-                                                label="Second font mix"
+                                                label="Second font share"
                                                 value=Signal::derive(move || doc.get().settings.font_mix * 100.0)
                                                 min=5.0
                                                 max=95.0
@@ -4473,7 +5169,25 @@ pub fn AssignmentMaker() -> impl IntoView {
                         />
                         {move || doc.get().settings.page_numbers.then(|| view! {
                             <div class="am-pnum-card">
-                                <p class="am-label">"Position & format"</p>
+                                <div class="am-pnum-head">
+                                    <p class="am-label">"Position & format"</p>
+                                    {move || {
+                                        let s = doc.get().settings;
+                                        (s.page_number_offset_x.abs() > 0.5 || s.page_number_offset_y.abs() > 0.5).then(|| view! {
+                                            <button
+                                                type="button"
+                                                class="am-pnum-reset"
+                                                on:click=move |_| update_doc.run((Box::new(|d| {
+                                                    d.settings.page_number_offset_x = 0.0;
+                                                    d.settings.page_number_offset_y = 0.0;
+                                                }), false))
+                                            >
+                                                <Icon kind=IconKind::RotateCcw size=11 />
+                                                "Reset offset"
+                                            </button>
+                                        })
+                                    }}
+                                </div>
                                 <div class="am-chip-row">
                                     {[
                                         (PageNumberPosition::TopLeft, "Top L"),
@@ -5189,11 +5903,59 @@ pub fn AssignmentMaker() -> impl IntoView {
                     <div class="am-dialog-body" style="display: grid; gap: 10px;">
                         <p>"• Paste Markdown, ChatGPT responses, or LaTeX math ($x^2$, \\frac{a}{b}, \\sqrt{x}) directly into the text box."</p>
                         <p>"• Insert \\newpage anywhere to start a fresh handwritten sheet."</p>
-                        <p>"• Select lines, words, or whole-page text on the canvas and nudge with Arrow keys (hold Shift for 10px steps)."</p>
+                        <p>"• Drag lines, words, whole-page text, diagrams, or page numbers directly on the page (Shift+click to group; Arrow keys to nudge)."</p>
                         <p>"• Undo with Ctrl/Cmd+Z and Redo with Ctrl/Cmd+Y."</p>
                         <p>"• Export high-DPI multi-page PDF, Word (.docx), lossless PNG, JPG, or a ZIP archive — 100% locally in Rust WebAssembly."</p>
                     </div>
                 </Modal>
+            })}
+
+            {move || sample_font_slot.get().map(|slot| view! {
+                <SampleFontDialog
+                    on_close=Callback::new(move |_| sample_font_slot.set(None))
+                    on_create=Callback::new(move |(name, bytes): (String, Vec<u8>)| {
+                        wasm_bindgen_futures::spawn_local(async move {
+                            match register_font_bytes_in_browser(&name, &bytes).await {
+                                Ok(family) => {
+                                    save_stored_custom_font(&name, &bytes);
+                                    let entry = HandwritingFont {
+                                        family: family.clone(),
+                                        label: name.clone(),
+                                        category: FontCategory::Print,
+                                        size_adjust: 1.0,
+                                        scripts: None,
+                                        custom: true,
+                                    };
+                                    custom_fonts.update(|list| {
+                                        list.retain(|x| x.family != entry.family);
+                                        list.insert(0, entry);
+                                    });
+                                    update_doc.run((
+                                        Box::new(move |d| {
+                                            if slot == FontSlot::B {
+                                                d.settings.font_family_b = family;
+                                            } else {
+                                                d.settings.font_family = family;
+                                            }
+                                        }),
+                                        false,
+                                    ));
+                                    font_ready_tick.update(|t| *t = t.wrapping_add(1));
+                                    sample_font_slot.set(None);
+                                    toast.show(
+                                        if slot == FontSlot::B {
+                                            format!("“{name}” is now the second font.")
+                                        } else {
+                                            format!("“{name}” was added to your fonts.")
+                                        },
+                                        ToastKind::Success,
+                                    );
+                                }
+                                Err(e) => toast.show(e, ToastKind::Error),
+                            }
+                        });
+                    })
+                />
             })}
 
             {move || confirm_reset.get().then(|| view! {
@@ -5230,9 +5992,9 @@ pub fn AssignmentMaker() -> impl IntoView {
 #[component]
 fn HandwritingPageArticle(
     page_index: usize,
-    page_count: usize,
-    page_w: u32,
-    page_h: u32,
+    page_count: Signal<usize>,
+    page_w: Signal<u32>,
+    page_h: Signal<u32>,
     doc: RwSignal<AssignmentDoc>,
     composed: Memo<ComposedLayout>,
     font_ready_tick: RwSignal<u32>,
@@ -5240,6 +6002,7 @@ fn HandwritingPageArticle(
     doc_photo: RwSignal<Option<web_sys::HtmlImageElement>>,
     page_images: RwSignal<HashMap<String, web_sys::HtmlImageElement>>,
     diagram_images: RwSignal<HashMap<String, web_sys::HtmlImageElement>>,
+    tinted_diagrams: RwSignal<HashMap<String, (String, web_sys::HtmlImageElement)>>,
     active_page: RwSignal<usize>,
     active_guide: RwSignal<Option<ActiveGuide>>,
     arrange_mode: RwSignal<ArrangeMode>,
@@ -5252,6 +6015,7 @@ fn HandwritingPageArticle(
     update_doc: Callback<(Box<dyn FnOnce(&mut AssignmentDoc)>, bool)>,
 ) -> impl IntoView {
     let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let frame_ref = NodeRef::<leptos::html::Div>::new();
 
     // Repaint canvas reactively whenever document, layout, fonts, loaded images, or active guide changes
     Effect::new(move |_| {
@@ -5272,6 +6036,8 @@ fn HandwritingPageArticle(
             doc_photo: d_photo.as_ref(),
             page_images: &p_imgs,
             diagram_images: &dg_imgs,
+            tinted_diagrams: None,
+            include_diagrams: false,
             page: page_index,
             scale: 1.0,
             guides: d.settings.show_guides,
@@ -5283,6 +6049,350 @@ fn HandwritingPageArticle(
 
     let pct = move |v: f64, total: u32| -> f64 { (v / (total.max(1) as f64)) * 100.0 };
 
+    let start_page_number_drag = move |ev: web_sys::PointerEvent| {
+        if ev.button() != 0 {
+            return;
+        }
+        ev.prevent_default();
+        ev.stop_propagation();
+        let Some(frame) = frame_ref.get_untracked() else { return };
+        let rect = frame.get_bounding_client_rect();
+        if rect.width() <= 1.0 {
+            return;
+        }
+        let k = (page_w.get_untracked() as f64) / rect.width();
+        let start_x = ev.client_x() as f64;
+        let start_y = ev.client_y() as f64;
+        let (base_ox, base_oy) = doc.with_untracked(|d| {
+            (d.settings.page_number_offset_x, d.settings.page_number_offset_y)
+        });
+        let pointer_id = ev.pointer_id();
+        active_guide.set(Some(ActiveGuide::PageNumber));
+
+        let Some(win) = web_sys::window() else { return };
+        let win_up = win.clone();
+
+        type ListenerSlot = std::rc::Rc<std::cell::RefCell<Option<(Closure<dyn FnMut(web_sys::PointerEvent)>, Closure<dyn FnMut(web_sys::PointerEvent)>)>>>;
+        let slot: ListenerSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_up = slot.clone();
+
+        let move_cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |mv: web_sys::PointerEvent| {
+            if mv.pointer_id() != pointer_id {
+                return;
+            }
+            let dx = ((mv.client_x() as f64 - start_x) * k).round();
+            let dy = ((mv.client_y() as f64 - start_y) * k).round();
+            let nx = (base_ox + dx).clamp(-600.0, 600.0);
+            let ny = (base_oy + dy).clamp(-600.0, 600.0);
+            update_doc.run((
+                Box::new(move |d| {
+                    d.settings.page_number_offset_x = nx;
+                    d.settings.page_number_offset_y = ny;
+                }),
+                true,
+            ));
+        });
+
+        let up_cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |uev: web_sys::PointerEvent| {
+            if uev.pointer_id() != pointer_id {
+                return;
+            }
+            active_guide.set(None);
+            if let Some((m_cb, u_cb)) = slot_up.borrow_mut().take() {
+                let _ = win_up.remove_event_listener_with_callback("pointermove", m_cb.as_ref().unchecked_ref());
+                let _ = win_up.remove_event_listener_with_callback("pointerup", u_cb.as_ref().unchecked_ref());
+                let _ = win_up.remove_event_listener_with_callback("pointercancel", u_cb.as_ref().unchecked_ref());
+            }
+        });
+
+        let _ = win.add_event_listener_with_callback("pointermove", move_cb.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback("pointerup", up_cb.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback("pointercancel", up_cb.as_ref().unchecked_ref());
+        *slot.borrow_mut() = Some((move_cb, up_cb));
+    };
+
+    let start_diagram_gesture = move |ev: web_sys::PointerEvent, dg_id: String, resize: bool| {
+        if ev.button() != 0 {
+            return;
+        }
+        ev.prevent_default();
+        ev.stop_propagation();
+        selected_diagram.set(Some(dg_id.clone()));
+        let Some(frame) = frame_ref.get_untracked() else { return };
+        let rect = frame.get_bounding_client_rect();
+        if rect.width() <= 1.0 {
+            return;
+        }
+        let pw = page_w.get_untracked() as f64;
+        let ph = page_h.get_untracked() as f64;
+        let k = pw / rect.width();
+        let Some((start_dx, start_dy, start_w, start_h)) = doc.with_untracked(|d| {
+            d.diagrams
+                .iter()
+                .find(|x| x.id == dg_id)
+                .map(|x| (x.x, x.y, x.w, x.h))
+        }) else {
+            return;
+        };
+        let ratio = (start_h / start_w.max(1.0)).max(0.05);
+        let start_x = ev.client_x() as f64;
+        let start_y = ev.client_y() as f64;
+        let pointer_id = ev.pointer_id();
+
+        let Some(win) = web_sys::window() else { return };
+        let win_up = win.clone();
+
+        type ListenerSlot = std::rc::Rc<std::cell::RefCell<Option<(Closure<dyn FnMut(web_sys::PointerEvent)>, Closure<dyn FnMut(web_sys::PointerEvent)>)>>>;
+        let slot: ListenerSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_up = slot.clone();
+
+        let move_cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |mv: web_sys::PointerEvent| {
+            if mv.pointer_id() != pointer_id {
+                return;
+            }
+            let mx = (mv.client_x() as f64 - start_x) * k;
+            let my = (mv.client_y() as f64 - start_y) * k;
+            let target_id = dg_id.clone();
+            if resize {
+                let nw = (start_w + mx).max(60.0).min(pw);
+                let nh = nw * ratio;
+                update_doc.run((
+                    Box::new(move |d| {
+                        if let Some(item) = d.diagrams.iter_mut().find(|x| x.id == target_id) {
+                            item.w = nw;
+                            item.h = nh;
+                        }
+                    }),
+                    true,
+                ));
+            } else {
+                let nx = (start_dx + mx).clamp(20.0 - start_w, pw - 20.0);
+                let ny = (start_dy + my).clamp(20.0 - start_h, ph - 20.0);
+                update_doc.run((
+                    Box::new(move |d| {
+                        if let Some(item) = d.diagrams.iter_mut().find(|x| x.id == target_id) {
+                            item.x = nx;
+                            item.y = ny;
+                        }
+                    }),
+                    true,
+                ));
+            }
+        });
+
+        let up_cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |uev: web_sys::PointerEvent| {
+            if uev.pointer_id() != pointer_id {
+                return;
+            }
+            if let Some((m_cb, u_cb)) = slot_up.borrow_mut().take() {
+                let _ = win_up.remove_event_listener_with_callback("pointermove", m_cb.as_ref().unchecked_ref());
+                let _ = win_up.remove_event_listener_with_callback("pointerup", u_cb.as_ref().unchecked_ref());
+                let _ = win_up.remove_event_listener_with_callback("pointercancel", u_cb.as_ref().unchecked_ref());
+            }
+        });
+
+        let _ = win.add_event_listener_with_callback("pointermove", move_cb.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback("pointerup", up_cb.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback("pointercancel", up_cb.as_ref().unchecked_ref());
+        *slot.borrow_mut() = Some((move_cb, up_cb));
+    };
+
+    let start_arrange_drag = move |ev: web_sys::PointerEvent, blk_id: String| {
+        if ev.button() != 0 {
+            return;
+        }
+        ev.stop_propagation();
+        let additive = ev.shift_key() || ev.meta_key() || ev.ctrl_key();
+        let (cur_pg, cur_ids) = arrange_sel.get_untracked();
+        let cur_on_page = if cur_pg == page_index { cur_ids } else { Vec::new() };
+        let was_selected = cur_on_page.contains(&blk_id);
+
+        let ids: Vec<String> = if additive {
+            let next: Vec<String> = if was_selected {
+                cur_on_page.into_iter().filter(|x| x != &blk_id).collect()
+            } else {
+                let mut v = cur_on_page;
+                v.push(blk_id.clone());
+                v
+            };
+            arrange_sel.set((page_index, next.clone()));
+            if was_selected {
+                return;
+            }
+            next
+        } else if was_selected {
+            cur_on_page
+        } else {
+            let next = vec![blk_id.clone()];
+            arrange_sel.set((page_index, next.clone()));
+            next
+        };
+
+        if ev.pointer_type() == "touch" && !was_selected {
+            return;
+        }
+
+        let Some(frame) = frame_ref.get_untracked() else { return };
+        let rect = frame.get_bounding_client_rect();
+        if rect.width() <= 1.0 {
+            return;
+        }
+        let pw = page_w.get_untracked() as f64;
+        let ph = page_h.get_untracked() as f64;
+
+        let mode = arrange_mode.get_untracked();
+        let list: Vec<TextBlock> = composed.with_untracked(|c| {
+            c.blocks
+                .get(page_index)
+                .map(|pb| match mode {
+                    ArrangeMode::Page => pb.page.iter().cloned().collect(),
+                    ArrangeMode::Line => pb.lines.clone(),
+                    ArrangeMode::Word => pb.words.clone(),
+                })
+                .unwrap_or_default()
+        });
+
+        let mut b_left = f64::INFINITY;
+        let mut b_top = f64::INFINITY;
+        let mut b_right = f64::NEG_INFINITY;
+        let mut b_bottom = f64::NEG_INFINITY;
+        for blk in &list {
+            if ids.contains(&blk.id) {
+                b_left = b_left.min(blk.x0);
+                b_top = b_top.min(blk.y0);
+                b_right = b_right.max(blk.x1);
+                b_bottom = b_bottom.max(blk.y1);
+            }
+        }
+        if !b_left.is_finite() {
+            return;
+        }
+
+        ev.prevent_default();
+
+        let (base_offsets, m_left, m_top, m_right, m_bottom, line_step, look_opt) = doc.with_untracked(|d| {
+            let l = layout_for_page(&d.settings, &d.overrides, page_index);
+            let snap = d
+                .page_snap_to_lines
+                .get(&page_index)
+                .copied()
+                .or(l.snap_to_lines)
+                .unwrap_or(d.settings.snap_to_lines);
+            let step = if snap { Some(l.line_height.max(6.0)) } else { None };
+            let lk = compute_page_look(
+                d.settings.variation,
+                d.settings.variation_seed,
+                d.page_variation.get(&page_index).copied(),
+                page_index,
+                pw,
+                ph,
+            );
+            (
+                d.text_offsets.clone(),
+                l.margin_left,
+                l.margin_top,
+                pw - l.margin_right,
+                ph - l.margin_bottom,
+                step,
+                lk,
+            )
+        });
+
+        let k = pw / rect.width();
+        let (cos_inv, sin_inv, inv_zoom) = if let Some(lk) = look_opt {
+            let rad = -lk.angle.to_radians();
+            (rad.cos(), rad.sin(), 1.0 / lk.zoom.max(0.5))
+        } else {
+            (1.0, 0.0, 1.0)
+        };
+
+        let start_x = ev.client_x() as f64;
+        let start_y = ev.client_y() as f64;
+        let pointer_id = ev.pointer_id();
+        let mut moved = false;
+        let mut prev_qx = 0i64;
+        let mut prev_qy = 0i64;
+
+        let Some(win) = web_sys::window() else { return };
+        if let Some(body) = win.document().and_then(|d| d.body()) {
+            let _ = body.class_list().add_1("am-arranging");
+        }
+        let win_up = win.clone();
+
+        type ListenerSlot = std::rc::Rc<std::cell::RefCell<Option<(Closure<dyn FnMut(web_sys::PointerEvent)>, Closure<dyn FnMut(web_sys::PointerEvent)>)>>>;
+        let slot: ListenerSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_up = slot.clone();
+
+        let move_cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |mv: web_sys::PointerEvent| {
+            if mv.pointer_id() != pointer_id {
+                return;
+            }
+            let sx = (mv.client_x() as f64 - start_x) * inv_zoom;
+            let sy = (mv.client_y() as f64 - start_y) * inv_zoom;
+            let rx = (sx * cos_inv - sy * sin_inv) * k;
+            let ry = (sx * sin_inv + sy * cos_inv) * k;
+            if !moved && rx.hypot(ry) < 3.0 * k {
+                return;
+            }
+            moved = true;
+
+            let min_x = (m_left - b_left).min(0.0);
+            let max_x = (m_right - b_right).max(0.0);
+            let min_y = (m_top - b_top).min(0.0);
+            let max_y = (m_bottom - b_bottom).max(0.0);
+            let dx = rx.clamp(min_x, max_x);
+            let dy = if let Some(step) = line_step {
+                let first_step = (min_y / step).ceil();
+                let last_step = (max_y / step).floor();
+                let steps = (ry / step).round().clamp(first_step, last_step.max(first_step));
+                steps * step
+            } else {
+                ry.clamp(min_y, max_y)
+            };
+
+            let qx = (dx * 10.0).round() as i64;
+            let qy = (dy * 10.0).round() as i64;
+            if qx == prev_qx && qy == prev_qy {
+                return;
+            }
+            prev_qx = qx;
+            prev_qy = qy;
+
+            let ids_apply = ids.clone();
+            let base_apply = base_offsets.clone();
+            update_doc.run((
+                Box::new(move |d| {
+                    for id in &ids_apply {
+                        let o = base_apply.get(id).copied().unwrap_or_default();
+                        let nx = ((o.x + dx) * 10.0).round() / 10.0;
+                        let ny = ((o.y + dy) * 10.0).round() / 10.0;
+                        d.text_offsets.insert(id.clone(), TextOffset { x: nx, y: ny });
+                    }
+                }),
+                true,
+            ));
+        });
+
+        let up_cb = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |uev: web_sys::PointerEvent| {
+            if uev.pointer_id() != pointer_id {
+                return;
+            }
+            if let Some(body) = win_up.document().and_then(|d| d.body()) {
+                let _ = body.class_list().remove_1("am-arranging");
+            }
+            if let Some((m_cb, u_cb)) = slot_up.borrow_mut().take() {
+                let _ = win_up.remove_event_listener_with_callback("pointermove", m_cb.as_ref().unchecked_ref());
+                let _ = win_up.remove_event_listener_with_callback("pointerup", u_cb.as_ref().unchecked_ref());
+                let _ = win_up.remove_event_listener_with_callback("pointercancel", u_cb.as_ref().unchecked_ref());
+            }
+        });
+
+        let _ = win.add_event_listener_with_callback("pointermove", move_cb.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback("pointerup", up_cb.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback("pointercancel", up_cb.as_ref().unchecked_ref());
+        *slot.borrow_mut() = Some((move_cb, up_cb));
+    };
+
     view! {
         <article
             class=move || if active_page.get() == page_index { "am-page active" } else { "am-page" }
@@ -5292,20 +6402,60 @@ fn HandwritingPageArticle(
             <div class="am-page-bar">
                 <span class="am-page-num">
                     {format!("Page {}", page_index + 1)}
-                    <small>{format!(" / {page_count}")}</small>
-                    {move || doc.get().overrides.contains_key(&page_index).then(|| view! {
-                        <span class="am-chip">"Custom layout"</span>
-                    })}
-                    {move || doc.get().page_adjust.get(&page_index).map(|a| !a.is_neutral()).unwrap_or(false).then(|| view! {
-                        <span class="am-chip">"Adjusted"</span>
-                    })}
+                    <small>{move || format!(" / {}", page_count.get())}</small>
+                    {move || {
+                        doc.with(|d| {
+                            d.page_papers.get(&page_index).map(|pp| {
+                                let lbl = match pp {
+                                    PaperChoice::Template { template } => PAPER_TEMPLATES
+                                        .iter()
+                                        .find(|t| t.id == *template)
+                                        .map(|t| t.name.to_string())
+                                        .unwrap_or_else(|| "Custom paper".to_string()),
+                                    PaperChoice::Stock { id } => find_stock_paper(id)
+                                        .map(|s| s.name.to_string())
+                                        .unwrap_or_else(|| "Custom paper".to_string()),
+                                    PaperChoice::Photo { .. } => "Custom photo".to_string(),
+                                };
+                                view! { <span class="am-chip">{lbl}</span> }
+                            })
+                        })
+                    }}
+                    {move || {
+                        doc.with(|d| {
+                            (d.overrides.contains_key(&page_index) && !d.page_papers.contains_key(&page_index))
+                                .then(|| view! { <span class="am-chip">"Custom layout"</span> })
+                        })
+                    }}
+                    {move || {
+                        doc.with(|d| {
+                            d.page_adjust
+                                .get(&page_index)
+                                .map(|a| !a.is_neutral())
+                                .unwrap_or(false)
+                                .then(|| view! { <span class="am-chip">"Adjusted"</span> })
+                        })
+                    }}
+                    {move || {
+                        doc.with(|d| {
+                            d.page_variation.get(&page_index).and_then(|pv| {
+                                if pv.off {
+                                    Some(view! { <span class="am-chip">"Flat look"</span> })
+                                } else if pv.seed.is_some() {
+                                    Some(view! { <span class="am-chip">"Locked look"</span> })
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    }}
                 </span>
                 <div class="am-page-actions">
                     <button
                         type="button"
-                        class=move || if doc.get().page_adjust.contains_key(&page_index) { "icon-button active" } else { "icon-button" }
+                        class=move || if doc.with(|d| d.page_adjust.get(&page_index).map(|a| !a.is_neutral()).unwrap_or(false)) { "icon-button active" } else { "icon-button" }
                         title="Adjust this page's image"
-                        aria-label=format!("Adjust image of page {}", page_index + 1)
+                        aria-label=format!("Adjust brightness, contrast, saturation and sharpness of page {}", page_index + 1)
                         on:click=move |_| on_adjust.run(())
                     >
                         <Icon kind=IconKind::Sun size=15 />
@@ -5341,10 +6491,22 @@ fn HandwritingPageArticle(
             </div>
 
             <div
+                node_ref=frame_ref
                 class="am-page-frame"
-                style=format!("aspect-ratio: {page_w} / {page_h};")
-                on:pointerdown=move |ev| {
-                    if ev.target() == ev.current_target() {
+                style=move || format!("aspect-ratio: {} / {};", page_w.get(), page_h.get())
+                on:pointerdown=move |ev: web_sys::PointerEvent| {
+                    let clear = ev
+                        .target()
+                        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                        .map(|el| {
+                            let tag = el.tag_name();
+                            tag == "CANVAS"
+                                || el.class_list().contains("am-page-frame")
+                                || el.class_list().contains("am-page-look")
+                                || el.class_list().contains("am-arrange-layer")
+                        })
+                        .unwrap_or(false);
+                    if clear {
                         selected_diagram.set(None);
                         if !ev.shift_key() {
                             arrange_sel.update(|s| s.1.clear());
@@ -5355,15 +6517,18 @@ fn HandwritingPageArticle(
                 <div
                     class="am-page-look"
                     style=move || {
-                        let d = doc.get();
-                        let lk = compute_page_look(
-                            d.settings.variation,
-                            d.settings.variation_seed,
-                            d.page_variation.get(&page_index).copied(),
-                            page_index,
-                            page_w as f64,
-                            page_h as f64,
-                        );
+                        let pw = page_w.get() as f64;
+                        let ph = page_h.get() as f64;
+                        let lk = doc.with(|d| {
+                            compute_page_look(
+                                d.settings.variation,
+                                d.settings.variation_seed,
+                                d.page_variation.get(&page_index).copied(),
+                                page_index,
+                                pw,
+                                ph,
+                            )
+                        });
                         let tr = look_transform_css(lk);
                         if tr.is_empty() { String::new() } else { format!("transform: {tr};") }
                     }
@@ -5373,54 +6538,47 @@ fn HandwritingPageArticle(
                             node_ref=canvas_ref
                             class="am-page-canvas"
                             role="img"
-                            aria-label=format!("Handwritten page {} of {page_count}", page_index + 1)
+                            aria-label=move || format!("Handwritten page {} of {}", page_index + 1, page_count.get())
                         />
                     </div>
 
-                    // Selectable Text Arrange Blocks (`TextArrangeLayer.tsx`)
+                    // Selectable & Draggable Text Arrange Blocks (`TextArrangeLayer.tsx`)
                     <div class="am-arrange-layer">
                         {move || {
                             let mode = arrange_mode.get();
-                            let comp = composed.get();
-                            let Some(pb) = comp.blocks.get(page_index) else {
-                                return Vec::new();
-                            };
-                            let list: Vec<TextBlock> = match mode {
-                                ArrangeMode::Page => pb.page.iter().cloned().collect(),
-                                ArrangeMode::Line => pb.lines.clone(),
-                                ArrangeMode::Word => pb.words.clone(),
-                            };
+                            let pw = page_w.get();
+                            let ph = page_h.get();
+                            let list: Vec<TextBlock> = composed.with(|comp| {
+                                comp.blocks
+                                    .get(page_index)
+                                    .map(|pb| match mode {
+                                        ArrangeMode::Page => pb.page.iter().cloned().collect(),
+                                        ArrangeMode::Line => pb.lines.clone(),
+                                        ArrangeMode::Word => pb.words.clone(),
+                                    })
+                                    .unwrap_or_default()
+                            });
                             let (sel_pg, sel_ids) = arrange_sel.get();
+                            let mode_lbl = match mode {
+                                ArrangeMode::Line => "line",
+                                ArrangeMode::Word => "word",
+                                ArrangeMode::Page => "page text",
+                            };
                             list.into_iter()
                                 .map(|blk| {
                                     let id = blk.id.clone();
                                     let is_sel = sel_pg == page_index && sel_ids.contains(&id);
-                                    let left = pct(blk.x0, page_w);
-                                    let top = pct(blk.y0, page_h);
-                                    let width = pct((blk.x1 - blk.x0).max(8.0), page_w);
-                                    let height = pct((blk.y1 - blk.y0).max(8.0), page_h);
+                                    let left = pct(blk.x0, pw);
+                                    let top = pct(blk.y0, ph);
+                                    let width = pct((blk.x1 - blk.x0).max(8.0), pw);
+                                    let height = pct((blk.y1 - blk.y0).max(8.0), ph);
                                     view! {
                                         <div
                                             class=if is_sel { "am-text-block selected" } else { "am-text-block" }
                                             style=format!("left:{left:.2}%;top:{top:.2}%;width:{width:.2}%;height:{height:.2}%;")
+                                            title=format!("Drag to move {mode_lbl}")
                                             on:pointerdown=move |ev| {
-                                                ev.stop_propagation();
-                                                let clicked = id.clone();
-                                                arrange_sel.update(|(pg, ids)| {
-                                                    if *pg != page_index {
-                                                        *pg = page_index;
-                                                        ids.clear();
-                                                    }
-                                                    if ev.shift_key() {
-                                                        if let Some(pos) = ids.iter().position(|x| x == &clicked) {
-                                                            ids.remove(pos);
-                                                        } else {
-                                                            ids.push(clicked);
-                                                        }
-                                                    } else {
-                                                        *ids = vec![clicked];
-                                                    }
-                                                });
+                                                start_arrange_drag(ev, id.clone());
                                             }
                                         />
                                     }
@@ -5429,51 +6587,176 @@ fn HandwritingPageArticle(
                         }}
                     </div>
 
-                    // Placed Diagram Overlays with delete button
+                    // Draggable Page Number Hotspot (`am-pnum-hotspot`)
+                    {move || {
+                        let pw = page_w.get();
+                        let ph = page_h.get();
+                        let total_pages = page_count.get();
+                        let cf = custom_fonts.get();
+                        doc.with(|d| {
+                            if !d.settings.page_numbers {
+                                return None;
+                            }
+                            let s = &d.settings;
+                            let font_a = find_font(&s.font_family, &cf);
+                            let num_scale = if s.page_number_scale > 0.1 { s.page_number_scale } else { 0.82 };
+                            let font_px = s.font_size * num_scale * font_a.size_adjust;
+                            let label = format_page_number(s, page_index, total_pages);
+                            let est_w = (label.chars().count() as f64 * font_px * 0.48).max(16.0);
+                            let pp = paper_for_page(s, &d.page_papers, page_index);
+                            let pn = compute_page_number_placement(s, &d.overrides, page_index, est_w, font_px, pp.as_ref());
+                            let left = pct((pn.x - 10.0).max(0.0), pw);
+                            let top = pct((pn.y - pn.h * 0.85 - 6.0).max(0.0), ph);
+                            let width = pct(pn.w + 20.0, pw);
+                            let height = pct(pn.h * 1.1 + 12.0, ph);
+                            Some(view! {
+                                <div
+                                    class="am-pnum-hotspot"
+                                    style=format!("left:{left:.2}%;top:{top:.2}%;width:{width:.2}%;height:{height:.2}%;")
+                                    title="Drag to move page number (double-click to reset)"
+                                    aria-label="Drag to reposition page number"
+                                    on:pointerdown=start_page_number_drag
+                                    on:dblclick=move |ev| {
+                                        ev.stop_propagation();
+                                        update_doc.run((
+                                            Box::new(|dm| {
+                                                dm.settings.page_number_offset_x = 0.0;
+                                                dm.settings.page_number_offset_y = 0.0;
+                                            }),
+                                            false,
+                                        ));
+                                    }
+                                />
+                            })
+                        })
+                    }}
+
+                    // Placed Diagram Overlays with drag-to-move, corner resize, ink tint, opacity & delete
                     {move || {
                         let sel_dg = selected_diagram.get();
-                        doc.get()
-                            .diagrams
+                        let pw = page_w.get();
+                        let ph = page_h.get();
+                        let tn_map = tinted_diagrams.get();
+                        let (ink_hex, diagrams) = doc.with(|d| {
+                            (
+                                d.settings.ink_color(),
+                                d.diagrams
+                                    .iter()
+                                    .filter(|x| x.page == page_index)
+                                    .cloned()
+                                    .collect::<Vec<_>>(),
+                            )
+                        });
+                        diagrams
                             .into_iter()
-                            .filter(|d| d.page == page_index)
                             .map(|dg| {
-                                let id = dg.id.clone();
+                                let id_move = dg.id.clone();
+                                let id_resize = dg.id.clone();
+                                let id_tint = dg.id.clone();
+                                let id_opac = dg.id.clone();
                                 let id_del = dg.id.clone();
-                                let is_sel = sel_dg.as_deref() == Some(id.as_str());
+                                let is_sel = sel_dg.as_deref() == Some(dg.id.as_str());
+                                let tint_on = dg.tint;
+                                let opac = dg.opacity;
+                                let display_src = if dg.tint {
+                                    let k = format!("{}|{ink_hex}", dg.id);
+                                    tn_map.get(&k).map(|p| p.0.clone()).unwrap_or_else(|| dg.src.clone())
+                                } else {
+                                    dg.src.clone()
+                                };
                                 view! {
                                     <div
                                         class=if is_sel { "am-diagram selected" } else { "am-diagram" }
                                         style=format!(
-                                            "left:{:.2}%;top:{:.2}%;width:{:.2}%;height:{:.2}%;opacity:{:.2};",
-                                            pct(dg.x, page_w),
-                                            pct(dg.y, page_h),
-                                            pct(dg.w, page_w),
-                                            pct(dg.h, page_h),
-                                            dg.opacity
+                                            "left:{:.2}%;top:{:.2}%;width:{:.2}%;height:{:.2}%;",
+                                            pct(dg.x, pw),
+                                            pct(dg.y, ph),
+                                            pct(dg.w, pw),
+                                            pct(dg.h, ph),
                                         )
                                         on:pointerdown=move |ev| {
-                                            ev.stop_propagation();
-                                            selected_diagram.set(Some(id.clone()));
+                                            start_diagram_gesture(ev, id_move.clone(), false);
                                         }
                                     >
-                                        <img src=dg.src alt="Diagram" draggable="false" />
+                                        <img
+                                            src=display_src
+                                            alt="Diagram"
+                                            draggable="false"
+                                            style=format!("opacity:{opac:.2};")
+                                        />
                                         {is_sel.then(|| view! {
-                                            <div class="am-diagram-bar">
-                                                <button
-                                                    type="button"
-                                                    class="icon-button"
-                                                    title="Remove diagram"
-                                                    aria-label="Remove diagram"
-                                                    on:click=move |ev| {
-                                                        ev.stop_propagation();
-                                                        let rm = id_del.clone();
-                                                        update_doc.run((Box::new(move |dm| dm.diagrams.retain(|x| x.id != rm)), false));
-                                                        selected_diagram.set(None);
+                                            <>
+                                                <span
+                                                    class="am-diagram-handle"
+                                                    aria-hidden="true"
+                                                    on:pointerdown=move |ev| {
+                                                        start_diagram_gesture(ev, id_resize.clone(), true);
                                                     }
+                                                />
+                                                <div
+                                                    class="am-diagram-tools"
+                                                    on:pointerdown=move |ev| ev.stop_propagation()
                                                 >
-                                                    <Icon kind=IconKind::Trash2 size=13 />
-                                                </button>
-                                            </div>
+                                                    <button
+                                                        type="button"
+                                                        class=if tint_on { "active" } else { "" }
+                                                        title="Redraw in ink colour"
+                                                        aria-pressed=tint_on.to_string()
+                                                        on:click=move |ev| {
+                                                            ev.stop_propagation();
+                                                            let tid = id_tint.clone();
+                                                            update_doc.run((
+                                                                Box::new(move |dm| {
+                                                                    if let Some(item) = dm.diagrams.iter_mut().find(|x| x.id == tid) {
+                                                                        item.tint = !item.tint;
+                                                                    }
+                                                                }),
+                                                                false,
+                                                            ));
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::Droplet size=13 />
+                                                        "Ink"
+                                                    </button>
+                                                    <label title="Opacity">
+                                                        <span class="sr-only">"Diagram opacity"</span>
+                                                        <input
+                                                            type="range"
+                                                            min="0.2"
+                                                            max="1"
+                                                            step="0.05"
+                                                            prop:value=move || opac.to_string()
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f64>() {
+                                                                    let oid = id_opac.clone();
+                                                                    let clamped = v.clamp(0.2, 1.0);
+                                                                    update_doc.run((
+                                                                        Box::new(move |dm| {
+                                                                            if let Some(item) = dm.diagrams.iter_mut().find(|x| x.id == oid) {
+                                                                                item.opacity = clamped;
+                                                                            }
+                                                                        }),
+                                                                        true,
+                                                                    ));
+                                                                }
+                                                            }
+                                                        />
+                                                    </label>
+                                                    <button
+                                                        type="button"
+                                                        title="Delete diagram"
+                                                        aria-label="Delete diagram"
+                                                        on:click=move |ev| {
+                                                            ev.stop_propagation();
+                                                            let rm = id_del.clone();
+                                                            update_doc.run((Box::new(move |dm| dm.diagrams.retain(|x| x.id != rm)), false));
+                                                            selected_diagram.set(None);
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::Trash2 size=13 />
+                                                    </button>
+                                                </div>
+                                            </>
                                         })}
                                     </div>
                                 }

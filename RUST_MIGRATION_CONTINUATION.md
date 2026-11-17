@@ -2,82 +2,62 @@
 
 > **Repository:** `sieixjd8291/pdf-question-extractor-ai`
 > **Base Branch:** `rust-branch`
-> **Current Working Branch:** `v0/full-feature-parity-rust`
-> **Extracted Pre-Rust Reference Folder:** `pdf-question-extractor-ai-main/` (committed directly inside the repository as a normal folder for 1:1 line-by-line reference; excluded from Vercel deployments via `.vercelignore`).
+> **Current Working Branch:** `v0/complete-rust-parity`
+> **Pre-Rust Reference Folder:** `pdf-question-extractor-ai-main(old_project)/` (excluded from Vercel deployments via `.vercelignore`).
 
 ---
 
-## Completed Work (100% Done & Verified Warning-Free)
+## Completed Work (100% Implemented & Verified Warning-Free)
 
 - [x] **Task 1 — Extract Non-Rust Reference Folder & Configure Workspace Ignore Rules**
-  - Extracted uploaded `pdf-question-extractor-ai-main.zip` as normal folder `pdf-question-extractor-ai-main/` in repo root.
-  - Added `pdf-question-extractor-ai-main/**` to `.vercelignore` so Vercel builds pure-Rust `api/rs_router.rs` + WASM `dist/` untouched.
-  - Completed full line-by-line audit of `scannerFilters.ts`, `CamScanner.tsx`, `useProcessedThumbs.ts`, `usePointerSort.ts`, `AssignmentMaker.tsx`, `PageCanvas.tsx`, `TextArrangeLayer.tsx`, `pasteHtml.ts`, `SampleFontDialog.tsx`, `sampleToFont.ts`, `LaTeXStudio.tsx`, `LaTeXRepairAssistant.tsx`, `QuestionCard.tsx`, and `cropper.ts`.
+  - Configured `.vercelignore` to exclude both `pdf-question-extractor-ai-main/**` and `pdf-question-extractor-ai-main(old_project)/**` so Vercel builds pure-Rust `api/rs_router.rs` + WASM `dist/` untouched.
+  - Completed full line-by-line audit of `scannerFilters.ts`, `CamScanner.tsx`, `useProcessedThumbs.ts`, `usePointerSort.ts`, `AssignmentMaker.tsx`, `PageCanvas.tsx`, `TextArrangeLayer.tsx`, `pasteHtml.ts`, `SampleFontDialog.tsx`, `sampleFont.ts`, `LaTeXStudio.tsx`, `LaTeXRepairAssistant.tsx`, `QuestionCard.tsx`, and `cropper.ts`.
 
 - [x] **Task 2 — Fix CamScanner Filter Engine & Canvas Reactivity + Full Micro-Feature Parity**
   - **`crates/pdf-studio-cv/src/filters.rs` & `crates/pdf-studio-cv/src/lib.rs`:**
-    - Rewrote `apply_superscan_filter`, `apply_magic_filter`, `apply_gray_filter`, and `Original` + post-filter slider adjustments (`apply_adjustments_in_place` + `unsharp_rgb`) to match `pdf-question-extractor-ai-main/src/lib/scannerFilters.ts` 100% equation-for-equation:
-      - `SuperScan`: BT.601 full-range YCbCr decomposition, downsampled grid `step = clamp(round(min(w,h)/140), 2, 10)`, 90th-percentile local background with `3x3` `[1,2,1]` smoothing, `BG_REF = 242` regional gain (`gain <= 3.6`, `lum > 246 -> 255`), two-scale unsharp mask (`fine r=1 * 0.85 + mid r=3 * 0.40`), `highlightT = smoothstep(188..240)`, ink boost `t^1.35 * 22`, highlight snap `>248 -> 255`, and `chromaScale = clamp(sqrt(gain), 1.0, 1.55)`.
-      - `Magic`: Per-channel 90th-percentile local background, cast-neutralizing gain `clamp(meanBg / bgC, 0.6, 1.6)`, tone curve `clamp(rho / 0.92, 0, 1)` with `highlightSnap > 0.96 -> 255` and `pow(v, 1.45) * 255`, plus `1.35` chroma boost around neutral gray.
-      - `Grayscale`: `SuperScan` base converted to luminance `(77R + 150G + 29B) >> 8` with `255 - (255 - lum) * 1.52` stroke contrast boost.
-      - Added `process_page_rgba` unified helper (`apply_rotation_90n` -> `perspective_warp_rgba` -> `apply_scan_filter` -> `apply_erase_strokes_rgba`).
+    - Rewrote `apply_superscan_filter`, `apply_magic_filter`, `apply_gray_filter`, and post-filter slider adjustments (`apply_adjustments_in_place` + `unsharp_rgb`) to match `scannerFilters.ts` 100% equation-for-equation (`SuperScan` BT.601 YCbCr + 90th-percentile downsampled grid + two-scale unsharp mask + highlight snap + chroma boost; `Magic` per-channel cast-neutralizing gain + tone curve; `Grayscale` SuperScan luminance + `1.52` stroke contrast; unified `process_page_rgba`).
   - **`crates/pdf-studio-web/src/tools/cam_scanner.rs`:**
-    - Fixed root reactivity bug: decoupled top-level mode `Memo` (`Landing | Camera | Arranging | Editor`) from `pages.get()` so clicking filter tiles or dragging Brightness/Contrast/Sharpness/Saturation sliders updates `<canvas>` in-place via `requestAnimationFrame` without ever unmounting `<canvas>` or `<input type="range">`.
-    - Added live processed thumbnails (`thumb_urls` reactive effect rendering cropped + filtered + adjusted + erased previews) in both editor filmstrip and Rearrange grid (`useProcessedThumbs` parity).
-    - Added pointer-based drag-to-reorder (`usePointerSort` parity) with floating ghost preview card for mouse & touch.
-    - Clean-up Eraser parity: canvas-rect normalized coordinates (`getBoundingClientRect` accurate under any zoom/pan), cursor-centered mouse wheel zoom (`1.0..=6.0`), Ctrl/middle-button pan drag, two-finger touch pinch-zoom + pan, `Ctrl/Cmd+Z` & `Ctrl/Cmd+Y` keyboard undo/redo, and `brushPx * 2` cursor ring with `data-mode`.
-    - Crop mode parity: `CropMagnifier` (`132px`, `2.6x`) shown during both pointer drag and keyboard-focused corner (`focused_corner` 1..4 / Arrows / Shift+Arrows), corner snap hysteresis (`SNAP_RELEASE_RADIUS = 34px`), `keptManual` protection in `auto_crop_all`, reactive auto-orient / auto-crop trigger when toggled ON in Settings, upward mobile Export menu, `ResizeObserver` canvas fitting, and full-width safe filenames.
-  - **Prepared dependencies & icons for Task 3:**
-    - Added `ClipboardEvent`, `DomParser`, `SupportedType`, `FocusEvent`, `HtmlCollection`, `Node`, `NodeList`, `WheelEvent` features to `crates/pdf-studio-web/Cargo.toml`.
-    - Added `IconKind::WandSparkles`, `IconKind::Merge`, and `IconKind::Droplet` to `crates/pdf-studio-web/src/icons.rs`.
+    - Decoupled top-level mode `Memo` from `pages.get()` so filter clicks and Brightness/Contrast/Sharpness/Saturation slider drags update `<canvas>` in-place via `requestAnimationFrame` without unmounting.
+    - Added live processed thumbnails (`thumb_urls`), pointer drag-to-reorder with ghost card, Clean-up Eraser normalized canvas coordinates + cursor-centered wheel zoom (`1.0..=6.0`) + pan + two-finger touch pinch-zoom + `Ctrl/Cmd+Z` / `Ctrl/Cmd+Y`, `CropMagnifier` (`132px`, `2.6x`) for pointer + keyboard corner nudging, `SNAP_RELEASE_RADIUS` hysteresis, `keptManual` protection, `ResizeObserver` canvas fitting, and mobile upward Export menu.
+
+- [x] **Task 3A — Assignment Maker Canvas Persistence, `TextArrangeLayer` Dragging, Diagram Gestures & Rich HTML Paste**
+  - **`crates/pdf-studio-web/src/tools/assignment_maker.rs`:**
+    - **Canvas persistence:** Replaced document reactive branching with boolean `has_paper` `Memo` + `<For each=move || 0..page_count.get() key=|idx| *idx ...>` and reactive `Signal` props (`page_count`, `page_w`, `page_h`) on `HandwritingPageArticle` so `<canvas>` never unmounts or flashes during typing, slider adjustments, or arrangement drags.
+    - **`TextArrangeLayer` pointer dragging:** Implemented pointer-down / pointer-move / pointer-up drag handles for `ArrangeMode::Line`, `ArrangeMode::Word`, and `ArrangeMode::Page` with margin-box clamping (`clampDelta` parity), `snap_to_lines` vertical line-height quantization, inverse page-look rotation/zoom compensation, additive Shift/Ctrl/Meta multi-selection, and touch tap-to-select-first.
+    - **Placed Diagram interactive gestures & toolbar:** Implemented pointer drag-to-move, bottom-right `.am-diagram-handle` aspect-preserving resize, pure-Rust ink-color tint toggle (`IconKind::Droplet` `"Ink"` via `tint_diagram_data_url` + `tinted_diagrams` cache, rendered interactively in preview and baked onto canvas in PDF/PNG/JPG/ZIP exports), opacity slider (`0.2..=1.0`), and delete action.
+    - **Draggable page-number hotspot & page header chips:** Added `.am-pnum-hotspot` pointer drag updating `page_number_offset_x` / `page_number_offset_y` (`-600..=600` with live `ActiveGuide::PageNumber` highlight + double-click reset) and header status chips (`paperLabel`, `Custom layout`, `Adjusted`, `Flat look` / `Locked look`).
+    - **Rich Clipboard HTML paste (`pasteHtml.ts` parity):** Intercepted `on:paste` on `<textarea>`, parsed `text/html` via `web_sys::DomParser` (`SupportedType::TextHtml`) converting headings, bold/italic/underline/strike, nested lists, KaTeX/MathJax annotations (`$...$` / `$$...$$`), code blocks, blockquotes, and Markdown pipe tables, inserting at UTF-16-accurate cursor selection.
+
+- [x] **Task 3B — Pure-Rust Handwriting Sample-to-Font Pipeline & `SampleFontDialog`**
+  - **`crates/pdf-studio-web/src/tools/sample_font.rs` & `assignment_maker.rs`:**
+    - Added `"Make a font from a handwriting sample"` button (`IconKind::WandSparkles`) + `"Mine"` custom-font filter and persistent `localStorage` custom-font restoration (`CUSTOM_FONTS_STORAGE_KEY`).
+    - Implemented pure-Rust background flattening, grid-line stripping, Otsu thresholding, connected-component extraction, row clustering, character piece segmentation (`detectSampleGlyphs` + `glyphAlign` + `glyphPriors` parity), interactive box click/merge/split/delete/re-detect tools, and `"Auto-read with AI"` (`POST /api/transcribe-handwriting` with `GEMINI_KEY_HEADER`).
+    - Implemented pure-Rust bitmap contour tracing + binary TrueType/OpenType SFNT `.ttf` builder (`cmap`, `glyf`, `head`, `hhea`, `hmtx`, `loca`, `maxp`, `name`, `OS/2`, `post`), browser `FontFace` registration, active-document auto-selection, and `.ttf` download.
+
+- [x] **Task 4 — LaTeX Studio Auto-Repair Trigger, Stop Control & Question Extractor Download Fix**
+  - **`crates/pdf-studio-web/src/tools/latex_studio.rs`, `app.rs` & `pdf_interop.rs`:**
+    - Wired reactive `auto_repair` signal from `AppSettings` into `LaTeXStudio` and `LaTeXRepairAssistant`.
+    - Added automatic repair trigger when compilation produces a repairable TeX error (`diag.repairable && !is_compiler_timeout(&diag.log)`), guarded by `(source.len(), log_tail)` signature so identical failures never loop infinitely.
+    - Added `web_sys::AbortController` + `post_json_api_with_signal` cancellation and `"Stop repair"` button in `LaTeXRepairAssistant` while `repairing` is active (also aborts automatically if `auto_repair` is turned off mid-session or on component cleanup).
+    - Added live `LATEX_AUTOCOMPILE_EVENT` window listener so toggling Auto-compile in Settings updates `LaTeXStudio` immediately.
+    - Updated `download_bytes` (and `download_data_url`) in `pdf_interop.rs` to use `revoke_blob_url_delayed(url, 4000)` so multi-file ZIP/PDF/PNG downloads in Question Extractor, CamScanner, LaTeX Studio, and Assignment Maker never revoke object URLs prematurely.
+
+- [x] **Compiler & Unit Test Verification**
+  - `RUSTFLAGS="-D warnings" cargo check -p pdf-studio-web --target wasm32-unknown-unknown` — **0 errors, 0 warnings**
+  - `RUSTFLAGS="-D warnings" cargo check --workspace` — **0 errors, 0 warnings**
+  - `cargo test --workspace` — **all unit tests passing**
+  - `cargo run -p pdf-studio-xtask -- build` — **release WASM `dist/` bundle built cleanly**
 
 ---
 
-## Remaining Tasks to Continue in Next Session / Account
+## Remaining Steps for Next Account / Final PR Handoff
 
-- [ ] **Task 3 — Port Assignment Maker Canvas Persistence, Dragging, Diagram Tools, Paste & Sample-to-Font in Rust**
-  - **Reference files to mirror 1:1:**
-    - `pdf-question-extractor-ai-main/src/components/AssignmentMaker.tsx`
-    - `pdf-question-extractor-ai-main/src/components/assignment/PageCanvas.tsx`
-    - `pdf-question-extractor-ai-main/src/components/assignment/TextArrangeLayer.tsx`
-    - `pdf-question-extractor-ai-main/src/components/assignment/FontPanel.tsx`
-    - `pdf-question-extractor-ai-main/src/components/assignment/SampleFontDialog.tsx`
-    - `pdf-question-extractor-ai-main/src/lib/handwriting/pasteHtml.ts`
-    - `pdf-question-extractor-ai-main/src/lib/handwriting/sampleToFont.ts`
-  - **Target Rust files:** `crates/pdf-studio-web/src/tools/assignment_maker.rs` + new `crates/pdf-studio-web/src/tools/sample_font.rs` (remember to re-add `pub mod sample_font;` to `crates/pdf-studio-web/src/tools/mod.rs`).
-  - **Exact sub-items to implement:**
-    1. **Canvas persistence (`assignment_maker.rs`):** Replace `move || match doc.get() { None => ..., Some(document) => ... }` with a boolean `has_doc = Memo::new(move |_| doc.with(|d| d.is_some()))` + `<For each=move || 0..page_count.get() key=|idx| *idx ...>` so `<HandwritingPageArticle>` and its `<canvas>` never unmount/flash on keystrokes, slider drags, or arrangement edits.
-    2. **`TextArrangeLayer` pointer dragging (`assignment_maker.rs`):** Port pointer-down / pointer-move / pointer-up drag handles for lines (`LineOffset`), words (`WordOffset`), and page-wide text (`pageTextOffset`) with `snap_to_lines` vertical step quantization (`fontSize * lineSpacing * 0.5`), Shift+click multi-line selection, and per-selection reset buttons.
-    3. **Placed Diagram interactive gestures & toolbar (`assignment_maker.rs`):** Port pointer drag-to-move (`x_mm`, `y_mm` clamped to `A4_W_MM` / `A4_H_MM`), bottom-right corner resize handle (`w_mm`, `h_mm` preserving aspect ratio), pure-Rust ink-color tint toggle (`Droplet` `"Ink"` recoloring dark diagram pixels to active ink color while keeping paper white transparent), and opacity slider (`0.2..=1.0`).
-    4. **Draggable page-number hotspot & page header chips (`assignment_maker.rs`):** Add `am-pnum-hotspot` pointer drag updating `pageNumberOffsets[pageIndex]` (plus double-click reset when `page_num_custom`) and header status chips (`paperLabel`, `Custom layout`, `Adjusted`, `Locked look`).
-    5. **Rich Clipboard HTML paste (`pasteHtml.ts` -> pure Rust in `assignment_maker.rs`):** Intercept `on:paste` on the source `<textarea>`; parse `text/html` via `web_sys::DomParser` (`SupportedType::TextHtml`) converting headings (`#`..`####`), bold/italic/underline/strike, nested lists, KaTeX/MathJax annotations (`$...$` / `$$...$$`), `<pre>/<code>`, `<blockquote>`, and `<table>` Markdown pipes, inserting cleanly at cursor selection and syncing `doc`.
-    6. **Handwriting Sample-to-Font (`sample_font.rs` + button in `FontPanel`):**
-       - Add `"Make a font from a handwriting sample"` button (`IconKind::WandSparkles`) in `FontPanel` opening `SampleFontDialog`.
-       - Implement pure-Rust image decoding + Otsu thresholding + connected-component row & character box segmentation (`detectSampleGlyphs` parity).
-       - Wire `"Auto-read with AI"` (`POST /api/transcribe-handwriting` with `GEMINI_KEY_HEADER` from `crate::storage::get_gemini_api_key()`) + manual character label editing, box click selection, `"Merge with next"` (`IconKind::Merge`), `"Split in half"` (`IconKind::Scissors`), `"Delete box"`, and `"Re-detect boxes"`.
-       - Implement pure-Rust glyph contour vectorization + binary TrueType/OpenType SFNT font builder (`cmap`, `glyf`, `head`, `hhea`, `hmtx`, `loca`, `maxp`, `name`, `OS/2`, `post`), register via browser `FontFace` + `StoredCustomFont` (`save_custom_font`), auto-select in active document, and support `.ttf` download.
-
-- [ ] **Task 4 — Complete LaTeX Studio Auto-Repair Trigger, Stop Control & Question Extractor Fixes**
-  - **Reference files:**
-    - `pdf-question-extractor-ai-main/src/components/LaTeXStudio.tsx`
-    - `pdf-question-extractor-ai-main/src/components/latex/LaTeXRepairAssistant.tsx`
-    - `pdf-question-extractor-ai-main/src/components/QuestionCard.tsx`
-    - `pdf-question-extractor-ai-main/src/lib/cropper.ts`
-  - **Target Rust files:** `crates/pdf-studio-web/src/tools/latex_studio.rs` and `crates/pdf-studio-web/src/tools/question_extractor.rs`.
-  - **Exact sub-items to implement:**
-    1. In `latex_studio.rs`: When compile fails with fatal TeX errors and `auto_repair.get_untracked()` (`get_latex_auto_repair()`) is `true`, automatically open the Repair Assistant drawer and trigger the repair loop (guarded per compile error hash so it doesn't loop infinitely on identical source).
-    2. Add `"Stop repair"` cancellation signal (`AbortController` / `RwSignal<bool>`) inside `LaTeXRepairAssistant` while repair iterations are running, plus live `LATEX_AUTOCOMPILE_EVENT` sync when Settings changes.
-    3. In `question_extractor.rs`: Delay `Url::revoke_object_url(&url)` by `4000ms` via `gloo_timers::callback::Timeout` in `download_bytes` so Safari/Firefox/Chrome never cancel multi-file or PDF downloads prematurely, and verify single-question PDF/PNG export parity.
-
-- [ ] **Task 5 — Final Verification, Browser Testing & Cleanup**
-  - Run `RUSTFLAGS="-D warnings" cargo check --workspace`, `RUSTFLAGS="-D warnings" cargo check -p pdf-studio-web --target wasm32-unknown-unknown`, `cargo test --workspace`, and `cargo xtask build`.
-  - Start server, expose port, and verify CamScanner filters/sliders, Assignment Maker canvas/dragging/paste/sample-font, LaTeX Studio auto-repair, and Question Extractor in headless browser (`agent-browser`).
-  - **IMPORTANT FINAL RULE:** Once ALL tasks above are 100% completed and verified, **delete `RUST_MIGRATION_CONTINUATION.md`** (and remove `pdf-question-extractor-ai-main/` if no longer needed, or keep per user preference) so no leftover todo/continuation file remains, commit & push, and tell the user what manual GitHub PR merge / Vercel deploy step remains.
-
----
-
-## How to Resume in a New Account
-
-Paste this prompt after connecting `sieixjd8291/pdf-question-extractor-ai` (either on branch `v0/full-feature-parity-rust`, or on `rust-branch` after merging the PR from `v0/full-feature-parity-rust`):
-
-> Read `RUST_MIGRATION_CONTINUATION.md` in the repository root and continue from **Task 3** through **Task 5**, comparing every detail against the extracted reference folder `pdf-question-extractor-ai-main/` so all remaining features work 100% identically in pure Rust. Follow all credit/continuation rules in `RUST_MIGRATION_CONTINUATION.md`, and delete `RUST_MIGRATION_CONTINUATION.md` only once 100% of tasks are finished and verified.
+- [ ] **Task 5 — Final Interactive Browser QA, Optional Reference Cleanup & Pull Request**
+  1. Connect `sieixjd8291/pdf-question-extractor-ai` on branch **`v0/complete-rust-parity`** (base branch: `rust-branch`).
+  2. Run a full interactive QA pass in Preview / headless browser across all 5 tools:
+     - **CamScanner:** Test SuperScan / Magic / Grayscale / Original filters, live sliders, Clean-up Eraser zoom/pan/undo, Crop magnifier, Rearrange drag-sort, and PDF/JPG/PNG/DOCX export.
+     - **Assignment Maker:** Test canvas persistence while typing, Line/Word/Page arrange dragging, Diagram move/resize/ink-tint/opacity, Page-number hotspot drag + double-click reset, Rich HTML paste, and `"Make a font from a handwriting sample"` (`SampleFontDialog` -> `.ttf` creation).
+     - **LaTeX Studio:** Test compile error auto-opening `LaTeXRepairAssistant`, `"Stop repair"` cancellation button, and Settings auto-compile / auto-repair toggles.
+     - **Question Extractor & Book Mapper:** Verify PDF upload, question cropping, and single/ZIP/PDF downloads with 4000ms delayed blob URL revocation.
+  3. **(Optional before merging PR to `rust-branch`):** Delete `RUST_MIGRATION_CONTINUATION.md` (and optionally remove `pdf-question-extractor-ai-main(old_project)/` if no longer needed for reference) so `rust-branch` stays clean.
+  4. Open and merge the Pull Request from **`v0/complete-rust-parity`** -> **`rust-branch`**.

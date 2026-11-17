@@ -214,6 +214,21 @@ pub fn revoke_blob_url(url: &str) {
     let _ = web_sys::Url::revoke_object_url(url);
 }
 
+pub fn revoke_blob_url_delayed(url: String, delay_ms: i32) {
+    if let Some(win) = web_sys::window() {
+        let cb = wasm_bindgen::closure::Closure::once(move || {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        });
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            delay_ms.max(0),
+        );
+        cb.forget();
+    } else {
+        revoke_blob_url(&url);
+    }
+}
+
 pub fn download_bytes(bytes: &[u8], mime: &str, filename: &str) -> Result<(), String> {
     let url = create_blob_url(bytes, mime)?;
     let win = web_sys::window().ok_or_else(|| "Window unavailable".to_string())?;
@@ -234,7 +249,7 @@ pub fn download_bytes(bytes: &[u8], mime: &str, filename: &str) -> Result<(), St
     } else {
         anchor.click();
     }
-    revoke_blob_url(&url);
+    revoke_blob_url_delayed(url, 4000);
     Ok(())
 }
 
@@ -896,9 +911,20 @@ pub async fn export_chapter_pdf_bytes(
    -------------------------------------------------------------------------- */
 
 pub async fn post_json_api(path: &str, body: &str) -> Result<String, String> {
+    post_json_api_with_signal(path, body, None).await
+}
+
+pub async fn post_json_api_with_signal(
+    path: &str,
+    body: &str,
+    signal: Option<&web_sys::AbortSignal>,
+) -> Result<String, String> {
     let win = web_sys::window().ok_or_else(|| "Window unavailable".to_string())?;
     let opts = web_sys::RequestInit::new();
     opts.set_method("POST");
+    if let Some(sig) = signal {
+        opts.set_signal(Some(sig));
+    }
     let headers = web_sys::Headers::new().map_err(|_| "Headers init failed")?;
     let _ = headers.set("Content-Type", "application/json");
     let key = get_gemini_api_key();
@@ -912,7 +938,13 @@ pub async fn post_json_api(path: &str, body: &str) -> Result<String, String> {
         .map_err(|_| "Request creation failed")?;
     let resp_val = JsFuture::from(win.fetch_with_request(&req))
         .await
-        .map_err(|_| "Network request failed")?;
+        .map_err(|_| {
+            if signal.map(|s| s.aborted()).unwrap_or(false) {
+                "__ABORTED__".to_string()
+            } else {
+                "Network request failed".to_string()
+            }
+        })?;
     let resp: web_sys::Response = resp_val.dyn_into().map_err(|_| "Invalid Response")?;
     let text_val = JsFuture::from(resp.text().map_err(|_| "Body read error")?)
         .await
