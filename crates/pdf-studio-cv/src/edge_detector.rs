@@ -794,7 +794,12 @@ fn refine_seed_quad_with_contour(
 
 /// Candidate Generator A: Paper-substrate segmentation + largest central connected component
 /// + convex-hull / contour RANSAC line fitting (handles rotated, perspective, and shadowed sheets).
-fn generate_segmentation_candidates(f: &EdgeField, rng: &mut Mulberry32) -> Vec<[Pt2; 4]> {
+fn generate_segmentation_candidates(
+    f: &EdgeField,
+    rng: &mut Mulberry32,
+    scanner: bool,
+    spread_only: &mut Vec<[Pt2; 4]>,
+) -> Vec<[Pt2; 4]> {
     let mut out = Vec::new();
     if f.paper_border_dist < 11.5 {
         return out;
@@ -836,8 +841,7 @@ fn generate_segmentation_candidates(f: &EdgeField, rng: &mut Mulberry32) -> Vec<
 
     let mut labels = vec![0u32; cw * ch];
     let mut cur_label = 0u32;
-    let mut best_label = 0u32;
-    let mut best_weight = 0.0f32;
+    let mut ranked: Vec<(u32, f32)> = Vec::new();
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
 
     let cx0 = cw / 4;
@@ -883,47 +887,61 @@ fn generate_segmentation_candidates(f: &EdgeField, rng: &mut Mulberry32) -> Vec<
             }
             let central_frac = (central as f32) / (((cx1 - cx0) * (cy1 - cy0)).max(1) as f32);
             let weight = (area as f32) * (0.35 + 0.65 * central_frac);
-            if weight > best_weight {
-                best_weight = weight;
-                best_label = cur_label;
-            }
+            ranked.push((cur_label, weight));
         }
     }
 
-    if best_label == 0 {
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(if scanner { 3 } else { 1 });
+    if ranked.is_empty() {
         return out;
     }
 
-    let mut contour = Vec::new();
+    let mut contours = vec![Vec::new(); ranked.len()];
     for y in 0..ch {
         for x in 0..cw {
-            if labels[y * cw + x] != best_label {
+            let i = y * cw + x;
+            let label = labels[i];
+            let Some(index) = ranked.iter().position(|&(id, _)| id == label) else {
                 continue;
-            }
+            };
             let is_boundary = x == 0
                 || y == 0
                 || x + 1 == cw
                 || y + 1 == ch
-                || labels[y * cw + x - 1] != best_label
-                || labels[y * cw + x + 1] != best_label
-                || labels[(y - 1) * cw + x] != best_label
-                || labels[(y + 1) * cw + x] != best_label;
+                || labels[i - 1] != label
+                || labels[i + 1] != label
+                || labels[i - cw] != label
+                || labels[i + cw] != label;
             if is_boundary {
-                contour.push(Pt2 {
-                    x: ((x * 2 + 1).min(f.w - 1)) as f32,
-                    y: ((y * 2 + 1).min(f.h - 1)) as f32,
+                contours[index].push(Pt2 {
+                    x: (x * 2 + 1) as f32,
+                    y: (y * 2 + 1) as f32,
                 });
             }
         }
     }
 
-    let hull = convex_hull(&contour);
+    for contour in &contours {
+        append_contour_candidates(contour, rng, &mut out);
+    }
+    for (i, left) in contours.iter().enumerate() {
+        for right in &contours[i + 1..] {
+            let combined: Vec<_> = left.iter().chain(right).copied().collect();
+            append_contour_candidates(&combined, rng, spread_only);
+        }
+    }
+    out
+}
+
+fn append_contour_candidates(contour: &[Pt2], rng: &mut Mulberry32, out: &mut Vec<[Pt2; 4]>) {
+    let hull = convex_hull(contour);
     if hull.len() < 4 {
-        return out;
+        return;
     }
 
     if let Some(seed) = max_area_quad_from_hull(&hull) {
-        if let Some(refined) = refine_seed_quad_with_contour(seed, &contour, rng) {
+        if let Some(refined) = refine_seed_quad_with_contour(seed, contour, rng) {
             out.push(refined);
         }
         if is_convex_quad(&seed) && quad_angles_score(&seed) > 0.0 {
@@ -962,12 +980,10 @@ fn generate_segmentation_candidates(f: &EdgeField, rng: &mut Mulberry32) -> Vec<
     }
     let diag_seed = order_quad_corners([tl, tr, br, bl]);
     if is_convex_quad(&diag_seed) && quad_angles_score(&diag_seed) > 0.0 {
-        if let Some(refined) = refine_seed_quad_with_contour(diag_seed, &contour, rng) {
+        if let Some(refined) = refine_seed_quad_with_contour(diag_seed, contour, rng) {
             out.push(refined);
         }
     }
-
-    out
 }
 
 /// Scans inward from side (`0=Top, 1=Right, 2=Bottom, 3=Left`) with macro-step paper validation
@@ -1489,10 +1505,84 @@ fn is_effectively_full_frame(q: &ScanQuad) -> bool {
     area >= 0.968
 }
 
-/// Detects the primary document quadrilateral (and optional 2-page spread split)
-/// from an RGBA pixel buffer in 100% pure Rust, safely falling back to `FULL_IMAGE_QUAD`
-/// (`confident = false`) whenever clear document edges are absent.
+fn quad_sample(q: &ScanQuad, u: f32, v: f32) -> Pt2 {
+    let lx = q.tl.x + (q.bl.x - q.tl.x) * v;
+    let ly = q.tl.y + (q.bl.y - q.tl.y) * v;
+    let rx = q.tr.x + (q.br.x - q.tr.x) * v;
+    let ry = q.tr.y + (q.br.y - q.tr.y) * v;
+    Pt2 { x: lx + (rx - lx) * u, y: ly + (ry - ly) * u }
+}
+
+fn scanner_paper_support(q: &ScanQuad, field: &EdgeField) -> [f32; 4] {
+    let mut hits = [0.0; 4];
+    for row in 0..8 {
+        for col in 0..8 {
+            let u = (col as f32 * 0.103) + 0.1395;
+            let v = (row as f32 * 0.103) + 0.1395;
+            let p = quad_sample(q, u, v);
+            let (rgb, y) = field.sample_rgb_clamped(p.x * field.w as f32, p.y * field.h as f32);
+            if chroma_paper_dist(rgb, y, field.paper_rgb) < 38.0 {
+                hits[(row / 4) * 2 + col / 4] += 1.0 / 16.0;
+            }
+        }
+    }
+    hits
+}
+
+fn gutter_fraction(q: &ScanQuad, field: &EdgeField) -> Option<f32> {
+    let w = field.w as f32;
+    let h = field.h as f32;
+    let width = ((q.tr.x - q.tl.x) * w).hypot((q.tr.y - q.tl.y) * h)
+        + ((q.br.x - q.bl.x) * w).hypot((q.br.y - q.bl.y) * h);
+    let height = ((q.bl.x - q.tl.x) * w).hypot((q.bl.y - q.tl.y) * h)
+        + ((q.br.x - q.tr.x) * w).hypot((q.br.y - q.tr.y) * h);
+    if width < height * 1.12 {
+        return None;
+    }
+
+    let mut best = None;
+    let mut best_score = 0.0f32;
+    for column in 32..=48 {
+        let u = column as f32 / 80.0;
+        let mut hits = [0; 4];
+        let mut score = 0.0;
+        for row in 0..16 {
+            let v = 0.12 + 0.76 * row as f32 / 15.0;
+            let sample = |x: f32| {
+                let p = quad_sample(q, x, v);
+                field.sample_rgb_clamped(p.x * w, p.y * h)
+            };
+            let (left, left_y) = sample(u - 0.07);
+            let (right, right_y) = sample(u + 0.07);
+            let (_, center_y) = sample(u);
+            let contrast = left_y.min(right_y) - center_y;
+            if contrast >= 10.0
+                && chroma_paper_dist(left, left_y, field.paper_rgb) < 26.0
+                && chroma_paper_dist(right, right_y, field.paper_rgb) < 26.0
+            {
+                hits[row / 4] += 1;
+                score += contrast.min(32.0);
+            }
+        }
+        if hits.iter().sum::<usize>() >= 11 && hits.iter().all(|&n| n >= 2) && score > best_score {
+            best = Some(u);
+            best_score = score;
+        }
+    }
+    best
+}
+
+/// Detects the primary document quadrilateral and falls back to the full image
+/// when clear document edges are absent.
 pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocumentSpread {
+    detect_document_quad(rgba, w, h, false)
+}
+
+pub fn detect_scanner_crop_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocumentSpread {
+    detect_document_quad(rgba, w, h, true)
+}
+
+fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -> DetectedDocumentSpread {
     let fallback_spread = DetectedDocumentSpread {
         full_quad: FULL_IMAGE_QUAD,
         is_two_page: false,
@@ -1513,23 +1603,52 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
     let field = EdgeField::from_rgba(work_rgba, ww, wh);
     let mut rng = Mulberry32::new();
 
-    let mut candidates = generate_segmentation_candidates(&field, &mut rng);
+    let mut spread_only = Vec::new();
+    let mut candidates = generate_segmentation_candidates(&field, &mut rng, require_gutter, &mut spread_only);
     candidates.extend(generate_inward_ransac_candidates(&field, &mut rng));
 
-    let mut best: Option<(ScanQuad, f32)> = None;
-    for cand in &candidates {
-        if let Some((nq, score)) = evaluate_quad_candidate(cand, &field) {
-            if best.map(|(_, bs)| score > bs).unwrap_or(true) {
-                best = Some((nq, score));
+    let mut best: Option<(ScanQuad, f32, f32)> = None;
+    let mut best_spread: Option<(ScanQuad, f32, f32)> = None;
+    for (cand, paired) in candidates.iter().map(|q| (q, false)).chain(spread_only.iter().map(|q| (q, true))) {
+        let Some((quad, score)) = evaluate_quad_candidate(cand, &field) else {
+            continue;
+        };
+        let mut rank = score;
+        if require_gutter {
+            if is_effectively_full_frame(&quad) {
+                continue;
             }
+            let support = scanner_paper_support(&quad, &field);
+            let mean = support.iter().sum::<f32>() * 0.25;
+            if mean < 0.50 || support.iter().any(|&fraction| fraction < 0.30) {
+                continue;
+            }
+            let center = quad_sample(&quad, 0.5, 0.5);
+            let distance = (center.x - 0.5).hypot(center.y - 0.5);
+            rank += 0.20 * mean - 0.42 * distance;
+            if score >= 0.60 && best_spread.map(|(_, bs, _)| rank > bs).unwrap_or(true) {
+                if let Some(gutter) = gutter_fraction(&quad, &field) {
+                    best_spread = Some((quad, rank, gutter));
+                }
+            }
+        }
+        if !paired && best.map(|(_, _, br)| rank > br).unwrap_or(true) {
+            best = Some((quad, score, rank));
         }
     }
 
-    let Some((best_quad, score)) = best else {
-        return fallback_spread;
+    let (selected, score, gutter) = match (best, best_spread) {
+        (single, Some((quad, rank, gutter)))
+            if single.map(|(_, _, br)| rank + 0.12 >= br).unwrap_or(true) =>
+        {
+            (quad, 0.0, Some(gutter))
+        }
+        (Some((quad, score, _)), _) => (quad, score, None),
+        _ => return fallback_spread,
     };
-
-    let full_quad = refine_quad_to_ridges(&best_quad, &field).unwrap_or(best_quad);
+    let full_quad = refine_quad_to_ridges(&selected, &field)
+        .filter(|quad| !require_gutter || !is_effectively_full_frame(quad))
+        .unwrap_or(selected);
     if is_effectively_full_frame(&full_quad) {
         return fallback_spread;
     }
@@ -1544,15 +1663,19 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
         .hypot((full_quad.bl.y - full_quad.tl.y) * hf)
         + ((full_quad.br.x - full_quad.tr.x) * wf).hypot((full_quad.br.y - full_quad.tr.y) * hf))
         * 0.5;
-    let is_two_page = score >= 0.68 && qw >= qh * 1.25;
-    let (side_a_quad, side_b_quad) = if is_two_page {
+    let gutter = if require_gutter {
+        gutter
+    } else {
+        (score >= 0.68 && qw >= qh * 1.25).then_some(0.5)
+    };
+    let (side_a_quad, side_b_quad) = if let Some(u) = gutter {
         let mid_top = Pt2 {
-            x: (full_quad.tl.x + full_quad.tr.x) * 0.5,
-            y: (full_quad.tl.y + full_quad.tr.y) * 0.5,
+            x: full_quad.tl.x + (full_quad.tr.x - full_quad.tl.x) * u,
+            y: full_quad.tl.y + (full_quad.tr.y - full_quad.tl.y) * u,
         };
         let mid_btm = Pt2 {
-            x: (full_quad.bl.x + full_quad.br.x) * 0.5,
-            y: (full_quad.bl.y + full_quad.br.y) * 0.5,
+            x: full_quad.bl.x + (full_quad.br.x - full_quad.bl.x) * u,
+            y: full_quad.bl.y + (full_quad.br.y - full_quad.bl.y) * u,
         };
         (
             Some(ScanQuad {
@@ -1574,7 +1697,7 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
 
     DetectedDocumentSpread {
         full_quad,
-        is_two_page,
+        is_two_page: gutter.is_some(),
         side_a_quad,
         side_b_quad,
         confident: true,

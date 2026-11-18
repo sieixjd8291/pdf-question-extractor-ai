@@ -292,6 +292,78 @@ mod tests {
         );
     }
 
+    const SCANNER_FIXTURE_WIDTH: usize = 320;
+    const SCANNER_FIXTURE_HEIGHT: usize = 260;
+
+    fn scanner_fixture(color_at: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
+        (0..SCANNER_FIXTURE_HEIGHT)
+            .flat_map(|y| (0..SCANNER_FIXTURE_WIDTH).flat_map(|x| color_at(x, y)).collect::<Vec<_>>())
+            .collect()
+    }
+
+    fn check_scanner_bounds(quad: ScanQuad, left: usize, top: usize, right: usize, bottom: usize) {
+        let w = SCANNER_FIXTURE_WIDTH as f32;
+        let h = SCANNER_FIXTURE_HEIGHT as f32;
+        for (point, x, y) in [
+            (quad.tl, left, top),
+            (quad.tr, right, top),
+            (quad.br, right, bottom),
+            (quad.bl, left, bottom),
+        ] {
+            assert!((point.x * w - x as f32).abs() < 8.0, "{quad:?}");
+            assert!((point.y * h - y as f32).abs() < 8.0, "{quad:?}");
+        }
+    }
+
+    #[test]
+    fn scanner_keeps_both_facing_pages_in_one_crop() {
+        let rgba = scanner_fixture(|x, y| {
+            if (40..280).contains(&x) && (52..208).contains(&y) && !(154..166).contains(&x) {
+                [240, 237, 232, 255]
+            } else {
+                [45, 35, 30, 255]
+            }
+        });
+        let found = super::edge_detector::detect_scanner_crop_rgba(&rgba, SCANNER_FIXTURE_WIDTH, SCANNER_FIXTURE_HEIGHT);
+        assert!(found.confident && found.is_two_page, "{found:?}");
+        check_scanner_bounds(found.full_quad, 40, 52, 280, 208);
+    }
+
+    #[test]
+    fn scanner_does_not_treat_a_wide_sheet_with_a_printed_rule_as_a_spread() {
+        let rgba = scanner_fixture(|x, y| {
+            if (158..162).contains(&x) && (104..147).contains(&y) {
+                [40, 40, 38, 255]
+            } else if (40..280).contains(&x) && (52..208).contains(&y) {
+                [240, 237, 232, 255]
+            } else {
+                [45, 35, 30, 255]
+            }
+        });
+        let found = super::edge_detector::detect_scanner_crop_rgba(&rgba, SCANNER_FIXTURE_WIDTH, SCANNER_FIXTURE_HEIGHT);
+        assert!(found.confident && !found.is_two_page, "{found:?}");
+        check_scanner_bounds(found.full_quad, 40, 52, 280, 208);
+    }
+
+    #[test]
+    fn scanner_isolates_centered_page_from_adjacent_paper_and_tools() {
+        let rgba = scanner_fixture(|x, y| {
+            let page = (76..230).contains(&x) && (38..224).contains(&y);
+            let adjacent_paper = x >= 246 && (55..196).contains(&y);
+            let tool = (258..274).contains(&x) && (113..180).contains(&y);
+            if tool {
+                [33, 31, 34, 255]
+            } else if page || adjacent_paper {
+                [240, 237, 232, 255]
+            } else {
+                [45, 35, 30, 255]
+            }
+        });
+        let found = super::edge_detector::detect_scanner_crop_rgba(&rgba, SCANNER_FIXTURE_WIDTH, SCANNER_FIXTURE_HEIGHT);
+        assert!(found.confident && !found.is_two_page, "{found:?}");
+        check_scanner_bounds(found.full_quad, 76, 38, 230, 224);
+    }
+
     #[test]
     fn edge_detector_falls_back_safely_on_already_cropped_text_page() {
         let w = 220usize;
