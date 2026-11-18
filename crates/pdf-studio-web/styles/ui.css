@@ -3730,11 +3730,16 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
      strip, then the filter/adjust panels — the editing flow top-to-bottom. */
   .scanner-page:not(.editor-mode) .scanner-workspace { display: contents; }
   .scanner-page.editor-mode {
-    padding-bottom: calc(76px + env(safe-area-inset-bottom));
+    --scanner-inset-left: max(8px, env(safe-area-inset-left));
+    --scanner-inset-right: max(8px, env(safe-area-inset-right));
+    box-sizing: border-box;
+    overflow-y: auto;
+    padding: 12px var(--scanner-inset-right) calc(76px + env(safe-area-inset-bottom)) var(--scanner-inset-left);
   }
   .scanner-page.editor-mode .scanner-workspace { display: contents; }
-  .scanner-page.editor-mode .scanner-preview-col { order: 1; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-  .scanner-page.editor-mode .scanner-canvas-wrap { flex: 1; min-height: 0; overflow: hidden; }
+  .scanner-page.editor-mode .scanner-preview-col { order: 1; flex: 1 0 auto; }
+  .scanner-page.editor-mode .scanner-canvas-wrap { contain: size; min-height: 150px; }
+  .scanner-page.editor-mode.crop-active .scanner-canvas-wrap { padding: 28px; }
   .scanner-page.editor-mode .scanner-strip { order: 2; flex-shrink: 0; }
   .scanner-page.editor-mode .scanner-side { order: 3; display: none; }
   .scanner-page.editor-mode .scanner-side.sheet-open { display: flex; flex-direction: column; gap: 4px; }
@@ -3756,16 +3761,19 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .scanner-thumb-actions { display: flex; } /* no hover on touch — always show */
 
   /* 44px-class touch targets everywhere */
-  .scanner-toolbar { gap: 8px; }
+  .scanner-toolbar { flex-shrink: 0; gap: 8px; }
+  .scanner-toolbar > .field-group { min-width: 0; max-width: 100%; }
+  .scanner-toolbar .scanner-mode-status { flex: 1 1 auto; flex-wrap: wrap; }
   .scanner-toolbar .btn,
-  .scanner-toolbar .icon-button { min-height: 42px; min-width: 42px; }
+  .scanner-toolbar .icon-button,
+  .scanner-toolbar button.scanner-rename-btn-compact { min-height: 44px; min-width: 44px; }
   .scanner-page-actions .btn,
   .scanner-crop-actions .btn { min-height: 44px; min-width: 44px; justify-content: center; }
 
   /* Toolbar is icon-only on phones (app-wide .hide-sm applies): the rename
      pencil, Camera, Add and Rearrange icons then fit one serial row. */
 
-  /* Crop actions: icon-only buttons in one single neat horizontal row with balanced spacing */
+  /* Let crop controls wrap before they shrink below their touch target. */
   .scanner-crop-actions {
     display: flex;
     flex-direction: column;
@@ -3775,25 +3783,23 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     width: 100%;
   }
   .scanner-crop-actions .scanner-crop-hint { display: block; flex-basis: auto; min-height: 0; text-align: center; font-size: 11px; order: 2; }
-  .scanner-crop-confirm-actions { width: 100%; order: 10; }
-  .scanner-crop-confirm-actions .btn { flex: 1; }
-  .scanner-crop-actions .scanner-crop-confirm-actions .btn.primary { width: auto; flex: 2; order: 0; }
+  .scanner-crop-confirm-actions { width: 100%; order: 10; flex-wrap: wrap; }
+  .scanner-crop-confirm-actions .btn { flex: 1 1 auto; }
+  .scanner-crop-actions .scanner-crop-confirm-actions .btn.primary { width: auto; flex: 2 1 auto; order: 0; }
   .scanner-crop-actions .spacer { display: none; }
   .scanner-crop-tools {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    flex-wrap: nowrap;
+    gap: 6px;
+    flex-wrap: wrap;
     width: 100%;
     margin: 0 auto;
   }
   .scanner-crop-tool-btn {
-    flex: 1 1 0;
+    flex: 0 0 44px;
     max-width: 48px;
-    min-width: 36px;
-    height: 40px;
-    min-height: 40px;
+    height: 44px;
     padding: 0;
     display: inline-flex;
     align-items: center;
@@ -3869,6 +3875,8 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
     padding-top: 4px;
     border-top: 1px solid var(--line);
     margin-top: 2px;
@@ -3928,13 +3936,13 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .scanner-mobile-bar {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
     display: flex; align-items: stretch; gap: 2px;
-    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+    padding: 8px var(--scanner-inset-right, 8px) calc(8px + env(safe-area-inset-bottom)) var(--scanner-inset-left, 8px);
     background: var(--surface); border-top: 1px solid var(--line);
     box-shadow: 0 -6px 20px rgba(20, 29, 45, 0.08);
   }
   .scanner-page.editor-mode.crop-active,
   .scanner-page.editor-mode.erase-active {
-    padding: 6px 8px calc(8px + env(safe-area-inset-bottom));
+    padding: 6px var(--scanner-inset-right) calc(8px + env(safe-area-inset-bottom)) var(--scanner-inset-left);
     gap: 6px;
   }
   .bar-btn {
@@ -3972,15 +3980,22 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 
   /* Filter / Adjust open as bottom sheets over the page */
   .scanner-sheet-backdrop { position: fixed; inset: 0; z-index: 79; background: var(--overlay); }
-  .scanner-side.sheet-open {
+  .scanner-page .scanner-side.sheet-open {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 80;
-    max-height: 74dvh; overflow-y: auto;
+    box-sizing: border-box; width: auto; max-height: 74vh; max-height: 74dvh;
+    overflow: hidden auto; overscroll-behavior-y: contain;
     background: var(--surface); border-radius: 16px 16px 0 0;
-    padding: 4px 16px calc(16px + env(safe-area-inset-bottom));
+    padding: 4px max(16px, env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
     box-shadow: 0 -12px 44px rgba(20, 29, 45, 0.3);
     animation: scanner-sheet-up 200ms cubic-bezier(0.25, 0.1, 0.25, 1);
   }
-  .scanner-side.sheet-open .scanner-panel { border: none; box-shadow: none; padding: 6px 0 10px; background: none; }
+  .scanner-page .scanner-side.sheet-open .scanner-panel {
+    flex: none; overflow: visible; border: none; box-shadow: none; padding: 6px 0 10px; background: none;
+  }
+  .scanner-side.sheet-open .scanner-filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .scanner-side.sheet-open .scanner-filter-name { overflow-wrap: anywhere; }
+  .scanner-side.sheet-open .scanner-slider { grid-template-columns: minmax(0, 88px) minmax(0, 1fr); }
+  .scanner-side.sheet-open .scanner-slider input[type="range"] { min-width: 0; margin-inline: 0; }
   .scanner-sheet-head {
     display: flex; align-items: center; justify-content: space-between;
     padding: 10px 2px 6px;
@@ -3993,6 +4008,10 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
    with left:0 it extended past the right edge and got clipped. */
 .scanner-export-wrap.up .scanner-export-menu {
   top: auto; bottom: calc(100% + 8px); left: auto; right: 0;
+  box-sizing: border-box;
+  max-width: calc(100vw - var(--scanner-inset-left, 8px) - var(--scanner-inset-right, 8px));
+  max-height: calc(100dvh - 88px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overflow-y: auto;
 }
 
 @keyframes scanner-sheet-up {

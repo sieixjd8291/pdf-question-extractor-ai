@@ -562,9 +562,10 @@ fn trigger_haptic(ms: u32) {
 
 async fn yield_browser_paint() {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
-        if let Some(win) = web_sys::window() {
-            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0);
-        } else {
+        let scheduled = web_sys::window().is_some_and(|win| {
+            win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0).is_ok()
+        });
+        if !scheduled {
             let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
         }
     });
@@ -725,11 +726,71 @@ fn make_thumbnail_data_url(jpeg_bytes: &[u8], max_edge: u32) -> String {
 
 fn detect_crop_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<ScanQuad> {
     let (rgba, w, h) = decode_rotated_rgba(jpeg_bytes, rotation, 840).ok()?;
-    let detection = detect_scanner_crop_rgba(&rgba, w as usize, h as usize);
+    confident_crop_from_rgba(&rgba, w, h)
+}
+
+fn confident_crop_from_rgba(rgba: &[u8], w: u32, h: u32) -> Option<ScanQuad> {
+    let detection = detect_scanner_crop_rgba(rgba, w as usize, h as usize);
     if !detection.confident || !pdf_studio_cv::warp::is_sane_auto_quad(&detection.full_quad) {
         return None;
     }
     Some(detection.full_quad)
+}
+
+fn scan_camera_frame(
+    frame: RgbaImage,
+    name: String,
+    auto_orient: bool,
+    auto_crop: bool,
+) -> Result<ScanPageItem, String> {
+    let rotate = |img: RgbaImage, angle| match angle {
+        90 => image::imageops::rotate90(&img),
+        180 => image::imageops::rotate180(&img),
+        270 => image::imageops::rotate270(&img),
+        _ => img,
+    };
+    let frame = DynamicImage::ImageRgba8(frame);
+    let max_edge = if auto_orient || auto_crop { 840 } else { 160 };
+    let analysis = frame
+        .resize(max_edge, max_edge, FilterType::Triangle)
+        .into_rgba8();
+    let angle = if auto_orient {
+        detect_rgba_orientation_angle(analysis.as_raw(), analysis.width(), analysis.height()).0
+    } else {
+        0
+    };
+    let upright_analysis = rotate(analysis, angle);
+    let quad = if auto_crop {
+        confident_crop_from_rgba(
+            upright_analysis.as_raw(),
+            upright_analysis.width(),
+            upright_analysis.height(),
+        )
+    } else {
+        None
+    };
+    let thumbnail = DynamicImage::ImageRgba8(upright_analysis)
+        .resize(160, 160, FilterType::Triangle)
+        .into_rgba8();
+    let thumb_bytes = encode_rgba_jpeg(thumbnail.as_raw(), thumbnail.width(), thumbnail.height(), 80)?;
+    let upright = rotate(frame.into_rgba8(), angle);
+    let (width, height) = upright.dimensions();
+    let jpeg_bytes = encode_rgba_jpeg(upright.as_raw(), width, height, 95)?;
+    Ok(ScanPageItem {
+        id: next_uid("scan"),
+        name,
+        jpeg_bytes: Arc::from(jpeg_bytes),
+        width,
+        height,
+        thumb_url: encode_data_url("image/jpeg", &thumb_bytes),
+        rotation: 0,
+        quad,
+        auto_detected_quad: quad,
+        crop_revision: 0,
+        filter: ScanFilterId::Superscan,
+        adj: ScanAdjustments::default(),
+        eraser: Vec::new(),
+    })
 }
 
 /// 1:1 port of `renderFilterThumbnailsFast` (`scannerFilters.ts` lines 140–177).
@@ -858,26 +919,21 @@ fn fit_canvas_display(canvas: &web_sys::HtmlCanvasElement) {
     if cw <= 0.0 || ch <= 0.0 {
         return;
     }
-    let wrap_opt = canvas
-        .parent_element()
-        .and_then(|frame| frame.parent_element());
-    let (raw_w, raw_h) = wrap_opt
-        .map(|wrap| {
-            let cw_el = wrap.client_width() as f64;
-            let ch_el = wrap.client_height() as f64;
-            if cw_el > 20.0 && ch_el > 20.0 {
-                (cw_el, ch_el)
-            } else {
-                let r = wrap.get_bounding_client_rect();
-                (r.width(), r.height())
-            }
-        })
-        .unwrap_or((720.0, 460.0));
-    let wrap_w = if raw_w > 20.0 { raw_w } else { 720.0 };
-    let wrap_h = if raw_h > 20.0 { raw_h } else { 460.0 };
-    let pad = if wrap_w < 500.0 { 12.0 } else { 20.0 };
-    let avail_w = (wrap_w - pad).max(120.0);
-    let avail_h = (wrap_h - pad).max(120.0);
+    let Some(wrap) = canvas.parent_element().and_then(|frame| frame.parent_element()) else {
+        return;
+    };
+    let style = web_sys::window().and_then(|win| win.get_computed_style(&wrap).ok().flatten());
+    let padding = |side: &str| {
+        style
+            .as_ref()
+            .and_then(|style| style.get_property_value(side).ok()?.trim_end_matches("px").parse().ok())
+            .unwrap_or(0.0)
+    };
+    let avail_w = wrap.client_width() as f64 - padding("padding-left") - padding("padding-right");
+    let avail_h = wrap.client_height() as f64 - padding("padding-top") - padding("padding-bottom");
+    if avail_w < 1.0 || avail_h < 1.0 {
+        return;
+    }
     let scale = (avail_w / cw).min(avail_h / ch);
     let disp_w = (cw * scale).round().max(1.0);
     let disp_h = (ch * scale).round().max(1.0);
@@ -1371,6 +1427,8 @@ pub fn CamScanner(
     // Modes & overlays
     let camera_active = RwSignal::new(false);
     let camera_error = RwSignal::new(Option::<String>::None);
+    let capture_pending = RwSignal::new(false);
+    let capture_error = RwSignal::new(Option::<&'static str>::None);
     let camera_stream = RwSignal::new(Option::<SendWrapperStream>::None);
     let arranging = RwSignal::new(false);
     let arrange_selected_id = RwSignal::new(Option::<String>::None);
@@ -1514,6 +1572,7 @@ pub fn CamScanner(
 
     let start_camera = move || {
         camera_error.set(None);
+        capture_error.set(None);
         let Some(win) = web_sys::window() else {
             return;
         };
@@ -1597,62 +1656,80 @@ pub fn CamScanner(
     };
 
     let capture_camera_frame = move |_| {
-        let Some(video) = video_ref.get() else {
-            return;
-        };
-        let vw = video.video_width();
-        let vh = video.video_height();
-        if vw == 0 || vh == 0 {
+        if capture_pending.get_untracked() {
             return;
         }
-        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-            return;
-        };
-        let Ok(el) = doc.create_element("canvas") else {
-            return;
-        };
-        let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
-            return;
-        };
-        let cap_scale = (3072.0 / (vw.max(vh) as f64)).min(1.0);
-        let cw = ((vw as f64) * cap_scale).round().max(16.0) as u32;
-        let ch = ((vh as f64) * cap_scale).round().max(16.0) as u32;
-        canvas.set_width(cw);
-        canvas.set_height(ch);
-        let Some(ctx) = canvas
-            .get_context("2d")
-            .ok()
-            .flatten()
-            .and_then(|c| c.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
-        else {
-            return;
-        };
-        let _ = ctx.draw_image_with_html_video_element_and_dw_and_dh(
-            &video,
-            0.0,
-            0.0,
-            cw as f64,
-            ch as f64,
-        );
-        let Ok(img_data) = ctx.get_image_data(0.0, 0.0, cw as f64, ch as f64) else {
-            return;
-        };
-        let raw_rgba = img_data.data().to_vec();
-        let Ok(png) = encode_rgba_png(&raw_rgba, cw, ch) else {
-            return;
+        capture_error.set(None);
+        let snapshot = (|| {
+            let not_ready = "The camera is not ready yet. Wait for the preview and try again.";
+            let unavailable = "Could not capture the camera frame. Retry or upload an image.";
+            let video = video_ref.get_untracked().ok_or(not_ready)?;
+            let (vw, vh) = (video.video_width(), video.video_height());
+            if video.ready_state() < 2 || vw == 0 || vh == 0 {
+                return Err(not_ready);
+            }
+            let doc = web_sys::window().and_then(|w| w.document()).ok_or(unavailable)?;
+            let canvas = doc
+                .create_element("canvas")
+                .ok()
+                .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+                .ok_or(unavailable)?;
+            let scale = (3072.0 / f64::from(vw.max(vh))).min(1.0);
+            let cw = (f64::from(vw) * scale).round().max(1.0) as u32;
+            let ch = (f64::from(vh) * scale).round().max(1.0) as u32;
+            canvas.set_width(cw);
+            canvas.set_height(ch);
+            let ctx = canvas
+                .get_context("2d")
+                .ok()
+                .flatten()
+                .and_then(|c| c.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
+                .ok_or(unavailable)?;
+            ctx.draw_image_with_html_video_element_and_dw_and_dh(
+                &video, 0.0, 0.0, f64::from(cw), f64::from(ch),
+            )
+            .map_err(|_| unavailable)?;
+            Ok((ctx, cw, ch))
+        })();
+        let (ctx, cw, ch) = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(message) => {
+                capture_error.set(Some(message));
+                return;
+            }
         };
         let st = settings.get_untracked();
         let auto_orient = st.scan_auto_orient_on_import.unwrap_or(true);
         let auto_crop = st.scan_auto_crop_on_import.unwrap_or(true);
-        let next_num = pages.get_untracked().len() + 1;
-        if let Some(item) =
-            ingest_raw_page_bytes(png, format!("Scan {next_num}"), auto_orient, auto_crop)
-        {
-            let id = item.id.clone();
-            pages.update(|list| list.push(item));
-            active_id.set(Some(id));
-            toast.success(format!("Page {next_num} captured."));
-        }
+        capture_pending.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            yield_browser_paint().await;
+            if camera_active.try_get_untracked() != Some(true) {
+                return;
+            }
+            let next_num = pages.with_untracked(|list| list.len()) + 1;
+            let item = ctx
+                .get_image_data(0.0, 0.0, f64::from(cw), f64::from(ch))
+                .ok()
+                .and_then(|pixels| RgbaImage::from_raw(cw, ch, pixels.data().0))
+                .and_then(|frame| {
+                    scan_camera_frame(frame, format!("Scan {next_num}"), auto_orient, auto_crop).ok()
+                });
+            capture_pending.set(false);
+            if let Some(item) = item {
+                let needs_crop = auto_crop && item.quad.is_none();
+                let id = item.id.clone();
+                pages.update(|list| list.push(item));
+                active_id.set(Some(id));
+                if needs_crop {
+                    toast.info(format!("Page {next_num} captured. No clear edges found; use Crop to adjust manually."));
+                } else {
+                    toast.success(format!("Page {next_num} captured."));
+                }
+            } else {
+                capture_error.set(Some("Could not process this capture. Retry or upload an image."));
+            }
+        });
     };
 
     let handle_file_list = move |file_list: web_sys::FileList| {
@@ -4489,11 +4566,20 @@ pub fn CamScanner(
                                 <span>{b}</span>
                             </div>
                         })}
+                        <Show when=move || capture_pending.get()>
+                            <div class="scanner-busy" role="status">
+                                <Icon kind=IconKind::Loader2 size=15 class="spin" />
+                                <span>"Processing captured page…"</span>
+                            </div>
+                        </Show>
+                        {move || capture_error.get().map(|message| view! {
+                            <div class="scanner-camera-error" role="alert">{message}</div>
+                        })}
                         <div class="scanner-camera">
                             <video node_ref=video_ref playsinline muted class="scanner-camera-video" />
                             <div class="scanner-camera-hint">"Position the page inside the frame, then tap the shutter."</div>
                             <div class="scanner-camera-actions">
-                                <button type="button" class="btn quiet btn-sm" on:click=move |_| stop_camera()>
+                                <button type="button" class="btn quiet btn-sm" disabled=move || capture_pending.get() on:click=move |_| stop_camera()>
                                     <Icon kind=IconKind::X size=15 /><span>"Done"</span>
                                 </button>
                                 <button
@@ -4501,6 +4587,7 @@ pub fn CamScanner(
                                     class="scanner-shutter"
                                     aria-label="Capture page"
                                     title="Capture page"
+                                    disabled=move || capture_pending.get()
                                     on:click=capture_camera_frame
                                 >
                                     <Icon kind=IconKind::ScanLine size=24 />
@@ -4509,6 +4596,7 @@ pub fn CamScanner(
                                     type="button"
                                     class="btn quiet btn-sm"
                                     title="Upload images or a PDF instead"
+                                    disabled=move || capture_pending.get()
                                     on:click=move |_| {
                                         if let Some(inp) = camera_file_input_ref.get() {
                                             inp.click();
@@ -4975,12 +5063,13 @@ pub fn CamScanner(
                                 if !erase_mode.get() && !crop_mode.get() {
                                     view! {
                                         <div class="field-group">
-                                            <button type="button" class="btn secondary btn-sm" on:click=move |_| start_camera()>
+                                            <button type="button" class="btn secondary btn-sm" aria-label="Camera" on:click=move |_| start_camera()>
                                                 <Icon kind=IconKind::Camera size=15 /><span class="hide-sm">"Camera"</span>
                                             </button>
                                             <button
                                                 type="button"
                                                 class="btn secondary btn-sm"
+                                                aria-label="Add images or PDF"
                                                 on:click=move |_| {
                                                     if let Some(inp) = file_input_ref.get() {
                                                         inp.click();
@@ -4993,6 +5082,7 @@ pub fn CamScanner(
                                                 type="button"
                                                 class="btn secondary btn-sm"
                                                 disabled=move || pages.with(|p| p.len()) < 2
+                                                aria-label="Rearrange pages"
                                                 title=move || if pages.with(|p| p.len()) < 2 { "Add at least two pages to rearrange" } else { "Reorder pages" }
                                                 on:click=move |_| {
                                                     crop_mode.set(false);
