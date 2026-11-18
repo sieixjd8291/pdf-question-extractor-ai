@@ -3311,16 +3311,21 @@ pub fn CamScanner(
        Clean-Up / Stain Eraser Handlers (`CamScanner.tsx` lines 1029–1429)
        ------------------------------------------------------------------ */
 
-    let update_erase_ring = move |client_x: f32, client_y: f32| {
-        let Some(layer) = erase_layer_ref.get_untracked() else {
-            return;
-        };
-        let Some(ring) = erase_ring_ref.get_untracked() else {
-            return;
-        };
-        let Some(ring_el) = ring.dyn_ref::<web_sys::HtmlElement>() else {
-            return;
-        };
+    let update_erase_cursor = move |client_x: f32, client_y: f32| -> Option<(f32, f32)> {
+        let canvas = preview_canvas_ref.get_untracked()?;
+        let el: &web_sys::Element = &canvas;
+        let canvas_rect = el.get_bounding_client_rect();
+        let rw = canvas_rect.width() as f32;
+        let rh = canvas_rect.height() as f32;
+        let x = client_x - canvas_rect.left() as f32;
+        let y = client_y - canvas_rect.top() as f32;
+        if rw < 2.0 || rh < 2.0 || x < 0.0 || x > rw || y < 0.0 || y > rh {
+            hide_erase_ring();
+            return None;
+        }
+        let layer = erase_layer_ref.get_untracked()?;
+        let ring = erase_ring_ref.get_untracked()?;
+        let ring_el = ring.dyn_ref::<web_sys::HtmlElement>()?;
         let rect = layer.get_bounding_client_rect();
         let lx = client_x - (rect.left() as f32);
         let ly = client_y - (rect.top() as f32);
@@ -3337,6 +3342,7 @@ pub fn CamScanner(
             &format!("translate3d({:.1}px, {:.1}px, 0)", lx - half, ly - half),
         );
         let _ = style.set_property("opacity", "1");
+        Some((x / rw, y / rh))
     };
 
     let flush_pending_erase_dabs = move || {
@@ -3521,21 +3527,6 @@ pub fn CamScanner(
 
     // Normalize pointer coordinates against `preview_canvas_ref.getBoundingClientRect()`,
     // which automatically accounts for zoom & pan CSS transforms (`CamScanner.tsx` line 1109)!
-    let erase_pointer_pos = move |client_x: f32, client_y: f32| -> Option<(f32, f32)> {
-        let canvas = preview_canvas_ref.get_untracked()?;
-        let el: &web_sys::Element = &canvas;
-        let rect = el.get_bounding_client_rect();
-        let rw = rect.width() as f32;
-        let rh = rect.height() as f32;
-        if rw < 2.0 || rh < 2.0 {
-            return None;
-        }
-        Some((
-            ((client_x - (rect.left() as f32)) / rw).clamp(0.0, 1.0),
-            ((client_y - (rect.top() as f32)) / rh).clamp(0.0, 1.0),
-        ))
-    };
-
     // Constant screen-size brush divided by zoomed display size (`CamScanner.tsx` line 1125)
     let brush_norm_radius = move || -> f32 {
         let Some(canvas) = preview_canvas_ref.get_untracked() else {
@@ -3619,11 +3610,10 @@ pub fn CamScanner(
             return;
         }
 
-        let Some((nx, ny)) = erase_pointer_pos(cx, cy) else {
+        let Some((nx, ny)) = update_erase_cursor(cx, cy) else {
             return;
         };
         ev.prevent_default();
-        update_erase_ring(cx, cy);
         let r_norm = brush_norm_radius();
         let feather = Some(brush_feather_px());
         let mode = Some(cleanup_brush.get_untracked());
@@ -3689,13 +3679,7 @@ pub fn CamScanner(
             return;
         }
 
-        update_erase_ring(cx, cy);
-
-        let has_draft = stroke_draft.with_untracked(|d| d.is_some());
-        if !has_draft {
-            return;
-        }
-        let Some((nx, ny)) = erase_pointer_pos(cx, cy) else {
+        let Some((nx, ny)) = update_erase_cursor(cx, cy) else {
             return;
         };
         let r_norm = brush_norm_radius();
@@ -5246,7 +5230,7 @@ pub fn CamScanner(
                                                         wy,
                                                         zoom_pct.get_untracked() * factor,
                                                     );
-                                                    update_erase_ring(wx, wy);
+                                                    let _ = update_erase_cursor(wx, wy);
                                                 }
                                             >
                                                 <div
