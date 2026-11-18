@@ -25,7 +25,7 @@ use pdf_studio_core::types::{
     ActivityEntry, ActivityStatus, AppMode, ExtractionSettings, ScanMargin, ScanPageSize,
     ScanQualityPreset, ToolMode,
 };
-use pdf_studio_cv::edge_detector::{detect_scanner_crop_rgba, prepare_local_edges, LocalEdgeField};
+use pdf_studio_cv::edge_detector::detect_scanner_crop_rgba;
 use pdf_studio_cv::eraser::{apply_erase_strokes_rgba, EraseMode, ErasePoint, ScanEraseStroke};
 use pdf_studio_cv::filters::{enhance_rgba_pixels, ScanAdjustments, ScanFilterId};
 use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
@@ -641,14 +641,11 @@ fn make_thumbnail_data_url(jpeg_bytes: &[u8], max_edge: u32) -> String {
     encode_data_url("image/jpeg", jpeg_bytes)
 }
 
-fn detect_quad_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<ScanQuad> {
+fn detect_crop_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<(ScanQuad, bool)> {
     let (rgba, w, h) = decode_rotated_rgba(jpeg_bytes, rotation, 840).ok()?;
-    let spread = detect_scanner_crop_rgba(&rgba, w as usize, h as usize);
-    if spread.confident && pdf_studio_cv::warp::is_sane_auto_quad(&spread.full_quad) {
-        Some(spread.full_quad)
-    } else {
-        Some(FULL_IMAGE_QUAD)
-    }
+    let detection = detect_scanner_crop_rgba(&rgba, w as usize, h as usize);
+    (detection.confident && pdf_studio_cv::warp::is_sane_auto_quad(&detection.full_quad))
+        .then_some((detection.full_quad, detection.is_two_page))
 }
 
 /// 1:1 port of `renderFilterThumbnailsFast` (`scannerFilters.ts` lines 140–177).
@@ -1263,7 +1260,6 @@ pub fn CamScanner(
     let snap_lock = RwSignal::new(Option::<SnapLock>::None);
     let snap_haptic_fired = RwSignal::new(false);
     let crop_drag = RwSignal::new(Option::<CropDragState>::None);
-    let local_edge_field = RwSignal::new(Option::<LocalEdgeField>::None);
 
     // Clean-up / Stain Eraser mode state
     let erase_mode = RwSignal::new(false);
@@ -1428,12 +1424,8 @@ pub fn CamScanner(
         } else {
             normalize_exif_image_bytes(&raw_bytes)?
         };
-        let detected = detect_quad_for_bytes(&jpeg_bytes, 0);
-        let initial_quad = if auto_crop {
-            detected.filter(|q| !same_quad(q, &FULL_IMAGE_QUAD))
-        } else {
-            None
-        };
+        let detected = detect_crop_for_bytes(&jpeg_bytes, 0).map(|(quad, _)| quad);
+        let initial_quad = if auto_crop { detected } else { None };
         let thumb_url = make_thumbnail_data_url(&jpeg_bytes, 160);
         Some(ScanPageItem {
             id: next_uid("scan"),
@@ -1997,9 +1989,6 @@ pub fn CamScanner(
             crop_draft.update(|q| *q = rotate_quad(q, cw_steps));
             snapped_corner.set(None);
             snap_lock.set(None);
-            if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, next_rot, 720) {
-                local_edge_field.set(Some(prepare_local_edges(&rgba, w as usize, h as usize)));
-            }
         }
         erase_redo_stacks.update(|map| {
             if let Some(stack) = map.get_mut(&cur.id) {
@@ -2052,27 +2041,17 @@ pub fn CamScanner(
             return;
         }
         busy.set(Some("Detecting page edges…".to_string()));
-        if let Some(q) = detect_quad_for_bytes(&cur.jpeg_bytes, cur.rotation) {
-            let is_full = same_quad(&q, &FULL_IMAGE_QUAD);
-            let pid = cur.id.clone();
+        let detected = detect_crop_for_bytes(&cur.jpeg_bytes, cur.rotation);
+        busy.set(None);
+        if let Some((quad, is_spread)) = detected {
             pages.update(|list| {
-                if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
-                    if !is_full {
-                        item.quad = Some(q);
-                    } else if item.crop_revision == 0 {
-                        item.quad = None;
-                    }
-                    item.auto_detected_quad = Some(q);
+                if let Some(item) = list.iter_mut().find(|item| item.id == cur.id) {
+                    item.quad = Some(quad);
+                    item.auto_detected_quad = Some(quad);
                 }
             });
-            busy.set(None);
-            if is_full {
-                toast.info("No clear page edges found. Open Crop to set them manually.");
-            } else {
-                toast.success("Page auto-cropped.");
-            }
+            toast.success(if is_spread { "Two-page spread auto-cropped." } else { "Page auto-cropped." });
         } else {
-            busy.set(None);
             toast.info("No clear page edges found. Open Crop to set them manually.");
         }
     };
@@ -2153,26 +2132,25 @@ pub fn CamScanner(
                     done: false,
                 }));
                 yield_browser_paint().await;
-                if let Some(q) = detect_quad_for_bytes(&p.jpeg_bytes, p.rotation) {
-                    let applied = if same_quad(&q, &FULL_IMAGE_QUAD) {
-                        None
-                    } else {
-                        cropped += 1;
-                        Some(q)
-                    };
-                    let pid = p.id.clone();
+                if let Some((quad, _)) = detect_crop_for_bytes(&p.jpeg_bytes, p.rotation) {
+                    let mut applied = false;
                     pages.update(|list| {
-                        if let Some(item) = list.iter_mut().find(|x| x.id == pid && x.crop_revision == 0) {
-                            item.quad = applied;
-                            item.auto_detected_quad = Some(q);
+                        if let Some(item) = list.iter_mut().find(|item| {
+                            item.id == p.id && item.rotation == p.rotation && item.crop_revision == 0
+                        }) {
+                            item.quad = Some(quad);
+                            item.auto_detected_quad = Some(quad);
+                            applied = true;
                         }
                     });
-                    if crop_mode.get_untracked()
-                        && active_page.get_untracked().map(|a| a.id == p.id).unwrap_or(false)
-                        && crop_drag.get_untracked().is_none()
-                    {
-                        if let Some(aq) = applied {
-                            crop_draft.set(aq);
+                    if applied {
+                        cropped += 1;
+                        if crop_mode.get_untracked()
+                            && active_id.get_untracked().as_ref() == Some(&p.id)
+                            && !crop_manual.get_untracked()
+                            && crop_drag.get_untracked().is_none()
+                        {
+                            crop_draft.set(quad);
                         }
                     }
                 }
@@ -2665,11 +2643,6 @@ pub fn CamScanner(
         snap_lock.set(None);
         focused_corner.set(None);
         active_handle.set(None);
-        if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, cur.rotation, 720) {
-            local_edge_field.set(Some(prepare_local_edges(&rgba, w as usize, h as usize)));
-        } else {
-            local_edge_field.set(None);
-        }
         crop_mode.set(true);
     };
 
@@ -2729,26 +2702,27 @@ pub fn CamScanner(
         crop_manual.set(false);
         snapped_corner.set(None);
         snap_lock.set(None);
-        if let Ok((rgba, w, h)) = decode_rotated_rgba(&next.jpeg_bytes, next.rotation, 720) {
-            local_edge_field.set(Some(prepare_local_edges(&rgba, w as usize, h as usize)));
-        }
     };
 
     let detect_crop_now = move |_| {
         let Some(cur) = active_page.get_untracked() else {
             return;
         };
-        if let Some(q) = detect_quad_for_bytes(&cur.jpeg_bytes, cur.rotation) {
-            crop_draft.set(q);
+        if let Some((quad, is_spread)) = detect_crop_for_bytes(&cur.jpeg_bytes, cur.rotation) {
+            crop_draft.set(quad);
             crop_manual.set(false);
             snapped_corner.set(None);
             snap_lock.set(None);
             pages.update(|list| {
                 if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
-                    item.auto_detected_quad = Some(q);
+                    item.auto_detected_quad = Some(quad);
                 }
             });
-            toast.success("Page edges detected — adjust if needed.");
+            toast.success(if is_spread {
+                "Two-page spread edges detected — adjust if needed."
+            } else {
+                "Page edges detected — adjust if needed."
+            });
         } else {
             toast.error("Could not detect the page edges. Drag the corners manually.");
         }
@@ -2895,29 +2869,13 @@ pub fn CamScanner(
                     snap_lock.set(None);
 
                     if let Some(auto_q) =
-                        active_page.get_untracked().and_then(|p| p.auto_detected_quad)
+                        active_page.with_untracked(|page| page.as_ref().and_then(|p| p.auto_detected_quad))
                     {
                         let target = corner_get(&auto_q, corner);
                         let d_px = ((raw_x - target.x) * rw).hypot((raw_y - target.y) * rh);
                         if d_px <= 22.0 {
                             snap_lock.set(Some(SnapLock { a: target, b: None }));
                             crop_draft.update(|q| corner_set(q, corner, target));
-                            mark_snapped(corner);
-                            return;
-                        }
-                    }
-                    if let Some(field) = local_edge_field.get_untracked() {
-                        if let Some(ridge_pt) = field.snap_point_to_ridge(
-                            Pt2 { x: raw_x, y: raw_y },
-                            rw,
-                            rh,
-                            22.0,
-                        ) {
-                            snap_lock.set(Some(SnapLock {
-                                a: ridge_pt,
-                                b: None,
-                            }));
-                            crop_draft.update(|q| corner_set(q, corner, ridge_pt));
                             mark_snapped(corner);
                             return;
                         }
@@ -2968,10 +2926,14 @@ pub fn CamScanner(
                         }
                     }
                     snap_lock.set(None);
-                    if let Some(field) = local_edge_field.get_untracked() {
-                        if let Some((sa, sb)) =
-                            field.snap_edge_to_ridge(raw_a, raw_b, rect_w, rect_h, 22.0)
-                        {
+                    if let Some(auto_q) =
+                        active_page.with_untracked(|page| page.as_ref().and_then(|p| p.auto_detected_quad))
+                    {
+                        let sa = corner_get(&auto_q, ca);
+                        let sb = corner_get(&auto_q, cb);
+                        let da = ((raw_a.x - sa.x) * rw).hypot((raw_a.y - sa.y) * rh);
+                        let db = ((raw_b.x - sb.x) * rw).hypot((raw_b.y - sb.y) * rh);
+                        if da.max(db) <= 22.0 {
                             snap_lock.set(Some(SnapLock { a: sa, b: Some(sb) }));
                             crop_draft.update(|q| {
                                 corner_set(q, ca, sa);
@@ -4695,22 +4657,28 @@ pub fn CamScanner(
                                                                 />
                                                             </g>
                                                         })}
-                                                        {snapped_corner.get().map(|sc| {
-                                                            let spt = corner_get(&q, sc);
-                                                            view! {
-                                                                <g class="scanner-snap-reticle">
+                                                        {snap_lock.get().map(|lock| view! {
+                                                            <g class="scanner-snap-reticle" stroke="#10b981" stroke-width="2">
+                                                                {lock.b.map(|b| view! {
+                                                                    <line
+                                                                        x1=(lock.a.x * 100.0).to_string()
+                                                                        y1=(lock.a.y * 100.0).to_string()
+                                                                        x2=(b.x * 100.0).to_string()
+                                                                        y2=(b.y * 100.0).to_string()
+                                                                        vector-effect="non-scaling-stroke"
+                                                                    />
+                                                                })}
+                                                                {lock.b.is_none().then(|| view! {
                                                                     <circle
-                                                                        cx=(spt.x * 100.0).to_string()
-                                                                        cy=(spt.y * 100.0).to_string()
+                                                                        cx=(lock.a.x * 100.0).to_string()
+                                                                        cy=(lock.a.y * 100.0).to_string()
                                                                         r="3.5"
                                                                         fill="none"
-                                                                        stroke="#10b981"
-                                                                        stroke-width="1"
                                                                         stroke-dasharray="1.2 1.2"
                                                                         vector-effect="non-scaling-stroke"
                                                                     />
-                                                                </g>
-                                                            }
+                                                                })}
+                                                            </g>
                                                         })}
                                                     </svg>
 
@@ -4843,7 +4811,7 @@ pub fn CamScanner(
                                                         type="button"
                                                         aria-pressed=move || edge_snapping.get().to_string()
                                                         title=move || if edge_snapping.get() {
-                                                            "Edge snapping is ON (auto-aligns to high-contrast edges)"
+                                                            "Edge snapping is ON (aligns to detected crop edges)"
                                                         } else {
                                                             "Edge snapping is OFF"
                                                         }
