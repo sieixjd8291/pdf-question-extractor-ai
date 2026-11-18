@@ -27,8 +27,13 @@
 - Build/Verification Status: Rust toolchain (`cargo` / `rustup`) is not installed in the v0 Linux sandbox (`CARGO_NOT_INSTALLED_IN_SANDBOX`); all types, imports, struct fields (`DetectedDocumentSpread::confident`), and cross-crate signatures (`pdf-studio-cv` <-> `pdf-studio-web`) were audited line-by-line for clean first-try compilation, plus unit tests added in `crates/pdf-studio-cv/src/lib.rs`.
 - Blocker / Error: None (paused cleanly after Milestone 3 per `creditsafe` Hard Stop rules).
 
+## Milestone 4 progress (paused, not verified)
+- Modified `crates/pdf-studio-export/src/pdf_writer.rs`: extracted `PdfImagePage::with_fitted_placement(margin_pt)` so existing RGB JPEG bytes can be fitted in PDF page points without re-encoding. `from_rgba_fitted` uses the same placement math as before. No CamScanner code changed this turn.
+- `git diff --check` passed for the writer change. `cargo` is unavailable, so Rust compilation and export behavior were not verified. This partial change and the continuation update are local on `v0/camscanner-fixes` (HEAD `4911bef`), not committed or pushed.
+
 ## Remaining Milestones (In Order)
 - [ ] **Milestone 4 (Task 4 — FINAL): Fix PDF & JPEG Export Quality (Preserve Input Fidelity)**
+  - **Resume at `run_export` (~3372) in `cam_scanner.rs`.** The current render already uses `max_edge = 0` and only resizes when explicit compression is set. Preserve that behavior. For Best/Balanced without compression, reuse valid untouched Original JPEG bytes for JPG, and reuse only compatible 8-bit RGB JPEGs for PDF (`/DeviceRGB`); use the new `with_fitted_placement` there. Edited pages and non-JPEG sources still need rendering. Avoid accumulating full-resolution RGBA for all pages by encoding one page at a time if practical.
   - **Target files & exact starting points:**
     1. `crates/pdf-studio-web/src/tools/cam_scanner.rs` — read ONLY around `ingest_raw_page_bytes` (~line 1410), `base_jpeg_quality` / `decode_rotated_rgba` / `render_scan_page_rgba` (~lines 540–645), and `run_export` (~line 3350): eliminate lossy intermediate downscaling, double JPEG re-encoding on untouched/Original pages, or aggressive dimension caps during **Best** and **Balanced** PDF/JPEG/PNG export.
     2. `crates/pdf-studio-export/src/pdf_writer.rs` (`PdfImagePage::from_rgba_fitted` / JPEG embedding) — read this file and ensure **Best** and **Balanced** quality presets preserve full input pixel dimensions, crispness, high JPEG quality / direct JPEG passthrough where applicable, and proper PDF page point scaling without low-DPI rasterization.

@@ -72,25 +72,30 @@ impl PdfImagePage {
         margin_pt: f32,
         jpeg_quality: u8,
     ) -> Result<Self, String> {
-        let mut page = Self::from_rgba(
+        Ok(Self::from_rgba(
             rgba,
             pixel_width,
             pixel_height,
             width_pt,
             height_pt,
             jpeg_quality,
-        )?;
-        let avail_w = (width_pt - margin_pt * 2.0).max(1.0);
-        let avail_h = (height_pt - margin_pt * 2.0).max(1.0);
-        let pw = (pixel_width.max(1)) as f32;
-        let ph = (pixel_height.max(1)) as f32;
+        )?
+        .with_fitted_placement(margin_pt))
+    }
+
+    /// Fits the embedded image in page points without changing its pixel dimensions or JPEG bytes.
+    pub fn with_fitted_placement(mut self, margin_pt: f32) -> Self {
+        let avail_w = (self.width_pt - margin_pt * 2.0).max(1.0);
+        let avail_h = (self.height_pt - margin_pt * 2.0).max(1.0);
+        let pw = self.pixel_width.max(1) as f32;
+        let ph = self.pixel_height.max(1) as f32;
         let fit = (avail_w / pw).min(avail_h / ph);
         let dw = (pw * fit).max(1.0);
         let dh = (ph * fit).max(1.0);
-        let dx = (width_pt - dw) * 0.5;
-        let dy = (height_pt - dh) * 0.5;
-        page.draw_rect = Some([dx, dy, dw, dh]);
-        Ok(page)
+        let dx = (self.width_pt - dw) * 0.5;
+        let dy = (self.height_pt - dh) * 0.5;
+        self.draw_rect = Some([dx, dy, dw, dh]);
+        self
     }
 }
 
