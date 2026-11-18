@@ -1692,7 +1692,7 @@ fn analyze_dynamic_image_orientation(
 
     let mut detected_rotation;
     let text_axis: &'static str;
-    let mut confidence: f64;
+    let confidence: f64;
     let mut reason: String;
     let mut ascender_polarity_score = 0.0f64;
 
