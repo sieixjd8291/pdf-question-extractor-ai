@@ -3374,10 +3374,10 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 /* Manual clean-up eraser (Adobe Scan–style nearest-color brush) */
 .scanner-erase-layer { position: absolute; inset: 0; z-index: 5; touch-action: none; cursor: none; }
 .scanner-erase-ring {
-  position: absolute; left: -100px; top: -100px; width: 22px; height: 22px;
+  position: absolute; left: 0; top: 0; width: 22px; height: 22px;
   border-radius: 50%; border: 1.5px solid rgba(255, 255, 255, 0.95);
   box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.65), inset 0 0 0 1px rgba(15, 23, 42, 0.45);
-  transform: translate(-50%, -50%); pointer-events: none; opacity: 0;
+  transform: translate3d(-200px, -200px, 0); will-change: transform; pointer-events: none; opacity: 0;
 }
 .scanner-erase-ring[data-mode="restore"] {
   border-color: rgba(110, 231, 183, 0.98);
