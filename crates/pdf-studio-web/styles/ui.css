@@ -2949,6 +2949,8 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   position: relative; background: var(--muted); border: 1px solid var(--line); border-radius: var(--r-lg);
   padding: 8px; display: grid; place-items: center; flex: 1; min-height: 0; overflow: hidden;
 }
+/* Keep edge handles and their focus rings inside the clipped canvas wrap. */
+.scanner-page.editor-mode.crop-active .scanner-canvas-wrap { padding: 32px; }
 .scanner-page.editor-mode .scanner-side {
   flex: 0 0 250px; display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; overflow: hidden;
 }
@@ -3739,7 +3741,6 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .scanner-page.editor-mode .scanner-workspace { display: contents; }
   .scanner-page.editor-mode .scanner-preview-col { order: 1; flex: 1 0 auto; }
   .scanner-page.editor-mode .scanner-canvas-wrap { contain: size; min-height: 150px; }
-  .scanner-page.editor-mode.crop-active .scanner-canvas-wrap { padding: 28px; }
   .scanner-page.editor-mode .scanner-strip { order: 2; flex-shrink: 0; }
   .scanner-page.editor-mode .scanner-side { order: 3; display: none; }
   .scanner-page.editor-mode .scanner-side.sheet-open { display: flex; flex-direction: column; gap: 4px; }
@@ -3812,11 +3813,7 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   }
   .scanner-crop-tool-btn:hover { background: var(--hover); }
   .scanner-crop-tool-btn.active { background: var(--surface); }
-  .scanner-crop-done-btn,
-  .scanner-crop-actions .btn.primary {
-    width: 100%;
-    flex: none;
-    order: 10;
+  .scanner-crop-done-btn {
     min-height: 44px;
     font-weight: 600;
     font-size: 14px;
