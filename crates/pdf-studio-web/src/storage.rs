@@ -338,13 +338,20 @@ pub fn load_local_workspace() -> LatexWorkspaceState {
             return migrated;
         }
     }
-    let legacy_seed = storage_get(LEGACY_DRAFT_KEY);
-    fresh_workspace_with_seed(
-        legacy_seed.as_deref(),
-        next_uid("proj"),
-        next_uid("file"),
-        now_ms(),
-    )
+    if let Some(draft) = storage_get(LEGACY_DRAFT_KEY)
+        .filter(|draft| !draft.trim().is_empty())
+    {
+        return fresh_workspace_with_seed(
+            Some(&draft),
+            next_uid("proj"),
+            next_uid("file"),
+            now_ms(),
+        );
+    }
+    LatexWorkspaceState {
+        tree: Vec::new(),
+        active_file_id: None,
+    }
 }
 
 pub fn save_local_workspace(state: &LatexWorkspaceState) {
