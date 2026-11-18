@@ -3327,6 +3327,9 @@ pub fn CamScanner(
         let diam = brush_px.get_untracked() * 2;
         let half = (diam as f32) * 0.5;
         let style = ring_el.style();
+        let _ = style.set_property("left", "0px");
+        let _ = style.set_property("top", "0px");
+        let _ = style.set_property("box-sizing", "border-box");
         let _ = style.set_property("width", &format!("{diam}px"));
         let _ = style.set_property("height", &format!("{diam}px"));
         let _ = style.set_property(
@@ -5235,12 +5238,15 @@ pub fn CamScanner(
                                                 on:pointerleave=move |_| hide_erase_ring()
                                                 on:wheel=move |ev: web_sys::WheelEvent| {
                                                     ev.prevent_default();
+                                                    let wx = ev.client_x() as f32;
+                                                    let wy = ev.client_y() as f32;
                                                     let factor = (-(ev.delta_y() as f32) * 0.0015).exp();
                                                     zoom_at_point(
-                                                        ev.client_x() as f32,
-                                                        ev.client_y() as f32,
+                                                        wx,
+                                                        wy,
                                                         zoom_pct.get_untracked() * factor,
                                                     );
+                                                    update_erase_ring(wx, wy);
                                                 }
                                             >
                                                 <div
