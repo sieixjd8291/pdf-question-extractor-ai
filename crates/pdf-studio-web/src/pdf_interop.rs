@@ -21,7 +21,10 @@ use pdf_studio_core::types::{
 };
 use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfBookmark, PdfImagePage};
 use pdf_studio_export::zip_writer::ZipBuilder;
-use pdf_studio_orient::{analyze_and_correct_buffer_orientation, OrientationEngineOptions};
+use pdf_studio_orient::{
+    analyze_and_correct_buffer_orientation, analyze_rgba_orientation, normalize_exif_buffer,
+    OrientationEngineOptions,
+};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -377,22 +380,16 @@ pub fn auto_orient_image_bytes(bytes: &[u8]) -> (Vec<u8>, u32, u32, u16, String)
     if let Ok(res) = analyze_and_correct_buffer_orientation(bytes, &opts) {
         let angle = res.detected_rotation.as_u16();
         let reason = res.reason;
-        if angle == 0 || res.corrected_buffer.is_none() {
+        if angle == 0 && !res.exif_applied {
             if let Ok(img) = image::load_from_memory(bytes) {
                 let (w, h) = img.dimensions();
                 return (bytes.to_vec(), w, h, 0, reason);
             }
         }
-        let out_bytes = res.corrected_buffer.unwrap_or_else(|| bytes.to_vec());
-        if let Ok(img) = image::load_from_memory(&out_bytes) {
-            let (w, h) = img.dimensions();
-            let mut jpg = Vec::new();
-            let rgb = img.to_rgb8();
-            if JpegEncoder::new_with_quality(&mut jpg, 98)
-                .write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
-                .is_ok()
-            {
-                return (jpg, w, h, angle, reason);
+        if let Some(out_bytes) = res.corrected_buffer {
+            if let Ok(img) = image::load_from_memory(&out_bytes) {
+                let (w, h) = img.dimensions();
+                return (out_bytes, w, h, angle, reason);
             }
         }
     }
@@ -401,6 +398,21 @@ pub fn auto_orient_image_bytes(bytes: &[u8]) -> (Vec<u8>, u32, u32, u16, String)
         return (bytes.to_vec(), w, h, 0, "Upright".to_string());
     }
     (bytes.to_vec(), 800, 1000, 0, "Raw".to_string())
+}
+
+pub fn normalize_exif_image_bytes(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    normalize_exif_buffer(bytes)
+        .ok()
+        .map(|(out_bytes, w, h, _, _)| (out_bytes, w, h))
+}
+
+pub fn detect_rgba_orientation_angle(rgba: &[u8], width: u32, height: u32) -> (u16, String) {
+    let opts = OrientationEngineOptions {
+        return_rotated_buffer: false,
+        ..OrientationEngineOptions::default()
+    };
+    let res = analyze_rgba_orientation(rgba, width, height, &opts);
+    (res.detected_rotation.as_u16(), res.reason)
 }
 
 pub fn rotate_data_url_90(data_url: &str, cw_deg: u16) -> Result<(String, u32, u32), String> {

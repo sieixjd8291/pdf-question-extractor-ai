@@ -273,6 +273,7 @@ mod tests {
             }
         }
         let spread = super::edge_detector::detect_document_quad_rgba(&rgba, w, h);
+        assert!(spread.confident, "expected confident detection on clear sheet");
         // Expected normalized bounds: x in [0.15, 0.85], y in [0.15, 0.85]
         assert!((spread.full_quad.tl.x - 0.15).abs() < 0.03, "tl.x={}", spread.full_quad.tl.x);
         assert!((spread.full_quad.tl.y - 0.15).abs() < 0.03, "tl.y={}", spread.full_quad.tl.y);
@@ -288,6 +289,30 @@ mod tests {
         assert!(
             (snapped.x - 0.15).abs() < 0.025 || (snapped.y - 0.15).abs() < 0.025,
             "snapped={snapped:?}"
+        );
+    }
+
+    #[test]
+    fn edge_detector_falls_back_safely_on_already_cropped_text_page() {
+        let w = 220usize;
+        let h = 280usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                let header_bar = (40..=180).contains(&x) && (32..=42).contains(&y);
+                let text_line = (36..=184).contains(&x) && (y >= 64 && y <= 240) && (y % 16 < 2);
+                if header_bar || text_line {
+                    rgba[idx..idx + 4].copy_from_slice(&[24, 24, 28, 255]);
+                } else {
+                    rgba[idx..idx + 4].copy_from_slice(&[246, 245, 242, 255]);
+                }
+            }
+        }
+        let spread = super::edge_detector::detect_document_quad_rgba(&rgba, w, h);
+        assert!(
+            !spread.confident && spread.full_quad == super::warp::FULL_IMAGE_QUAD,
+            "expected full-frame fallback on clean page without desk borders, got {spread:?}"
         );
     }
 }
