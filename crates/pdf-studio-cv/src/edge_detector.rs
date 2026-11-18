@@ -1489,10 +1489,63 @@ fn is_effectively_full_frame(q: &ScanQuad) -> bool {
     area >= 0.968
 }
 
-/// Detects the primary document quadrilateral (and optional 2-page spread split)
-/// from an RGBA pixel buffer in 100% pure Rust, safely falling back to `FULL_IMAGE_QUAD`
-/// (`confident = false`) whenever clear document edges are absent.
+fn gutter_fraction(q: &ScanQuad, field: &EdgeField) -> Option<f32> {
+    let w = field.w as f32;
+    let h = field.h as f32;
+    let width = ((q.tr.x - q.tl.x) * w).hypot((q.tr.y - q.tl.y) * h)
+        + ((q.br.x - q.bl.x) * w).hypot((q.br.y - q.bl.y) * h);
+    let height = ((q.bl.x - q.tl.x) * w).hypot((q.bl.y - q.tl.y) * h)
+        + ((q.br.x - q.tr.x) * w).hypot((q.br.y - q.tr.y) * h);
+    if width < height * 1.12 {
+        return None;
+    }
+
+    let mut best = None;
+    let mut best_score = 0.0f32;
+    for column in 32..=48 {
+        let u = column as f32 / 80.0;
+        let mut hits = 0;
+        let mut score = 0.0;
+        for row in 0..16 {
+            let v = 0.12 + 0.76 * row as f32 / 15.0;
+            let lx = q.tl.x + (q.bl.x - q.tl.x) * v;
+            let ly = q.tl.y + (q.bl.y - q.tl.y) * v;
+            let rx = q.tr.x + (q.br.x - q.tr.x) * v;
+            let ry = q.tr.y + (q.br.y - q.tr.y) * v;
+            let sample = |x: f32| {
+                field.sample_rgb_clamped((lx + (rx - lx) * x) * w, (ly + (ry - ly) * x) * h)
+            };
+            let (left, left_y) = sample(u - 0.045);
+            let (right, right_y) = sample(u + 0.045);
+            let (_, center_y) = sample(u);
+            let contrast = left_y.min(right_y) - center_y;
+            if contrast >= 10.0
+                && chroma_paper_dist(left, left_y, field.paper_rgb) < 26.0
+                && chroma_paper_dist(right, right_y, field.paper_rgb) < 26.0
+            {
+                hits += 1;
+                score += contrast.min(32.0);
+            }
+        }
+        if hits >= 11 && score > best_score {
+            best = Some(u);
+            best_score = score;
+        }
+    }
+    best
+}
+
+/// Detects the primary document quadrilateral and falls back to the full image
+/// when clear document edges are absent.
 pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocumentSpread {
+    detect_document_quad(rgba, w, h, false)
+}
+
+pub fn detect_scanner_crop_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocumentSpread {
+    detect_document_quad(rgba, w, h, true)
+}
+
+fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -> DetectedDocumentSpread {
     let fallback_spread = DetectedDocumentSpread {
         full_quad: FULL_IMAGE_QUAD,
         is_two_page: false,
@@ -1517,10 +1570,22 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
     candidates.extend(generate_inward_ransac_candidates(&field, &mut rng));
 
     let mut best: Option<(ScanQuad, f32)> = None;
+    let mut best_spread: Option<(ScanQuad, f32, f32)> = None;
     for cand in &candidates {
         if let Some((nq, score)) = evaluate_quad_candidate(cand, &field) {
+            if require_gutter && is_effectively_full_frame(&nq) {
+                continue;
+            }
             if best.map(|(_, bs)| score > bs).unwrap_or(true) {
                 best = Some((nq, score));
+            }
+            if require_gutter
+                && score >= 0.60
+                && best_spread.map(|(_, bs, _)| score > bs).unwrap_or(true)
+            {
+                if let Some(gutter) = gutter_fraction(&nq, &field) {
+                    best_spread = Some((nq, score, gutter));
+                }
             }
         }
     }
@@ -1528,8 +1593,15 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
     let Some((best_quad, score)) = best else {
         return fallback_spread;
     };
-
-    let full_quad = refine_quad_to_ridges(&best_quad, &field).unwrap_or(best_quad);
+    let (selected, gutter) = match best_spread {
+        Some((quad, spread_score, gutter)) if spread_score >= score * 0.84 => {
+            (quad, Some(gutter))
+        }
+        _ => (best_quad, None),
+    };
+    let full_quad = refine_quad_to_ridges(&selected, &field)
+        .filter(|quad| !require_gutter || !is_effectively_full_frame(quad))
+        .unwrap_or(selected);
     if is_effectively_full_frame(&full_quad) {
         return fallback_spread;
     }
@@ -1544,15 +1616,19 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
         .hypot((full_quad.bl.y - full_quad.tl.y) * hf)
         + ((full_quad.br.x - full_quad.tr.x) * wf).hypot((full_quad.br.y - full_quad.tr.y) * hf))
         * 0.5;
-    let is_two_page = score >= 0.68 && qw >= qh * 1.25;
-    let (side_a_quad, side_b_quad) = if is_two_page {
+    let gutter = if require_gutter {
+        gutter
+    } else {
+        (score >= 0.68 && qw >= qh * 1.25).then_some(0.5)
+    };
+    let (side_a_quad, side_b_quad) = if let Some(u) = gutter {
         let mid_top = Pt2 {
-            x: (full_quad.tl.x + full_quad.tr.x) * 0.5,
-            y: (full_quad.tl.y + full_quad.tr.y) * 0.5,
+            x: full_quad.tl.x + (full_quad.tr.x - full_quad.tl.x) * u,
+            y: full_quad.tl.y + (full_quad.tr.y - full_quad.tl.y) * u,
         };
         let mid_btm = Pt2 {
-            x: (full_quad.bl.x + full_quad.br.x) * 0.5,
-            y: (full_quad.bl.y + full_quad.br.y) * 0.5,
+            x: full_quad.bl.x + (full_quad.br.x - full_quad.bl.x) * u,
+            y: full_quad.bl.y + (full_quad.br.y - full_quad.bl.y) * u,
         };
         (
             Some(ScanQuad {
@@ -1574,7 +1650,7 @@ pub fn detect_document_quad_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDoc
 
     DetectedDocumentSpread {
         full_quad,
-        is_two_page,
+        is_two_page: gutter.is_some(),
         side_a_quad,
         side_b_quad,
         confident: true,

@@ -1,7 +1,7 @@
 //! 100% Pure-Rust Leptos 0.7 CSR WASM port of `CamScanner.tsx`, `CompressDialog.tsx`,
 //! `CropMagnifier.tsx`, `ScannerProgressBubble.tsx`, `useProcessedThumbs.ts`, and `usePointerSort.ts`.
 //!
-//! Powered directly by `pdf-studio-cv` (`detect_document_quad_rgba`, `warp_quad_rgba`,
+//! Powered directly by `pdf-studio-cv` (`detect_scanner_crop_rgba`, `warp_quad_rgba`,
 //! `enhance_rgba_pixels`, `apply_erase_strokes_rgba`), `pdf-studio-orient`, and
 //! `pdf-studio-export` (`build_pdf_from_pages`, `build_docx_with_images_bytes`, `ZipBuilder`).
 
@@ -25,7 +25,7 @@ use pdf_studio_core::types::{
     ActivityEntry, ActivityStatus, AppMode, ExtractionSettings, ScanMargin, ScanPageSize,
     ScanQualityPreset, ToolMode,
 };
-use pdf_studio_cv::edge_detector::{detect_document_quad_rgba, prepare_local_edges, LocalEdgeField};
+use pdf_studio_cv::edge_detector::{detect_scanner_crop_rgba, prepare_local_edges, LocalEdgeField};
 use pdf_studio_cv::eraser::{apply_erase_strokes_rgba, EraseMode, ErasePoint, ScanEraseStroke};
 use pdf_studio_cv::filters::{enhance_rgba_pixels, ScanAdjustments, ScanFilterId};
 use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
@@ -643,7 +643,7 @@ fn make_thumbnail_data_url(jpeg_bytes: &[u8], max_edge: u32) -> String {
 
 fn detect_quad_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<ScanQuad> {
     let (rgba, w, h) = decode_rotated_rgba(jpeg_bytes, rotation, 840).ok()?;
-    let spread = detect_document_quad_rgba(&rgba, w as usize, h as usize);
+    let spread = detect_scanner_crop_rgba(&rgba, w as usize, h as usize);
     if spread.confident && pdf_studio_cv::warp::is_sane_auto_quad(&spread.full_quad) {
         Some(spread.full_quad)
     } else {
