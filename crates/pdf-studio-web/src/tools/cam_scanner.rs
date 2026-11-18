@@ -5440,7 +5440,7 @@ pub fn CamScanner(
                                                         }
                                                     >
                                                         <Icon kind=IconKind::Maximize2 size=14 />
-                                                        <span>"Whole image"</span>
+                                                        <span class="hide-sm">"Whole image"</span>
                                                     </button>
                                                     <button
                                                         type="button"
