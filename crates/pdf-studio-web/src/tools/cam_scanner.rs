@@ -187,6 +187,8 @@ struct ScanPageItem {
     rotation: u16, // 0 | 90 | 180 | 270
     quad: Option<ScanQuad>,
     auto_detected_quad: Option<ScanQuad>,
+    auto_spread_quad: Option<ScanQuad>,
+    auto_single_quad: Option<ScanQuad>,
     crop_revision: u32,
     filter: ScanFilterId,
     adj: ScanAdjustments,
@@ -641,11 +643,36 @@ fn make_thumbnail_data_url(jpeg_bytes: &[u8], max_edge: u32) -> String {
     encode_data_url("image/jpeg", jpeg_bytes)
 }
 
-fn detect_crop_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<(ScanQuad, bool)> {
+#[derive(Debug, Clone, Copy)]
+struct DetectedCropTargets {
+    primary: ScanQuad,
+    is_two_page: bool,
+    spread_quad: Option<ScanQuad>,
+    single_quad: Option<ScanQuad>,
+}
+
+fn detect_crop_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<DetectedCropTargets> {
     let (rgba, w, h) = decode_rotated_rgba(jpeg_bytes, rotation, 840).ok()?;
     let detection = detect_scanner_crop_rgba(&rgba, w as usize, h as usize);
-    (detection.confident && pdf_studio_cv::warp::is_sane_auto_quad(&detection.full_quad))
-        .then_some((detection.full_quad, detection.is_two_page))
+    if !detection.confident || !pdf_studio_cv::warp::is_sane_auto_quad(&detection.full_quad) {
+        return None;
+    }
+    let spread_quad = detection.is_two_page.then_some(detection.full_quad);
+    let single_quad = if detection.is_two_page {
+        detection
+            .single_quad
+            .or(detection.side_b_quad)
+            .or(detection.side_a_quad)
+            .filter(pdf_studio_cv::warp::is_sane_auto_quad)
+    } else {
+        Some(detection.full_quad)
+    };
+    Some(DetectedCropTargets {
+        primary: detection.full_quad,
+        is_two_page: detection.is_two_page,
+        spread_quad,
+        single_quad,
+    })
 }
 
 /// 1:1 port of `renderFilterThumbnailsFast` (`scannerFilters.ts` lines 140–177).
@@ -1424,7 +1451,8 @@ pub fn CamScanner(
         } else {
             normalize_exif_image_bytes(&raw_bytes)?
         };
-        let detected = detect_crop_for_bytes(&jpeg_bytes, 0).map(|(quad, _)| quad);
+        let targets = detect_crop_for_bytes(&jpeg_bytes, 0);
+        let detected = targets.map(|t| t.primary);
         let initial_quad = if auto_crop { detected } else { None };
         let thumb_url = make_thumbnail_data_url(&jpeg_bytes, 160);
         Some(ScanPageItem {
@@ -1437,6 +1465,8 @@ pub fn CamScanner(
             rotation: 0,
             quad: initial_quad,
             auto_detected_quad: detected,
+            auto_spread_quad: targets.and_then(|t| t.spread_quad),
+            auto_single_quad: targets.and_then(|t| t.single_quad),
             crop_revision: 0,
             filter: ScanFilterId::Superscan,
             adj: ScanAdjustments::default(),
@@ -1984,6 +2014,8 @@ pub fn CamScanner(
         let next_rot = (cur.rotation + delta_deg) % 360;
         let next_quad = cur.quad.map(|q| rotate_quad(&q, cw_steps));
         let next_auto = cur.auto_detected_quad.map(|q| rotate_quad(&q, cw_steps));
+        let next_spread = cur.auto_spread_quad.map(|q| rotate_quad(&q, cw_steps));
+        let next_single = cur.auto_single_quad.map(|q| rotate_quad(&q, cw_steps));
         let next_strokes = rotate_erase_strokes(&cur.eraser, cw_steps);
         if crop_mode.get_untracked() {
             crop_draft.update(|q| *q = rotate_quad(q, cw_steps));
@@ -2000,6 +2032,8 @@ pub fn CamScanner(
                 item.rotation = next_rot;
                 item.quad = next_quad;
                 item.auto_detected_quad = next_auto;
+                item.auto_spread_quad = next_spread;
+                item.auto_single_quad = next_single;
                 item.eraser = next_strokes;
             }
         });
@@ -2043,14 +2077,16 @@ pub fn CamScanner(
         busy.set(Some("Detecting page edges…".to_string()));
         let detected = detect_crop_for_bytes(&cur.jpeg_bytes, cur.rotation);
         busy.set(None);
-        if let Some((quad, is_spread)) = detected {
+        if let Some(targets) = detected {
             pages.update(|list| {
                 if let Some(item) = list.iter_mut().find(|item| item.id == cur.id) {
-                    item.quad = Some(quad);
-                    item.auto_detected_quad = Some(quad);
+                    item.quad = Some(targets.primary);
+                    item.auto_detected_quad = Some(targets.primary);
+                    item.auto_spread_quad = targets.spread_quad;
+                    item.auto_single_quad = targets.single_quad;
                 }
             });
-            toast.success(if is_spread { "Two-page spread auto-cropped." } else { "Page auto-cropped." });
+            toast.success(if targets.is_two_page { "Two-page spread auto-cropped." } else { "Page auto-cropped." });
         } else {
             toast.info("No clear page edges found. Open Crop to set them manually.");
         }
@@ -2077,6 +2113,8 @@ pub fn CamScanner(
                     let next_rot = (p.rotation + angle) % 360;
                     let next_quad = p.quad.map(|q| rotate_quad(&q, steps));
                     let next_auto = p.auto_detected_quad.map(|q| rotate_quad(&q, steps));
+                    let next_spread = p.auto_spread_quad.map(|q| rotate_quad(&q, steps));
+                    let next_single = p.auto_single_quad.map(|q| rotate_quad(&q, steps));
                     let next_eraser = rotate_erase_strokes(&p.eraser, steps);
                     let pid = p.id.clone();
                     erase_redo_stacks.update(|map| {
@@ -2089,6 +2127,8 @@ pub fn CamScanner(
                             item.rotation = next_rot;
                             item.quad = next_quad;
                             item.auto_detected_quad = next_auto;
+                            item.auto_spread_quad = next_spread;
+                            item.auto_single_quad = next_single;
                             item.eraser = next_eraser;
                         }
                     });
@@ -2132,14 +2172,16 @@ pub fn CamScanner(
                     done: false,
                 }));
                 yield_browser_paint().await;
-                if let Some((quad, _)) = detect_crop_for_bytes(&p.jpeg_bytes, p.rotation) {
+                if let Some(targets) = detect_crop_for_bytes(&p.jpeg_bytes, p.rotation) {
                     let mut applied = false;
                     pages.update(|list| {
                         if let Some(item) = list.iter_mut().find(|item| {
                             item.id == p.id && item.rotation == p.rotation && item.crop_revision == 0
                         }) {
-                            item.quad = Some(quad);
-                            item.auto_detected_quad = Some(quad);
+                            item.quad = Some(targets.primary);
+                            item.auto_detected_quad = Some(targets.primary);
+                            item.auto_spread_quad = targets.spread_quad;
+                            item.auto_single_quad = targets.single_quad;
                             applied = true;
                         }
                     });
@@ -2150,7 +2192,7 @@ pub fn CamScanner(
                             && !crop_manual.get_untracked()
                             && crop_drag.get_untracked().is_none()
                         {
-                            crop_draft.set(quad);
+                            crop_draft.set(targets.primary);
                         }
                     }
                 }
@@ -2708,17 +2750,19 @@ pub fn CamScanner(
         let Some(cur) = active_page.get_untracked() else {
             return;
         };
-        if let Some((quad, is_spread)) = detect_crop_for_bytes(&cur.jpeg_bytes, cur.rotation) {
-            crop_draft.set(quad);
+        if let Some(targets) = detect_crop_for_bytes(&cur.jpeg_bytes, cur.rotation) {
+            crop_draft.set(targets.primary);
             crop_manual.set(false);
             snapped_corner.set(None);
             snap_lock.set(None);
             pages.update(|list| {
                 if let Some(item) = list.iter_mut().find(|p| p.id == cur.id) {
-                    item.auto_detected_quad = Some(quad);
+                    item.auto_detected_quad = Some(targets.primary);
+                    item.auto_spread_quad = targets.spread_quad;
+                    item.auto_single_quad = targets.single_quad;
                 }
             });
-            toast.success(if is_spread {
+            toast.success(if targets.is_two_page {
                 "Two-page spread edges detected — adjust if needed."
             } else {
                 "Page edges detected — adjust if needed."
@@ -4870,6 +4914,67 @@ pub fn CamScanner(
                                                         <Icon kind=IconKind::Maximize2 size=14 />
                                                         <span class="hide-sm">"Whole image"</span>
                                                     </button>
+                                                    {move || {
+                                                        let pair = active_page.get().and_then(|p| {
+                                                            Some((p.id, p.auto_spread_quad?, p.auto_single_quad?))
+                                                        });
+                                                        pair.filter(|(_, sp, sg)| !same_quad(sp, sg)).map(|(pid, spread_q, single_q)| {
+                                                            let pid_spread = pid.clone();
+                                                            let pid_single = pid;
+                                                            view! {
+                                                                <span style="display: inline-flex; gap: 4px; align-items: center;">
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if same_quad(&crop_draft.get(), &spread_q) {
+                                                                            "btn primary btn-sm scanner-crop-tool-btn"
+                                                                        } else {
+                                                                            "btn quiet btn-sm scanner-crop-tool-btn"
+                                                                        }
+                                                                        title="Crop both facing pages as a unified two-page spread"
+                                                                        aria-label="Two-page spread crop"
+                                                                        on:click=move |_| {
+                                                                            crop_manual.set(false);
+                                                                            snapped_corner.set(None);
+                                                                            snap_lock.set(None);
+                                                                            crop_draft.set(spread_q);
+                                                                            let id_ref = pid_spread.clone();
+                                                                            pages.update(|list| {
+                                                                                if let Some(item) = list.iter_mut().find(|p| p.id == id_ref) {
+                                                                                    item.auto_detected_quad = Some(spread_q);
+                                                                                }
+                                                                            });
+                                                                        }
+                                                                    >
+                                                                        <span>"2 Pages"</span>
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        class=move || if same_quad(&crop_draft.get(), &single_q) {
+                                                                            "btn primary btn-sm scanner-crop-tool-btn"
+                                                                        } else {
+                                                                            "btn quiet btn-sm scanner-crop-tool-btn"
+                                                                        }
+                                                                        title="Isolate single page and ignore adjacent pages"
+                                                                        aria-label="Single-page crop"
+                                                                        on:click=move |_| {
+                                                                            crop_manual.set(false);
+                                                                            snapped_corner.set(None);
+                                                                            snap_lock.set(None);
+                                                                            crop_draft.set(single_q);
+                                                                            let id_ref = pid_single.clone();
+                                                                            pages.update(|list| {
+                                                                                if let Some(item) = list.iter_mut().find(|p| p.id == id_ref) {
+                                                                                    item.auto_detected_quad = Some(single_q);
+                                                                                }
+                                                                            });
+                                                                        }
+                                                                    >
+                                                                        <span>"1 Page"</span>
+                                                                    </button>
+                                                                </span>
+                                                            }
+                                                        })
+                                                    }}
                                                     <button
                                                         type="button"
                                                         class="btn quiet btn-sm scanner-crop-tool-btn"

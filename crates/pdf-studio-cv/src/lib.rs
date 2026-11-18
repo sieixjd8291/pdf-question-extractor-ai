@@ -365,6 +365,42 @@ mod tests {
     }
 
     #[test]
+    fn scanner_detects_open_notebook_with_dark_figure_and_excludes_overlapping_sheet_with_scissors() {
+        let rgba = scanner_fixture(|x, y| {
+            let top_clutter_strip = (128..216).contains(&x) && (8..18).contains(&y);
+            let left_page = (14..128).contains(&x) && (36..244).contains(&y);
+            let dark_chart = (22..120).contains(&x) && (105..232).contains(&y);
+            let spine = (128..132).contains(&x) && (36..244).contains(&y);
+            let right_page = (132..248).contains(&x) && (36..244).contains(&y);
+            let seam_shadow = (248..251).contains(&x) && (46..238).contains(&y);
+            let loose_sheet = (251..308).contains(&x) && (46..238).contains(&y);
+            let scissors = (262..298).contains(&x) && (135..222).contains(&y);
+            if scissors {
+                [26, 26, 30, 255]
+            } else if dark_chart {
+                [46, 49, 54, 255]
+            } else if spine {
+                [116, 114, 112, 255]
+            } else if seam_shadow {
+                [156, 154, 150, 255]
+            } else if right_page {
+                [238, 236, 231, 255]
+            } else if left_page {
+                [202, 201, 197, 255]
+            } else if loose_sheet || top_clutter_strip {
+                [232, 230, 225, 255]
+            } else {
+                [52, 42, 34, 255]
+            }
+        });
+        let found = super::edge_detector::detect_scanner_crop_rgba(&rgba, SCANNER_FIXTURE_WIDTH, SCANNER_FIXTURE_HEIGHT);
+        assert!(found.confident && found.is_two_page, "{found:?}");
+        check_scanner_bounds(found.full_quad, 14, 36, 248, 244);
+        let single = found.single_quad.expect("expected isolated single-page target");
+        check_scanner_bounds(single, 130, 36, 248, 244);
+    }
+
+    #[test]
     fn edge_detector_falls_back_safely_on_already_cropped_text_page() {
         let w = 220usize;
         let h = 280usize;
