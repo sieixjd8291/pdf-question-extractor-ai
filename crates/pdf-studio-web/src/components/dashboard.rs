@@ -674,17 +674,24 @@ pub fn Dashboard(
                                         <div>{fp.into_iter().map(|p| render_project(p, false)).collect_view()}</div>
                                     }.into_any()
                                 }
-                            } else if folders.is_empty() && root_projects.is_empty() {
-                                view! {
-                                    <div class="projects-empty">
-                                        <Icon kind=IconKind::Folder size=30 />
-                                        <h2>"No projects yet"</h2>
-                                        <p>"Create a folder to group your work, or start a project right away — it opens in LaTeX Studio."</p>
-                                    </div>
-                                }.into_any()
                             } else {
                                 view! {
                                     <div>
+                                        {all_projects.is_empty().then(|| view! {
+                                            <div class="projects-empty">
+                                                <Icon kind=IconKind::Folder size=30 />
+                                                <h2>"No projects yet"</h2>
+                                                <p>"Create your first project to start writing in LaTeX Studio."</p>
+                                                <button
+                                                    type="button"
+                                                    class="btn primary btn-sm"
+                                                    on:click=move |_| open_name_dialog(NameDialogMode::NewProject, None, "Untitled project")
+                                                >
+                                                    <Icon kind=IconKind::Plus size=14 />
+                                                    <span>"New project"</span>
+                                                </button>
+                                            </div>
+                                        })}
                                         {(!folders.is_empty()).then(|| view! { <div class="projects-group-label">"Folders"</div> })}
                                         {folders.into_iter().map(render_folder).collect_view()}
                                         {(!root_projects.is_empty()).then(|| view! { <div class="projects-group-label">"Unfiled projects"</div> })}
