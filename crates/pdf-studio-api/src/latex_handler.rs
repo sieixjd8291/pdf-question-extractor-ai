@@ -14,6 +14,7 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TEX_BYTES: usize = 4 * 1024 * 1024;
 const REMOTE_COMPILER_URL: &str = "https://latex.ytotech.com/builds/sync";
+const FALLBACK_REMOTE_COMPILER_URL: &str = "https://texlive.net/cgi-bin/latexcgi";
 const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(600);
 const SUCCESS_CACHE_MAX: usize = 24;
 
@@ -179,6 +180,130 @@ fn remote_client() -> &'static Client {
     })
 }
 
+fn build_texlive_multipart(
+    tex: &str,
+    files: &[LatexContextFile],
+    compiler: &str,
+) -> (String, Vec<u8>) {
+    let mut boundary = "----PdfStudioTeXBoundary7MA4YWxkTrZu0gW".to_string();
+    while tex.contains(&boundary) || files.iter().any(|f| f.content.contains(&boundary)) {
+        boundary.push('X');
+    }
+
+    let mut body = Vec::with_capacity(tex.len() + 1024);
+    let push_field = |buf: &mut Vec<u8>, name: &str, value: &str| {
+        buf.extend_from_slice(b"--");
+        buf.extend_from_slice(boundary.as_bytes());
+        buf.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(b"\"\r\n\r\n");
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    };
+
+    push_field(&mut body, "filename[]", "document.tex");
+    push_field(&mut body, "filecontents[]", tex);
+    for f in files {
+        let trimmed = f.name.trim();
+        if !trimmed.is_empty() && trimmed != "main.tex" && trimmed != "document.tex" {
+            push_field(&mut body, "filename[]", trimmed);
+            push_field(&mut body, "filecontents[]", &f.content);
+        }
+    }
+    push_field(&mut body, "engine", compiler);
+    push_field(&mut body, "return", "pdf");
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+fn compile_remote_texlive<'a>(
+    tex: &'a str,
+    files: &'a [LatexContextFile],
+    compiler: &'static str,
+    tried_unicode_fallback: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = CompileOutcome> + Send + 'a>> {
+    Box::pin(async move {
+        let (content_type, body) = build_texlive_multipart(tex, files, compiler);
+        match remote_client()
+            .post(FALLBACK_REMOTE_COMPILER_URL)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(res) => {
+                let status = res.status();
+                let bytes = res.bytes().await.unwrap_or_default().to_vec();
+                if status.is_success() && bytes.starts_with(b"%PDF-") {
+                    return CompileOutcome {
+                        status_code: 200,
+                        json: None,
+                        pdf: Some(bytes),
+                        engine: Some(compiler.to_string()),
+                        via: Some("remote"),
+                    };
+                }
+
+                let log = String::from_utf8_lossy(&bytes).into_owned();
+                if looks_like_tex_log(&log) {
+                    if !tried_unicode_fallback
+                        && compiler == "pdflatex"
+                        && needs_unicode_engine(&log)
+                    {
+                        return compile_remote_texlive(tex, files, "xelatex", true).await;
+                    }
+                    return CompileOutcome {
+                        status_code: 422,
+                        json: Some(json!({
+                            "error": "LaTeX compilation failed.",
+                            "log": tail_log(&log, 100),
+                        })),
+                        pdf: None,
+                        engine: None,
+                        via: None,
+                    };
+                }
+
+                CompileOutcome {
+                    status_code: 503,
+                    json: Some(json!({
+                        "error": format!(
+                            "The backup online LaTeX compiler is temporarily unavailable (HTTP {}). Your source was not changed.",
+                            status.as_u16()
+                        )
+                    })),
+                    pdf: None,
+                    engine: None,
+                    via: None,
+                }
+            }
+            Err(err) => {
+                let is_timeout = err.is_timeout();
+                let mut body = json!({
+                    "error": if is_timeout {
+                        "LaTeX compilation service timed out. Please try again.".to_string()
+                    } else {
+                        format!("Remote compilation error: {err}")
+                    }
+                });
+                if is_timeout {
+                    body["log"] = json!("COMPILATION_TIMEOUT");
+                }
+                CompileOutcome {
+                    status_code: if is_timeout { 504 } else { 503 },
+                    json: Some(body),
+                    pdf: None,
+                    engine: None,
+                    via: None,
+                }
+            }
+        }
+    })
+}
+
 pub fn compile_remote<'a>(
     tex: &'a str,
     files: &'a [LatexContextFile],
@@ -206,21 +331,25 @@ pub fn compile_remote<'a>(
                 let status = res.status();
                 if status.is_success() {
                     let bytes = res.bytes().await.unwrap_or_default().to_vec();
-                    if bytes.is_empty() {
+                    if bytes.starts_with(b"%PDF-") {
                         return CompileOutcome {
-                            status_code: 502,
-                            json: Some(json!({ "error": "LaTeX compiler returned an empty PDF." })),
-                            pdf: None,
-                            engine: None,
-                            via: None,
+                            status_code: 200,
+                            json: None,
+                            pdf: Some(bytes),
+                            engine: Some(compiler.to_string()),
+                            via: Some("remote"),
                         };
                     }
+                    let backup = compile_remote_texlive(tex, files, compiler, false).await;
+                    if backup.status_code == 200 || backup.status_code == 422 {
+                        return backup;
+                    }
                     return CompileOutcome {
-                        status_code: 200,
-                        json: None,
-                        pdf: Some(bytes),
-                        engine: Some(compiler.to_string()),
-                        via: Some("remote"),
+                        status_code: 502,
+                        json: Some(json!({ "error": "LaTeX compiler returned an invalid PDF." })),
+                        pdf: None,
+                        engine: None,
+                        via: None,
                     };
                 }
 
@@ -251,6 +380,10 @@ pub fn compile_remote<'a>(
                     || log.to_ascii_lowercase().contains("compilation_timeout")
                     || log.to_ascii_lowercase().contains("compilation timed out");
                 if timed_out {
+                    let backup = compile_remote_texlive(tex, files, compiler, false).await;
+                    if backup.status_code == 200 || backup.status_code == 422 {
+                        return backup;
+                    }
                     return CompileOutcome {
                         status_code: 504,
                         json: Some(json!({
@@ -264,9 +397,13 @@ pub fn compile_remote<'a>(
                 }
 
                 if !looks_like_tex_log(&log) {
-                    if !tried_fallback && matches!(status.as_u16(), 502 | 503) {
+                    if !tried_fallback && matches!(status.as_u16(), 429 | 500 | 502 | 503) {
                         tokio::time::sleep(Duration::from_millis(600)).await;
                         return compile_remote(tex, files, compiler, true).await;
+                    }
+                    let backup = compile_remote_texlive(tex, files, compiler, false).await;
+                    if backup.status_code == 200 || backup.status_code == 422 {
+                        return backup;
                     }
                     return CompileOutcome {
                         status_code: 503,
@@ -298,6 +435,10 @@ pub fn compile_remote<'a>(
                 }
             }
             Err(err) => {
+                let backup = compile_remote_texlive(tex, files, compiler, false).await;
+                if backup.status_code == 200 || backup.status_code == 422 {
+                    return backup;
+                }
                 let is_timeout = err.is_timeout();
                 let mut body = json!({
                     "error": if is_timeout {

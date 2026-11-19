@@ -114,6 +114,7 @@ async fn compile_latex_source(
         opts.set_body(&wasm_bindgen::JsValue::from_str(&body));
 
         let mut should_try_direct_fallback = false;
+        let mut server_diagnostic: Option<CompileDiagnostic> = None;
         if let Ok(req) = web_sys::Request::new_with_str_and_init("/api/latex-compile", &opts) {
             match JsFuture::from(win.fetch_with_request(&req)).await {
                 Ok(resp_val) => {
@@ -147,6 +148,7 @@ async fn compile_latex_source(
                                     }
                                 }
                             }
+                            should_try_direct_fallback = true;
                         } else if matches!(resp.status(), 404 | 405) {
                             // Static preview without backend route: allow direct browser fallback
                             should_try_direct_fallback = true;
@@ -191,11 +193,17 @@ async fn compile_latex_source(
                             let repairable = status == 422
                                 && !log.trim().is_empty()
                                 && !is_compiler_timeout(&log);
-                            return Err(CompileDiagnostic {
+                            let diag = CompileDiagnostic {
                                 message: msg,
                                 log,
                                 repairable,
-                            });
+                            };
+                            if matches!(status, 500 | 502 | 503 | 504) {
+                                server_diagnostic = Some(diag);
+                                should_try_direct_fallback = true;
+                            } else {
+                                return Err(diag);
+                            }
                         }
                     }
                 }
@@ -329,6 +337,9 @@ async fn compile_latex_source(
                     repairable: false,
                 });
             }
+        }
+        if let Some(diag) = server_diagnostic {
+            return Err(diag);
         }
     }
 
@@ -2884,24 +2895,34 @@ pub fn LaTeXStudio(
                                         let skip = chars.len().saturating_sub(6000);
                                         chars[skip..].iter().collect()
                                     };
+                                    let show_repair_ui = diag.repairable;
+                                    let diag_msg = diag.message.clone();
                                     view! {
                                         <div class="latex-error">
                                             <div class="latex-error-head">
                                                 <Icon kind=IconKind::AlertCircle size=16 />
                                                 <strong>
-                                                    {move || if repairing.get() { "Repairing your document" } else { "PDF preview pending" }}
+                                                    {move || if repairing.get() {
+                                                        "Repairing your document"
+                                                    } else if show_repair_ui {
+                                                        "PDF preview pending"
+                                                    } else {
+                                                        "Compilation unavailable"
+                                                    }}
                                                 </strong>
-                                                <button
-                                                    type="button"
-                                                    class="btn secondary btn-sm"
-                                                    on:click=move |_| {
-                                                        assistant_open.set(true);
-                                                        mobile_pane.set("editor");
-                                                    }
-                                                >
-                                                    <Icon kind=IconKind::Sparkles size=13 />
-                                                    "Repair status"
-                                                </button>
+                                                {move || (repairing.get() || show_repair_ui).then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn secondary btn-sm"
+                                                        on:click=move |_| {
+                                                            assistant_open.set(true);
+                                                            mobile_pane.set("editor");
+                                                        }
+                                                    >
+                                                        <Icon kind=IconKind::Sparkles size=13 />
+                                                        "Repair status"
+                                                    </button>
+                                                })}
                                                 {(!diag.log.is_empty()).then(|| view! {
                                                     <button
                                                         type="button"
@@ -2914,9 +2935,11 @@ pub fn LaTeXStudio(
                                             </div>
                                             <p>
                                                 {move || if repairing.get() {
-                                                    "The assistant is fixing errors and recompiling automatically."
+                                                    "The assistant is fixing errors and recompiling automatically.".to_string()
+                                                } else if show_repair_ui {
+                                                    "The document has not compiled yet. Open Repair status to continue or inspect the compiler details.".to_string()
                                                 } else {
-                                                    "The document has not compiled yet. Open Repair status to continue or inspect the compiler details."
+                                                    diag_msg.clone()
                                                 }}
                                             </p>
                                             {move || (show_log.get() && !log_tail.is_empty()).then(|| view! {
