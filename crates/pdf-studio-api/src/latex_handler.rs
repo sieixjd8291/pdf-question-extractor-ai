@@ -15,8 +15,38 @@ const COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TEX_BYTES: usize = 4 * 1024 * 1024;
 const REMOTE_COMPILER_URL: &str = "https://latex.ytotech.com/builds/sync";
 const FALLBACK_REMOTE_COMPILER_URL: &str = "https://texlive.net/cgi-bin/latexcgi";
+const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const PRIMARY_REMOTE_TIMEOUT: Duration = Duration::from_secs(20);
+const FALLBACK_REMOTE_TIMEOUT: Duration = Duration::from_secs(24);
+const UPSTREAM_COOLDOWN: Duration = Duration::from_secs(60);
 const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(600);
 const SUCCESS_CACHE_MAX: usize = 24;
+
+fn ytotech_cooldown() -> &'static Mutex<Option<Instant>> {
+    static UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    UNTIL.get_or_init(|| Mutex::new(None))
+}
+
+fn is_ytotech_cooling_down() -> bool {
+    ytotech_cooldown()
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|until| Instant::now() < until)
+        .unwrap_or(false)
+}
+
+fn mark_ytotech_unhealthy() {
+    if let Ok(mut guard) = ytotech_cooldown().lock() {
+        *guard = Some(Instant::now() + UPSTREAM_COOLDOWN);
+    }
+}
+
+fn clear_ytotech_cooldown() {
+    if let Ok(mut guard) = ytotech_cooldown().lock() {
+        *guard = None;
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CompileOutcome {
@@ -173,7 +203,8 @@ fn remote_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         Client::builder()
-            .connect_timeout(Duration::from_secs(8))
+            .user_agent("pdf-studio/1.0")
+            .connect_timeout(REMOTE_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(28))
             .build()
             .expect("valid remote compiler client")
@@ -224,12 +255,15 @@ fn compile_remote_texlive<'a>(
     files: &'a [LatexContextFile],
     compiler: &'static str,
     tried_unicode_fallback: bool,
+    tried_retry: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CompileOutcome> + Send + 'a>> {
     Box::pin(async move {
         let (content_type, body) = build_texlive_multipart(tex, files, compiler);
         match remote_client()
             .post(FALLBACK_REMOTE_COMPILER_URL)
+            .timeout(FALLBACK_REMOTE_TIMEOUT)
             .header(reqwest::header::CONTENT_TYPE, content_type)
+            .header(reqwest::header::ACCEPT, "application/pdf, text/plain, */*")
             .body(body)
             .send()
             .await
@@ -253,12 +287,15 @@ fn compile_remote_texlive<'a>(
                         && compiler == "pdflatex"
                         && needs_unicode_engine(&log)
                     {
-                        return compile_remote_texlive(tex, files, "xelatex", true).await;
+                        return compile_remote_texlive(tex, files, "xelatex", true, tried_retry)
+                            .await;
                     }
                     return CompileOutcome {
                         status_code: 422,
                         json: Some(json!({
                             "error": "LaTeX compilation failed.",
+                            "code": "SYNTAX_ERROR",
+                            "retryable": false,
                             "log": tail_log(&log, 100),
                         })),
                         pdf: None,
@@ -267,13 +304,27 @@ fn compile_remote_texlive<'a>(
                     };
                 }
 
+                if !tried_retry && matches!(status.as_u16(), 429 | 500 | 502 | 503) {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    return compile_remote_texlive(
+                        tex,
+                        files,
+                        compiler,
+                        tried_unicode_fallback,
+                        true,
+                    )
+                    .await;
+                }
+
                 CompileOutcome {
                     status_code: 503,
                     json: Some(json!({
                         "error": format!(
                             "The backup online LaTeX compiler is temporarily unavailable (HTTP {}). Your source was not changed.",
                             status.as_u16()
-                        )
+                        ),
+                        "code": "COMPILER_UNAVAILABLE",
+                        "retryable": true,
                     })),
                     pdf: None,
                     engine: None,
@@ -282,12 +333,25 @@ fn compile_remote_texlive<'a>(
             }
             Err(err) => {
                 let is_timeout = err.is_timeout();
+                if !tried_retry && !is_timeout {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    return compile_remote_texlive(
+                        tex,
+                        files,
+                        compiler,
+                        tried_unicode_fallback,
+                        true,
+                    )
+                    .await;
+                }
                 let mut body = json!({
                     "error": if is_timeout {
                         "LaTeX compilation service timed out. Please try again.".to_string()
                     } else {
-                        format!("Remote compilation error: {err}")
-                    }
+                        "The online LaTeX compiler is temporarily unreachable. Your source was not changed.".to_string()
+                    },
+                    "code": if is_timeout { "COMPILATION_TIMEOUT" } else { "COMPILER_UNAVAILABLE" },
+                    "retryable": true,
                 });
                 if is_timeout {
                     body["log"] = json!("COMPILATION_TIMEOUT");
@@ -311,6 +375,15 @@ pub fn compile_remote<'a>(
     tried_fallback: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CompileOutcome> + Send + 'a>> {
     Box::pin(async move {
+        // When primary upstream recently returned gateway/network failures, try backup first
+        // to avoid burning request budget on a downed service.
+        if !tried_fallback && is_ytotech_cooling_down() {
+            let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
+            if backup.status_code == 200 || backup.status_code == 422 {
+                return backup;
+            }
+        }
+
         let mut resources = vec![json!({ "main": true, "path": "main.tex", "content": tex })];
         for f in files {
             if f.name != "main.tex" {
@@ -326,12 +399,23 @@ pub fn compile_remote<'a>(
             }
         });
 
-        match remote_client().post(REMOTE_COMPILER_URL).json(&payload).send().await {
+        match remote_client()
+            .post(REMOTE_COMPILER_URL)
+            .timeout(PRIMARY_REMOTE_TIMEOUT)
+            .header(
+                reqwest::header::ACCEPT,
+                "application/pdf, application/json, text/plain, */*",
+            )
+            .json(&payload)
+            .send()
+            .await
+        {
             Ok(res) => {
                 let status = res.status();
                 if status.is_success() {
                     let bytes = res.bytes().await.unwrap_or_default().to_vec();
                     if bytes.starts_with(b"%PDF-") {
+                        clear_ytotech_cooldown();
                         return CompileOutcome {
                             status_code: 200,
                             json: None,
@@ -340,13 +424,17 @@ pub fn compile_remote<'a>(
                             via: Some("remote"),
                         };
                     }
-                    let backup = compile_remote_texlive(tex, files, compiler, false).await;
+                    let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
                     if backup.status_code == 200 || backup.status_code == 422 {
                         return backup;
                     }
                     return CompileOutcome {
-                        status_code: 502,
-                        json: Some(json!({ "error": "LaTeX compiler returned an invalid PDF." })),
+                        status_code: 503,
+                        json: Some(json!({
+                            "error": "The online LaTeX compiler returned an invalid PDF. Your source was not changed.",
+                            "code": "COMPILER_UNAVAILABLE",
+                            "retryable": true,
+                        })),
                         pdf: None,
                         engine: None,
                         via: None,
@@ -380,7 +468,8 @@ pub fn compile_remote<'a>(
                     || log.to_ascii_lowercase().contains("compilation_timeout")
                     || log.to_ascii_lowercase().contains("compilation timed out");
                 if timed_out {
-                    let backup = compile_remote_texlive(tex, files, compiler, false).await;
+                    mark_ytotech_unhealthy();
+                    let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
                     if backup.status_code == 200 || backup.status_code == 422 {
                         return backup;
                     }
@@ -388,6 +477,8 @@ pub fn compile_remote<'a>(
                         status_code: 504,
                         json: Some(json!({
                             "error": "The online LaTeX compiler timed out. Please try again in a moment.",
+                            "code": "COMPILATION_TIMEOUT",
+                            "retryable": true,
                             "log": "COMPILATION_TIMEOUT",
                         })),
                         pdf: None,
@@ -397,11 +488,10 @@ pub fn compile_remote<'a>(
                 }
 
                 if !looks_like_tex_log(&log) {
-                    if !tried_fallback && matches!(status.as_u16(), 429 | 500 | 502 | 503) {
-                        tokio::time::sleep(Duration::from_millis(600)).await;
-                        return compile_remote(tex, files, compiler, true).await;
+                    if matches!(status.as_u16(), 429 | 500 | 502 | 503) {
+                        mark_ytotech_unhealthy();
                     }
-                    let backup = compile_remote_texlive(tex, files, compiler, false).await;
+                    let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
                     if backup.status_code == 200 || backup.status_code == 422 {
                         return backup;
                     }
@@ -411,7 +501,9 @@ pub fn compile_remote<'a>(
                             "error": format!(
                                 "The online LaTeX compiler is temporarily unavailable (HTTP {}). Your source was not changed.",
                                 status.as_u16()
-                            )
+                            ),
+                            "code": "COMPILER_UNAVAILABLE",
+                            "retryable": true,
                         })),
                         pdf: None,
                         engine: None,
@@ -419,6 +511,7 @@ pub fn compile_remote<'a>(
                     };
                 }
 
+                clear_ytotech_cooldown();
                 if !tried_fallback && compiler == "pdflatex" && needs_unicode_engine(&log) {
                     return compile_remote(tex, files, "xelatex", true).await;
                 }
@@ -427,6 +520,8 @@ pub fn compile_remote<'a>(
                     status_code: 422,
                     json: Some(json!({
                         "error": "LaTeX compilation failed.",
+                        "code": "SYNTAX_ERROR",
+                        "retryable": false,
                         "log": tail_log(&log, 100),
                     })),
                     pdf: None,
@@ -435,7 +530,8 @@ pub fn compile_remote<'a>(
                 }
             }
             Err(err) => {
-                let backup = compile_remote_texlive(tex, files, compiler, false).await;
+                mark_ytotech_unhealthy();
+                let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
                 if backup.status_code == 200 || backup.status_code == 422 {
                     return backup;
                 }
@@ -444,8 +540,10 @@ pub fn compile_remote<'a>(
                     "error": if is_timeout {
                         "LaTeX compilation service timed out. Please try again.".to_string()
                     } else {
-                        format!("Remote compilation error: {err}")
-                    }
+                        "The online LaTeX compiler is temporarily unreachable. Your source was not changed.".to_string()
+                    },
+                    "code": if is_timeout { "COMPILATION_TIMEOUT" } else { "COMPILER_UNAVAILABLE" },
+                    "retryable": true,
                 });
                 if is_timeout {
                     body["log"] = json!("COMPILATION_TIMEOUT");
