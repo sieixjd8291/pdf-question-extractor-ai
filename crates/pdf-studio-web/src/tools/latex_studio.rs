@@ -14,7 +14,7 @@ use crate::pdf_interop::{
 };
 use crate::storage::{
     get_latex_autocompile, get_latex_sync_mode, is_online, next_uid, now_ms, save_local_workspace,
-    set_latex_autocompile, set_latex_sync_mode, storage_get, storage_set, LATEX_AUTOCOMPILE_EVENT,
+    set_latex_sync_mode, storage_get, storage_set, LATEX_AUTOCOMPILE_EVENT,
 };
 use crate::supabase::{record_and_sync_activity, save_cloud_workspace, use_auth};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -44,6 +44,20 @@ use wasm_bindgen_futures::JsFuture;
 const SPLIT_KEY: &str = "pdf-studio-latex-split";
 const SIDE_W_KEY: &str = "pdf-studio-latex-side-w";
 const FALLBACK_TEX_URL: &str = "https://latex.ytotech.com/builds/sync";
+const CLIENT_COMPILE_TIMEOUT_MS: i32 = 35_000;
+
+fn compute_compile_signature(file_id: &str, tex: &str, context_files: &[LatexContextFile]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    file_id.hash(&mut h);
+    tex.hash(&mut h);
+    for f in context_files {
+        f.name.hash(&mut h);
+        f.content.hash(&mut h);
+    }
+    format!("{:016x}:{}", h.finish(), tex.len())
+}
 
 #[derive(Debug, Clone)]
 struct CompiledPdfData {
@@ -64,12 +78,16 @@ struct CompileDiagnostic {
 async fn compile_latex_source(
     tex: &str,
     context_files: &[LatexContextFile],
+    signal: Option<&web_sys::AbortSignal>,
 ) -> Result<CompiledPdfData, CompileDiagnostic> {
     let started = now_ms();
     if let Some(win) = web_sys::window() {
         // 1. Primary: Server `/api/latex-compile`
         let opts = web_sys::RequestInit::new();
         opts.set_method("POST");
+        if let Some(sig) = signal {
+            opts.set_signal(Some(sig));
+        }
         if let Ok(headers) = web_sys::Headers::new() {
             let _ = headers.set("Content-Type", "application/json");
             opts.set_headers(&headers);
@@ -81,71 +99,116 @@ async fn compile_latex_source(
         .to_string();
         opts.set_body(&wasm_bindgen::JsValue::from_str(&body));
 
+        let mut should_try_direct_fallback = false;
         if let Ok(req) = web_sys::Request::new_with_str_and_init("/api/latex-compile", &opts) {
-            if let Ok(resp_val) = JsFuture::from(win.fetch_with_request(&req)).await {
-                if let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() {
-                    if resp.ok() {
-                        if let Ok(ab_prom) = resp.array_buffer() {
-                            if let Ok(ab) = JsFuture::from(ab_prom).await {
-                                let bytes = js_sys::Uint8Array::new(&ab).to_vec();
-                                if bytes.starts_with(b"%PDF-") {
-                                    let url = create_blob_url(&bytes, "application/pdf")
-                                        .unwrap_or_default();
-                                    let engine = resp
-                                        .headers()
-                                        .get("X-LaTeX-Engine")
-                                        .ok()
-                                        .flatten()
-                                        .unwrap_or_else(|| "pdflatex".to_string());
-                                    let via_hdr = resp
-                                        .headers()
-                                        .get("X-LaTeX-Via")
-                                        .ok()
-                                        .flatten()
-                                        .unwrap_or_default();
-                                    return Ok(CompiledPdfData {
-                                        bytes,
-                                        url,
-                                        engine,
-                                        via: if via_hdr == "remote" { "web" } else { "server" },
-                                        duration_ms: now_ms().saturating_sub(started),
-                                    });
+            match JsFuture::from(win.fetch_with_request(&req)).await {
+                Ok(resp_val) => {
+                    if let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() {
+                        if resp.ok() {
+                            if let Ok(ab_prom) = resp.array_buffer() {
+                                if let Ok(ab) = JsFuture::from(ab_prom).await {
+                                    let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                                    if bytes.starts_with(b"%PDF-") {
+                                        let url = create_blob_url(&bytes, "application/pdf")
+                                            .unwrap_or_default();
+                                        let engine = resp
+                                            .headers()
+                                            .get("X-LaTeX-Engine")
+                                            .ok()
+                                            .flatten()
+                                            .unwrap_or_else(|| "pdflatex".to_string());
+                                        let via_hdr = resp
+                                            .headers()
+                                            .get("X-LaTeX-Via")
+                                            .ok()
+                                            .flatten()
+                                            .unwrap_or_default();
+                                        return Ok(CompiledPdfData {
+                                            bytes,
+                                            url,
+                                            engine,
+                                            via: if via_hdr == "remote" { "web" } else { "server" },
+                                            duration_ms: now_ms().saturating_sub(started),
+                                        });
+                                    }
                                 }
                             }
-                        }
-                    } else if matches!(resp.status(), 400 | 413 | 422) {
-                        let raw = if let Ok(tp) = resp.text() {
-                            JsFuture::from(tp)
-                                .await
-                                .ok()
-                                .and_then(|v| v.as_string())
-                                .unwrap_or_default()
+                        } else if matches!(resp.status(), 404 | 405) {
+                            // Static preview without backend route: allow direct browser fallback
+                            should_try_direct_fallback = true;
                         } else {
-                            String::new()
-                        };
-                        #[derive(Deserialize)]
-                        struct ErrJson {
-                            error: Option<String>,
-                            log: Option<String>,
+                            let status = resp.status();
+                            let raw = if let Ok(tp) = resp.text() {
+                                JsFuture::from(tp)
+                                    .await
+                                    .ok()
+                                    .and_then(|v| v.as_string())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            #[derive(Deserialize)]
+                            struct ErrJson {
+                                error: Option<String>,
+                                log: Option<String>,
+                            }
+                            let parsed = serde_json::from_str::<ErrJson>(&raw).ok();
+                            let default_msg = if status == 504 {
+                                "LaTeX compilation timed out. Please try again.".to_string()
+                            } else if matches!(status, 502 | 503) {
+                                "LaTeX compiler service is temporarily unavailable. Please try again."
+                                    .to_string()
+                            } else {
+                                "LaTeX compilation failed.".to_string()
+                            };
+                            let msg = parsed
+                                .as_ref()
+                                .and_then(|p| p.error.clone())
+                                .unwrap_or(default_msg);
+                            let log = parsed
+                                .and_then(|p| p.log)
+                                .unwrap_or_else(|| {
+                                    if status == 504 {
+                                        "COMPILATION_TIMEOUT".to_string()
+                                    } else {
+                                        raw
+                                    }
+                                });
+                            let repairable = status == 422
+                                && !log.trim().is_empty()
+                                && has_fatal_tex_error(&log)
+                                && !is_compiler_timeout(&log);
+                            return Err(CompileDiagnostic {
+                                message: msg,
+                                log,
+                                repairable,
+                            });
                         }
-                        let parsed = serde_json::from_str::<ErrJson>(&raw).ok();
-                        let msg = parsed
-                            .as_ref()
-                            .and_then(|p| p.error.clone())
-                            .unwrap_or_else(|| "LaTeX compilation failed.".to_string());
-                        let log = parsed.and_then(|p| p.log).unwrap_or(raw);
-                        let repairable = !log.trim().is_empty() && has_fatal_tex_error(&log);
+                    }
+                }
+                Err(_) => {
+                    if signal.map(|s| s.aborted()).unwrap_or(false) {
                         return Err(CompileDiagnostic {
-                            message: msg,
-                            log,
-                            repairable,
+                            message: "LaTeX compilation timed out. Please try again.".to_string(),
+                            log: "COMPILATION_TIMEOUT".to_string(),
+                            repairable: false,
                         });
                     }
+                    should_try_direct_fallback = true;
                 }
             }
         }
 
-        // 2. Fallback: Online TeX Live sync builder when static preview has no TeX binary
+        if !should_try_direct_fallback {
+            return Err(CompileDiagnostic {
+                message: "LaTeX compiler returned an invalid response. Please try again."
+                    .to_string(),
+                log: String::new(),
+                repairable: false,
+            });
+        }
+
+        // 2. Fallback: Online TeX Live sync builder when static preview has no `/api/latex-compile`
         let compiler = if tex.contains("\\directlua") || tex.contains("{luacode}") {
             "lualatex"
         } else if tex.contains("{fontspec}")
@@ -173,7 +236,6 @@ async fn compile_latex_source(
             "compiler": compiler,
             "resources": resources,
             "options": {
-                "compiler": { "halt_on_error": false, "force": true },
                 "response": { "log_files_on_failure": true }
             }
         })
@@ -181,6 +243,9 @@ async fn compile_latex_source(
 
         let web_opts = web_sys::RequestInit::new();
         web_opts.set_method("POST");
+        if let Some(sig) = signal {
+            web_opts.set_signal(Some(sig));
+        }
         if let Ok(h) = web_sys::Headers::new() {
             let _ = h.set("Content-Type", "application/json");
             web_opts.set_headers(&h);
@@ -208,6 +273,7 @@ async fn compile_latex_source(
                             }
                         }
                     } else {
+                        let status = resp.status();
                         let detail = if let Ok(tp) = resp.text() {
                             JsFuture::from(tp)
                                 .await
@@ -227,6 +293,14 @@ async fn compile_latex_source(
                                 }
                             }
                         }
+                        if status == 504 || is_compiler_timeout(&log) {
+                            return Err(CompileDiagnostic {
+                                message: "The online LaTeX compiler timed out. Please try again."
+                                    .to_string(),
+                                log: "COMPILATION_TIMEOUT".to_string(),
+                                repairable: false,
+                            });
+                        }
                         let repairable = !log.trim().is_empty() && has_fatal_tex_error(&log);
                         return Err(CompileDiagnostic {
                             message: "LaTeX compilation failed.".to_string(),
@@ -235,6 +309,12 @@ async fn compile_latex_source(
                         });
                     }
                 }
+            } else if signal.map(|s| s.aborted()).unwrap_or(false) {
+                return Err(CompileDiagnostic {
+                    message: "LaTeX compilation timed out. Please try again.".to_string(),
+                    log: "COMPILATION_TIMEOUT".to_string(),
+                    repairable: false,
+                });
             }
         }
     }
@@ -864,6 +944,9 @@ pub fn LaTeXStudio(
     let auto_compile_gen = RwSignal::new(0u64);
     let auto_compile_timer = RwSignal::new(Option::<i32>::None);
     let pending_auto_compile = RwSignal::new(false);
+    let compile_seq = RwSignal::new(0u64);
+    let last_compiled_sig = RwSignal::new(Option::<String>::None);
+    let compile_abort_ctrl = StoredValue::new_local(Option::<web_sys::AbortController>::None);
     let auto_run_id = RwSignal::new(0u64);
     let last_auto_repair_sig = RwSignal::new(String::new());
 
@@ -872,7 +955,18 @@ pub fn LaTeXStudio(
         use wasm_bindgen::JsCast;
         let win_rm = win.clone();
         let cb = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            auto_compile.set(get_latex_autocompile());
+            let enabled = get_latex_autocompile();
+            auto_compile.set(enabled);
+            if !enabled {
+                if let Some(id) = auto_compile_timer.get_untracked() {
+                    if let Some(w) = web_sys::window() {
+                        w.clear_timeout_with_handle(id);
+                    }
+                    auto_compile_timer.set(None);
+                }
+                auto_compile_gen.update(|g| *g = g.wrapping_add(1));
+                pending_auto_compile.set(false);
+            }
         });
         let _ = win.add_event_listener_with_callback(
             LATEX_AUTOCOMPILE_EVENT,
@@ -888,6 +982,16 @@ pub fn LaTeXStudio(
                     );
                 }
             });
+            let _ = compile_abort_ctrl.try_update_value(|slot| {
+                if let Some(ctrl) = slot.take() {
+                    ctrl.abort();
+                }
+            });
+            if let Some(id) = auto_compile_timer.try_get_untracked().flatten() {
+                if let Some(w) = web_sys::window() {
+                    w.clear_timeout_with_handle(id);
+                }
+            }
         });
     }
     let sync_mode = RwSignal::new(get_latex_sync_mode());
@@ -1025,6 +1129,9 @@ pub fn LaTeXStudio(
         repairing: RwSignal<bool>,
         pending_auto_compile: RwSignal<bool>,
         auto_compile: RwSignal<bool>,
+        compile_seq: RwSignal<u64>,
+        last_compiled_sig: RwSignal<Option<String>>,
+        compile_abort_ctrl: StoredValue<Option<web_sys::AbortController>, LocalStorage>,
         active_location: Signal<Option<(LatexProjectNode, LatexFileNode)>>,
         compiled_pdf: RwSignal<Option<CompiledPdfData>>,
         compile_error: RwSignal<Option<CompileDiagnostic>>,
@@ -1034,11 +1141,23 @@ pub fn LaTeXStudio(
         toast: crate::components::toast::ToastContext,
         quiet: bool,
     ) {
-        if compiling.get_untracked() || repairing.get_untracked() {
+        if repairing.get_untracked() {
             if quiet {
                 pending_auto_compile.set(true);
             }
             return;
+        }
+        if compiling.get_untracked() {
+            if quiet {
+                pending_auto_compile.set(true);
+                return;
+            }
+            // Manual compile supersedes any stuck in-flight compile
+            compile_abort_ctrl.update_value(|slot| {
+                if let Some(ctrl) = slot.take() {
+                    ctrl.abort();
+                }
+            });
         }
         let Some((proj, file)) = active_location.get_untracked() else {
             if !quiet {
@@ -1054,22 +1173,63 @@ pub fn LaTeXStudio(
         }
         let tex = file.content.clone();
         let fname = file.name.clone();
+        let fid = file.id.clone();
         let ctx_files: Vec<LatexContextFile> = proj
             .files
             .into_iter()
-            .filter(|f| f.id != file.id)
+            .filter(|f| f.id != fid)
             .map(|f| LatexContextFile {
                 name: f.name,
                 content: f.content,
             })
             .collect();
 
+        let sig = compute_compile_signature(&fid, &tex, &ctx_files);
+        if quiet
+            && compiled_pdf.get_untracked().is_some()
+            && last_compiled_sig.get_untracked().as_deref() == Some(sig.as_str())
+        {
+            return;
+        }
+
+        let my_seq = compile_seq.get_untracked().wrapping_add(1);
+        compile_seq.set(my_seq);
+
+        let abort_ctrl = web_sys::AbortController::new().ok();
+        let abort_signal = abort_ctrl.as_ref().map(|c| c.signal());
+        let timeout_handle = if let (Some(win), Some(ctrl)) = (web_sys::window(), abort_ctrl.as_ref()) {
+            let ctrl_clone = ctrl.clone();
+            let cb = wasm_bindgen::closure::Closure::once(move || {
+                ctrl_clone.abort();
+            });
+            let handle = win
+                .set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    CLIENT_COMPILE_TIMEOUT_MS,
+                )
+                .ok();
+            cb.forget();
+            handle
+        } else {
+            None
+        };
+        compile_abort_ctrl.set_value(abort_ctrl);
+
         compiling.set(true);
         show_log.set(false);
         let auth_uid_for_retry = auth_user_uid.clone();
 
         wasm_bindgen_futures::spawn_local(async move {
-            match compile_latex_source(&tex, &ctx_files).await {
+            let outcome = compile_latex_source(&tex, &ctx_files, abort_signal.as_ref()).await;
+            if let (Some(win), Some(h)) = (web_sys::window(), timeout_handle) {
+                win.clear_timeout_with_handle(h);
+            }
+            if compile_seq.get_untracked() != my_seq {
+                return;
+            }
+            compile_abort_ctrl.set_value(None);
+
+            let succeeded = match outcome {
                 Ok(res) => {
                     if let Some(old) = compiled_pdf.get_untracked() {
                         revoke_blob_url(&old.url);
@@ -1077,6 +1237,7 @@ pub fn LaTeXStudio(
                     let dur = res.duration_ms;
                     compiled_pdf.set(Some(res));
                     compile_error.set(None);
+                    last_compiled_sig.set(Some(sig.clone()));
                     record_and_sync_activity(
                         ActivityEntry {
                             id: next_uid("act"),
@@ -1090,6 +1251,7 @@ pub fn LaTeXStudio(
                         },
                         auth_user_uid,
                     );
+                    true
                 }
                 Err(diag) => {
                     let is_rep = diag.repairable;
@@ -1103,17 +1265,22 @@ pub fn LaTeXStudio(
                     } else if !quiet {
                         toast.error(diag.message);
                     }
+                    false
                 }
-            }
+            };
             compiling.set(false);
             if pending_auto_compile.get_untracked() {
                 pending_auto_compile.set(false);
-                if auto_compile.get_untracked() {
+                // Only re-run queued auto-compile after a successful compile (never loop on errors/timeouts)
+                if succeeded && auto_compile.get_untracked() {
                     run_compile_impl(
                         compiling,
                         repairing,
                         pending_auto_compile,
                         auto_compile,
+                        compile_seq,
+                        last_compiled_sig,
+                        compile_abort_ctrl,
                         active_location,
                         compiled_pdf,
                         compile_error,
@@ -1135,6 +1302,9 @@ pub fn LaTeXStudio(
             repairing,
             pending_auto_compile,
             auto_compile,
+            compile_seq,
+            last_compiled_sig,
+            compile_abort_ctrl,
             active_location,
             compiled_pdf,
             compile_error,
@@ -1152,6 +1322,9 @@ pub fn LaTeXStudio(
             repairing,
             pending_auto_compile,
             auto_compile,
+            compile_seq,
+            last_compiled_sig,
+            compile_abort_ctrl,
             active_location,
             compiled_pdf,
             compile_error,
@@ -1188,7 +1361,7 @@ pub fn LaTeXStudio(
             });
             if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                 cb.as_ref().unchecked_ref(),
-                750,
+                1200,
             ) {
                 auto_compile_timer.set(Some(id));
             }
@@ -1751,7 +1924,7 @@ pub fn LaTeXStudio(
 
             for (idx, (rel_path, tex_src, ctx_files)) in tasks.into_iter().enumerate() {
                 batch_pdf_busy.set(Some(format!("Compiling {}/{total}…", idx + 1)));
-                match compile_latex_source(&tex_src, &ctx_files).await {
+                match compile_latex_source(&tex_src, &ctx_files, None).await {
                     Ok(compiled) => {
                         revoke_blob_url(&compiled.url);
                         let pdf_path = if rel_path.to_ascii_lowercase().ends_with(".tex") {
@@ -1956,6 +2129,21 @@ pub fn LaTeXStudio(
                                             </div>
                                             <div class="account-menu-actions">
                                                 <button
+                                                    id="btn-latex-sync"
+                                                    type="button"
+                                                    class=move || if sync_mode.get() { "btn secondary btn-sm on" } else { "btn quiet btn-sm" }
+                                                    aria-pressed=move || sync_mode.get().to_string()
+                                                    title="Sync Mode: synchronize scroll & cursor between Source and PDF Preview"
+                                                    on:click=move |_| {
+                                                        let next = !sync_mode.get_untracked();
+                                                        sync_mode.set(next);
+                                                        set_latex_sync_mode(next);
+                                                    }
+                                                >
+                                                    <Icon kind=IconKind::RefreshCcw size=13 />
+                                                    <span>{move || if sync_mode.get() { "Sync Mode: On" } else { "Sync Mode: Off" }}</span>
+                                                </button>
+                                                <button
                                                     type="button"
                                                     class="btn secondary btn-sm"
                                                     on:click=move |_| {
@@ -2017,41 +2205,6 @@ pub fn LaTeXStudio(
                 </div>
 
                 <div class="field-group latex-toolbar-actions">
-                    <button
-                        type="button"
-                        class=move || if auto_compile.get() { "chip chip-btn on" } else { "chip chip-btn" }
-                        aria-pressed=move || auto_compile.get().to_string()
-                        title="Automatically recompile after you stop typing"
-                        on:click=move |_| {
-                            let next = !auto_compile.get_untracked();
-                            auto_compile.set(next);
-                            set_latex_autocompile(next);
-                            if next {
-                                run_compile_quiet();
-                            } else {
-                                cancel_auto_compile_timer();
-                                pending_auto_compile.set(false);
-                            }
-                        }
-                    >
-                        <Icon kind=IconKind::Zap size=13 />
-                        <span>"Auto"</span>
-                    </button>
-                    <button
-                        id="btn-latex-sync"
-                        type="button"
-                        class=move || if sync_mode.get() { "chip chip-btn on" } else { "chip chip-btn" }
-                        aria-pressed=move || sync_mode.get().to_string()
-                        title="Sync Mode: synchronize scroll & cursor between Source and PDF Preview"
-                        on:click=move |_| {
-                            let next = !sync_mode.get_untracked();
-                            sync_mode.set(next);
-                            set_latex_sync_mode(next);
-                        }
-                    >
-                        <Icon kind=IconKind::RefreshCcw size=13 />
-                        <span>"Sync"</span>
-                    </button>
                     <button
                         id="btn-compile"
                         type="button"

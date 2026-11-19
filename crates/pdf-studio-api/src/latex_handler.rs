@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 const ENGINES: &[&str] = &["tectonic", "xelatex", "pdflatex", "lualatex"];
-const VERSION_TIMEOUT: Duration = Duration::from_secs(6);
-const COMPILE_TIMEOUT: Duration = Duration::from_secs(120);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TEX_BYTES: usize = 4 * 1024 * 1024;
 const REMOTE_COMPILER_URL: &str = "https://latex.ytotech.com/builds/sync";
+const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(600);
+const SUCCESS_CACHE_MAX: usize = 24;
 
 #[derive(Debug, Clone)]
 pub struct CompileOutcome {
@@ -125,7 +127,7 @@ async fn detect_engine() -> Option<&'static str> {
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock() {
         if let Some((checked_at, cached)) = *guard {
-            if checked_at.elapsed() < Duration::from_secs(60) {
+            if checked_at.elapsed() < Duration::from_secs(600) {
                 return cached;
             }
         }
@@ -170,7 +172,8 @@ fn remote_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         Client::builder()
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(28))
             .build()
             .expect("valid remote compiler client")
     })
@@ -194,7 +197,6 @@ pub fn compile_remote<'a>(
             "compiler": compiler,
             "resources": resources,
             "options": {
-                "compiler": { "halt_on_error": false, "force": true },
                 "response": { "log_files_on_failure": true }
             }
         });
@@ -245,11 +247,25 @@ pub fn compile_remote<'a>(
                     }
                 }
 
-                let timed_out = log.to_ascii_lowercase().contains("compilation_timeout")
+                let timed_out = status.as_u16() == 504
+                    || log.to_ascii_lowercase().contains("compilation_timeout")
                     || log.to_ascii_lowercase().contains("compilation timed out");
-                if !timed_out && !looks_like_tex_log(&log) {
-                    if !tried_fallback {
-                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                if timed_out {
+                    return CompileOutcome {
+                        status_code: 504,
+                        json: Some(json!({
+                            "error": "The online LaTeX compiler timed out. Please try again in a moment.",
+                            "log": "COMPILATION_TIMEOUT",
+                        })),
+                        pdf: None,
+                        engine: None,
+                        via: None,
+                    };
+                }
+
+                if !looks_like_tex_log(&log) {
+                    if !tried_fallback && matches!(status.as_u16(), 502 | 503) {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
                         return compile_remote(tex, files, compiler, true).await;
                     }
                     return CompileOutcome {
@@ -266,19 +282,14 @@ pub fn compile_remote<'a>(
                     };
                 }
 
-                if !tried_fallback && (timed_out || (compiler == "pdflatex" && needs_unicode_engine(&log))) {
-                    let next_compiler = if compiler == "pdflatex" { "xelatex" } else { "pdflatex" };
-                    return compile_remote(tex, files, next_compiler, true).await;
+                if !tried_fallback && compiler == "pdflatex" && needs_unicode_engine(&log) {
+                    return compile_remote(tex, files, "xelatex", true).await;
                 }
 
                 CompileOutcome {
-                    status_code: if timed_out { 504 } else { 422 },
+                    status_code: 422,
                     json: Some(json!({
-                        "error": if timed_out {
-                            "The online compiler timed out. No source changes were made."
-                        } else {
-                            "LaTeX compilation failed."
-                        },
+                        "error": "LaTeX compilation failed.",
                         "log": tail_log(&log, 100),
                     })),
                     pdf: None,
@@ -288,19 +299,9 @@ pub fn compile_remote<'a>(
             }
             Err(err) => {
                 let is_timeout = err.is_timeout();
-                if !tried_fallback {
-                    let next_compiler = if is_timeout && compiler == "pdflatex" {
-                        "xelatex"
-                    } else if is_timeout {
-                        "pdflatex"
-                    } else {
-                        compiler
-                    };
-                    return compile_remote(tex, files, next_compiler, true).await;
-                }
                 let mut body = json!({
                     "error": if is_timeout {
-                        "LaTeX compilation service timed out.".to_string()
+                        "LaTeX compilation service timed out. Please try again.".to_string()
                     } else {
                         format!("Remote compilation error: {err}")
                     }
@@ -447,6 +448,8 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
 }
 
 pub async fn compile_latex(tex: Option<&str>, files: &[LatexContextFile]) -> CompileOutcome {
+    static SUCCESS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, CompileOutcome)>>> =
+        OnceLock::new();
     static FAILURE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, CompileOutcome)>>> =
         OnceLock::new();
     let Some(tex_str) = tex else {
@@ -469,6 +472,14 @@ pub async fn compile_latex(tex: Option<&str>, files: &[LatexContextFile]) -> Com
     }
     let key = hex::encode(hasher.finalize());
 
+    let success_cache = SUCCESS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = success_cache.lock() {
+        guard.retain(|_, (exp, _)| *exp > Instant::now());
+        if let Some((_, hit)) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+
     let cache = FAILURE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = cache.lock() {
         guard.retain(|_, (exp, _)| *exp > Instant::now());
@@ -478,6 +489,18 @@ pub async fn compile_latex(tex: Option<&str>, files: &[LatexContextFile]) -> Com
     }
 
     let result = compile_latex_uncached(tex_str, files).await;
+    if result.status_code == 200 && result.pdf.is_some() {
+        if let Ok(mut guard) = success_cache.lock() {
+            if guard.len() >= SUCCESS_CACHE_MAX {
+                if let Some(first_k) = guard.keys().next().cloned() {
+                    guard.remove(&first_k);
+                }
+            }
+            guard.insert(key, (Instant::now() + SUCCESS_CACHE_TTL, result.clone()));
+        }
+        return result;
+    }
+
     let log = result
         .json
         .as_ref()
