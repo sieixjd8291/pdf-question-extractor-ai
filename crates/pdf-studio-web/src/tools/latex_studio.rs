@@ -25,8 +25,8 @@ use pdf_studio_core::archive_import::{
 };
 use pdf_studio_core::email_validation::validate_official_email;
 use pdf_studio_core::latex_repair::{
-    has_fatal_tex_error, is_compiler_timeout, LatexAutoRepairResult, LatexContextFile,
-    LatexRepairRequest, LATEX_MAX_AUTO_REPAIRS,
+    is_compiler_timeout, LatexAutoRepairResult, LatexContextFile, LatexRepairRequest,
+    LATEX_MAX_AUTO_REPAIRS,
 };
 use pdf_studio_core::types::{ActivityEntry, ActivityStatus, ToolMode};
 use pdf_studio_core::workspace::{
@@ -43,8 +43,7 @@ use wasm_bindgen_futures::JsFuture;
 
 const SPLIT_KEY: &str = "pdf-studio-latex-split";
 const SIDE_W_KEY: &str = "pdf-studio-latex-side-w";
-const FALLBACK_TEX_URL: &str = "https://latex.ytotech.com/builds/sync";
-const CLIENT_COMPILE_TIMEOUT_MS: i32 = 35_000;
+const CLIENT_COMPILE_TIMEOUT_MS: i32 = 48_000;
 
 fn compute_compile_signature(file_id: &str, tex: &str, context_files: &[LatexContextFile]) -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -89,14 +88,47 @@ struct CompileDiagnostic {
     repairable: bool,
 }
 
+fn is_displayable_compiler_log(log: &str) -> bool {
+    let trimmed = log.trim();
+    !trimmed.is_empty()
+        && !is_compiler_timeout(trimmed)
+        && !(trimmed.starts_with('{') && trimmed.ends_with('}'))
+}
+
 async fn compile_latex_source(
     tex: &str,
     context_files: &[LatexContextFile],
     signal: Option<&web_sys::AbortSignal>,
 ) -> Result<CompiledPdfData, CompileDiagnostic> {
     let started = now_ms();
-    if let Some(win) = web_sys::window() {
-        // 1. Primary: Server `/api/latex-compile`
+    let Some(win) = web_sys::window() else {
+        return Err(CompileDiagnostic {
+            message: "Browser window is unavailable for compilation.".to_string(),
+            log: String::new(),
+            repairable: false,
+        });
+    };
+
+    let body = serde_json::json!({
+        "tex": tex,
+        "files": context_files,
+    })
+    .to_string();
+
+    let mut last_diag: Option<CompileDiagnostic> = None;
+
+    // Route all compilation through same-origin `/api/latex-compile` (never direct cross-origin
+    // requests to `latex.ytotech.com` which fail CORS preflight). Retry once on transient
+    // 502/503/network failures so the server's upstream cooldown routes cleanly to backup.
+    for attempt in 0..2 {
+        if signal.map(|s| s.aborted()).unwrap_or(false) {
+            return Err(CompileDiagnostic {
+                message: "LaTeX compilation timed out. Please try again.".to_string(),
+                log: "COMPILATION_TIMEOUT".to_string(),
+                repairable: false,
+            });
+        }
+
         let opts = web_sys::RequestInit::new();
         opts.set_method("POST");
         if let Some(sig) = signal {
@@ -106,248 +138,155 @@ async fn compile_latex_source(
             let _ = headers.set("Content-Type", "application/json");
             opts.set_headers(&headers);
         }
-        let body = serde_json::json!({
-            "tex": tex,
-            "files": context_files,
-        })
-        .to_string();
         opts.set_body(&wasm_bindgen::JsValue::from_str(&body));
 
-        let mut should_try_direct_fallback = false;
-        let mut server_diagnostic: Option<CompileDiagnostic> = None;
-        if let Ok(req) = web_sys::Request::new_with_str_and_init("/api/latex-compile", &opts) {
-            match JsFuture::from(win.fetch_with_request(&req)).await {
-                Ok(resp_val) => {
-                    if let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() {
-                        if resp.ok() {
-                            if let Ok(ab_prom) = resp.array_buffer() {
-                                if let Ok(ab) = JsFuture::from(ab_prom).await {
-                                    let bytes = js_sys::Uint8Array::new(&ab).to_vec();
-                                    if bytes.starts_with(b"%PDF-") {
-                                        let url = create_blob_url(&bytes, "application/pdf")
-                                            .unwrap_or_default();
-                                        let engine = resp
-                                            .headers()
-                                            .get("X-LaTeX-Engine")
-                                            .ok()
-                                            .flatten()
-                                            .unwrap_or_else(|| "pdflatex".to_string());
-                                        let via_hdr = resp
-                                            .headers()
-                                            .get("X-LaTeX-Via")
-                                            .ok()
-                                            .flatten()
-                                            .unwrap_or_default();
-                                        return Ok(CompiledPdfData {
-                                            bytes,
-                                            url,
-                                            engine,
-                                            via: if via_hdr == "remote" { "web" } else { "server" },
-                                            duration_ms: now_ms().saturating_sub(started),
-                                        });
-                                    }
-                                }
-                            }
-                            should_try_direct_fallback = true;
-                        } else if matches!(resp.status(), 404 | 405) {
-                            // Static preview without backend route: allow direct browser fallback
-                            should_try_direct_fallback = true;
-                        } else {
-                            let status = resp.status();
-                            let raw = if let Ok(tp) = resp.text() {
-                                JsFuture::from(tp)
-                                    .await
-                                    .ok()
-                                    .and_then(|v| v.as_string())
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            #[derive(Deserialize)]
-                            struct ErrJson {
-                                error: Option<String>,
-                                log: Option<String>,
-                            }
-                            let parsed = serde_json::from_str::<ErrJson>(&raw).ok();
-                            let default_msg = if status == 504 {
-                                "LaTeX compilation timed out. Please try again.".to_string()
-                            } else if matches!(status, 502 | 503) {
-                                "LaTeX compiler service is temporarily unavailable. Please try again."
-                                    .to_string()
-                            } else {
-                                "LaTeX compilation failed.".to_string()
-                            };
-                            let msg = parsed
-                                .as_ref()
-                                .and_then(|p| p.error.clone())
-                                .unwrap_or(default_msg);
-                            let log = parsed
-                                .and_then(|p| p.log)
-                                .unwrap_or_else(|| {
-                                    if status == 504 {
-                                        "COMPILATION_TIMEOUT".to_string()
-                                    } else {
-                                        raw
-                                    }
-                                });
-                            let repairable = status == 422
-                                && !log.trim().is_empty()
-                                && !is_compiler_timeout(&log);
-                            let diag = CompileDiagnostic {
-                                message: msg,
-                                log,
-                                repairable,
-                            };
-                            if matches!(status, 500 | 502 | 503 | 504) {
-                                server_diagnostic = Some(diag);
-                                should_try_direct_fallback = true;
-                            } else {
-                                return Err(diag);
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    if signal.map(|s| s.aborted()).unwrap_or(false) {
-                        return Err(CompileDiagnostic {
-                            message: "LaTeX compilation timed out. Please try again.".to_string(),
-                            log: "COMPILATION_TIMEOUT".to_string(),
-                            repairable: false,
-                        });
-                    }
-                    should_try_direct_fallback = true;
-                }
-            }
-        }
-
-        if !should_try_direct_fallback {
+        let Ok(req) = web_sys::Request::new_with_str_and_init("/api/latex-compile", &opts) else {
             return Err(CompileDiagnostic {
-                message: "LaTeX compiler returned an invalid response. Please try again."
+                message: "Failed to build compilation request. Your source was not changed."
                     .to_string(),
                 log: String::new(),
                 repairable: false,
             });
-        }
-
-        // 2. Fallback: Online TeX Live sync builder when static preview has no `/api/latex-compile`
-        let compiler = if tex.contains("\\directlua") || tex.contains("{luacode}") {
-            "lualatex"
-        } else if tex.contains("{fontspec}")
-            || tex.contains("{unicode-math}")
-            || tex.contains("\\setmainfont")
-        {
-            "xelatex"
-        } else {
-            "pdflatex"
         };
-        let mut resources = vec![serde_json::json!({
-            "main": true,
-            "path": "main.tex",
-            "content": tex,
-        })];
-        for f in context_files {
-            if f.name != "main.tex" && !f.name.is_empty() {
-                resources.push(serde_json::json!({
-                    "path": f.name,
-                    "content": f.content,
-                }));
-            }
-        }
-        let web_body = serde_json::json!({
-            "compiler": compiler,
-            "resources": resources,
-            "options": {
-                "response": { "log_files_on_failure": true }
-            }
-        })
-        .to_string();
 
-        let web_opts = web_sys::RequestInit::new();
-        web_opts.set_method("POST");
-        if let Some(sig) = signal {
-            web_opts.set_signal(Some(sig));
-        }
-        if let Ok(h) = web_sys::Headers::new() {
-            let _ = h.set("Content-Type", "application/json");
-            web_opts.set_headers(&h);
-        }
-        web_opts.set_body(&wasm_bindgen::JsValue::from_str(&web_body));
+        match JsFuture::from(win.fetch_with_request(&req)).await {
+            Ok(resp_val) => {
+                let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() else {
+                    last_diag = Some(CompileDiagnostic {
+                        message: "LaTeX compiler returned an invalid response. Your source was not changed."
+                            .to_string(),
+                        log: String::new(),
+                        repairable: false,
+                    });
+                    continue;
+                };
 
-        if let Ok(req) = web_sys::Request::new_with_str_and_init(FALLBACK_TEX_URL, &web_opts) {
-            if let Ok(resp_val) = JsFuture::from(win.fetch_with_request(&req)).await {
-                if let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() {
-                    if resp.ok() {
-                        if let Ok(ab_prom) = resp.array_buffer() {
-                            if let Ok(ab) = JsFuture::from(ab_prom).await {
-                                let bytes = js_sys::Uint8Array::new(&ab).to_vec();
-                                if bytes.starts_with(b"%PDF-") {
-                                    let url = create_blob_url(&bytes, "application/pdf")
-                                        .unwrap_or_default();
-                                    return Ok(CompiledPdfData {
-                                        bytes,
-                                        url,
-                                        engine: compiler.to_string(),
-                                        via: "web",
-                                        duration_ms: now_ms().saturating_sub(started),
-                                    });
-                                }
+                if resp.ok() {
+                    if let Ok(ab_prom) = resp.array_buffer() {
+                        if let Ok(ab) = JsFuture::from(ab_prom).await {
+                            let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                            if bytes.starts_with(b"%PDF-") {
+                                let url =
+                                    create_blob_url(&bytes, "application/pdf").unwrap_or_default();
+                                let engine = resp
+                                    .headers()
+                                    .get("X-LaTeX-Engine")
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| "pdflatex".to_string());
+                                let via_hdr = resp
+                                    .headers()
+                                    .get("X-LaTeX-Via")
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default();
+                                return Ok(CompiledPdfData {
+                                    bytes,
+                                    url,
+                                    engine,
+                                    via: if via_hdr == "remote" { "web" } else { "server" },
+                                    duration_ms: now_ms().saturating_sub(started),
+                                });
                             }
                         }
-                    } else {
-                        let status = resp.status();
-                        let detail = if let Ok(tp) = resp.text() {
-                            JsFuture::from(tp)
-                                .await
-                                .ok()
-                                .and_then(|v| v.as_string())
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        let mut log = detail.clone();
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&detail) {
-                            if let Some(lf) = v.get("log_files").and_then(|x| x.as_object()) {
-                                let joined: Vec<&str> =
-                                    lf.values().filter_map(|s| s.as_str()).collect();
-                                if !joined.is_empty() {
-                                    log = joined.join("\n");
-                                }
-                            }
-                        }
-                        if status == 504 || is_compiler_timeout(&log) {
-                            return Err(CompileDiagnostic {
-                                message: "The online LaTeX compiler timed out. Please try again."
-                                    .to_string(),
-                                log: "COMPILATION_TIMEOUT".to_string(),
-                                repairable: false,
-                            });
-                        }
-                        let repairable = !log.trim().is_empty() && has_fatal_tex_error(&log);
-                        return Err(CompileDiagnostic {
-                            message: "LaTeX compilation failed.".to_string(),
-                            log,
-                            repairable,
-                        });
                     }
+                    last_diag = Some(CompileDiagnostic {
+                        message: "LaTeX compiler returned an invalid PDF response. Your source was not changed."
+                            .to_string(),
+                        log: String::new(),
+                        repairable: false,
+                    });
+                    continue;
                 }
-            } else if signal.map(|s| s.aborted()).unwrap_or(false) {
-                return Err(CompileDiagnostic {
-                    message: "LaTeX compilation timed out. Please try again.".to_string(),
-                    log: "COMPILATION_TIMEOUT".to_string(),
+
+                let status = resp.status();
+                let raw = if let Ok(tp) = resp.text() {
+                    JsFuture::from(tp)
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+
+                #[derive(Deserialize)]
+                struct ErrJson {
+                    error: Option<String>,
+                    log: Option<String>,
+                }
+
+                let parsed = serde_json::from_str::<ErrJson>(&raw).ok();
+                let default_msg = if status == 504 {
+                    "LaTeX compilation timed out. Your source was not changed. Please try again."
+                        .to_string()
+                } else if matches!(status, 502 | 503) {
+                    "The online LaTeX compiler is temporarily unavailable. Your source was not changed. Please try again."
+                        .to_string()
+                } else if matches!(status, 404 | 405) {
+                    "The LaTeX compilation API endpoint is unavailable in this environment. Your source was not changed."
+                        .to_string()
+                } else if status == 413 {
+                    "LaTeX source exceeds the maximum size limit. Your source was not changed."
+                        .to_string()
+                } else {
+                    "LaTeX compilation failed.".to_string()
+                };
+
+                let msg = parsed
+                    .as_ref()
+                    .and_then(|p| p.error.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(default_msg);
+
+                let log = match parsed.and_then(|p| p.log) {
+                    Some(l) => l,
+                    None if status == 504 => "COMPILATION_TIMEOUT".to_string(),
+                    None if status == 422 && !raw.trim_start().starts_with('{') => raw,
+                    None => String::new(),
+                };
+
+                let repairable = status == 422
+                    && !log.trim().is_empty()
+                    && !is_compiler_timeout(&log);
+
+                let diag = CompileDiagnostic {
+                    message: msg,
+                    log,
+                    repairable,
+                };
+
+                if attempt == 0 && matches!(status, 502 | 503) {
+                    last_diag = Some(diag);
+                    continue;
+                }
+                return Err(diag);
+            }
+            Err(_) => {
+                if signal.map(|s| s.aborted()).unwrap_or(false) {
+                    return Err(CompileDiagnostic {
+                        message: "LaTeX compilation timed out. Your source was not changed. Please try again."
+                            .to_string(),
+                        log: "COMPILATION_TIMEOUT".to_string(),
+                        repairable: false,
+                    });
+                }
+                last_diag = Some(CompileDiagnostic {
+                    message: "Could not reach the LaTeX compilation service. Check your connection and try again. Your source was not changed."
+                        .to_string(),
+                    log: String::new(),
                     repairable: false,
                 });
             }
         }
-        if let Some(diag) = server_diagnostic {
-            return Err(diag);
-        }
     }
 
-    Err(CompileDiagnostic {
-        message: "No LaTeX compiler reachable. Check your connection and try again.".to_string(),
+    Err(last_diag.unwrap_or_else(|| CompileDiagnostic {
+        message: "No LaTeX compiler reachable. Check your connection and try again. Your source was not changed."
+            .to_string(),
         log: String::new(),
         repairable: false,
-    })
+    }))
 }
 
 /* --------------------------------------------------------------------------
@@ -633,7 +572,7 @@ fn LaTeXRepairAssistant(
             && !compiling.get()
             && diagnostic
                 .get()
-                .map(|d| d.repairable && !d.log.trim().is_empty())
+                .map(|d| d.repairable && is_displayable_compiler_log(&d.log))
                 .unwrap_or(false)
     });
 
@@ -851,11 +790,15 @@ fn LaTeXRepairAssistant(
                         } else if compiling.get() {
                             "Waiting for compiler output…"
                         } else if timed_out {
-                            "The compiler timed out. Retry compilation and let the assistant fix any TeX errors it finds."
-                        } else if diag.as_ref().map(|d| d.repairable).unwrap_or(false) {
+                            "The compiler timed out before producing a TeX error log. Retry Compile first."
+                        } else if diag
+                            .as_ref()
+                            .map(|d| d.repairable && is_displayable_compiler_log(&d.log))
+                            .unwrap_or(false)
+                        {
                             "The assistant applies all safe fixes together, recompiles, and automatically handles newly revealed errors in the same session."
                         } else if diag.is_some() {
-                            "This failure has no repairable compiler log. Check compiler availability and try compiling again."
+                            "The last failure was a compiler service or network error, not a LaTeX syntax error. Retry Compile once the service responds."
                         } else {
                             "No compilation errors to fix. Compile your document first if you have made changes."
                         }
@@ -2778,14 +2721,16 @@ pub fn LaTeXStudio(
                                     let prev_log = compile_error
                                         .get_untracked()
                                         .map(|d| d.log)
+                                        .filter(|l| is_displayable_compiler_log(l))
                                         .unwrap_or_default();
-                                    let effective_log = if res.log.trim().is_empty() {
-                                        prev_log
-                                    } else {
+                                    let effective_log = if is_displayable_compiler_log(&res.log)
+                                        || is_compiler_timeout(&res.log)
+                                    {
                                         res.log.clone()
+                                    } else {
+                                        prev_log
                                     };
-                                    let repairable = !effective_log.trim().is_empty()
-                                        && !is_compiler_timeout(&effective_log);
+                                    let repairable = is_displayable_compiler_log(&effective_log);
                                     compile_error.set(Some(CompileDiagnostic {
                                         message: res.message,
                                         log: effective_log,
@@ -2879,7 +2824,68 @@ pub fn LaTeXStudio(
                                     </div>
                                 }.into_any()
                             } else if let Some(diag) = compile_error.get() {
-                                if !online.get() && !repairing.get() {
+                                let has_prev_pdf = compiled_pdf.get().is_some();
+                                let has_log = is_displayable_compiler_log(&diag.log);
+                                let timed_out = is_compiler_timeout(&diag.log);
+                                let show_repair_ui = diag.repairable && has_log;
+                                let is_transient = !show_repair_ui && !repairing.get();
+
+                                if is_transient && has_prev_pdf {
+                                    let banner_title = if !online.get() {
+                                        "Offline — showing last compiled PDF"
+                                    } else if timed_out {
+                                        "Compilation timed out — showing last compiled PDF"
+                                    } else {
+                                        "Compiler service unavailable — showing last compiled PDF"
+                                    };
+                                    let banner_msg = if !online.get() {
+                                        "Your edits are saved on this device. Press Retry once you reconnect."
+                                            .to_string()
+                                    } else {
+                                        diag.message.clone()
+                                    };
+                                    view! {
+                                        <div style="display: flex; flex-direction: column; height: 100%; min-height: 0;">
+                                            <div class="latex-error" role="status" style="margin: 12px 12px 0 12px; flex-shrink: 0;">
+                                                <div class="latex-error-head">
+                                                    {if !online.get() {
+                                                        view! { <Icon kind=IconKind::WifiOff size=16 /> }.into_any()
+                                                    } else {
+                                                        view! { <Icon kind=IconKind::AlertCircle size=16 /> }.into_any()
+                                                    }}
+                                                    <strong>{banner_title}</strong>
+                                                    <button
+                                                        type="button"
+                                                        class="btn secondary btn-sm"
+                                                        disabled=move || compiling.get()
+                                                        on:click=move |_| run_compile()
+                                                    >
+                                                        <Icon kind=IconKind::RefreshCcw size=13 />
+                                                        {move || if compiling.get() { "Compiling…" } else { "Retry" }}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn quiet btn-sm"
+                                                        aria-label="Dismiss status banner"
+                                                        on:click=move |_| compile_error.set(None)
+                                                    >
+                                                        <Icon kind=IconKind::X size=13 />
+                                                    </button>
+                                                </div>
+                                                <p>{banner_msg}</p>
+                                            </div>
+                                            <div style="flex: 1; min-height: 0;">
+                                                <LaTeXPdfViewer
+                                                    pdf_bytes=pdf_bytes_sig
+                                                    sync_mode=sync_mode
+                                                    sync_scroll_lock=sync_scroll_lock
+                                                    editor_ref=editor_ref
+                                                    gutter_ref=gutter_ref
+                                                />
+                                            </div>
+                                        </div>
+                                    }.into_any()
+                                } else if !online.get() && !repairing.get() {
                                     view! {
                                         <div class="latex-error">
                                             <div class="latex-error-head">
@@ -2890,12 +2896,13 @@ pub fn LaTeXStudio(
                                         </div>
                                     }.into_any()
                                 } else {
-                                    let log_tail: String = {
+                                    let log_tail: String = if has_log {
                                         let chars: Vec<char> = diag.log.chars().collect();
                                         let skip = chars.len().saturating_sub(6000);
                                         chars[skip..].iter().collect()
+                                    } else {
+                                        String::new()
                                     };
-                                    let show_repair_ui = diag.repairable;
                                     let diag_msg = diag.message.clone();
                                     view! {
                                         <div class="latex-error">
@@ -2905,9 +2912,11 @@ pub fn LaTeXStudio(
                                                     {move || if repairing.get() {
                                                         "Repairing your document"
                                                     } else if show_repair_ui {
-                                                        "PDF preview pending"
+                                                        "LaTeX syntax error"
+                                                    } else if timed_out {
+                                                        "Compilation timed out"
                                                     } else {
-                                                        "Compilation unavailable"
+                                                        "Compiler service unavailable"
                                                     }}
                                                 </strong>
                                                 {move || (repairing.get() || show_repair_ui).then(|| view! {
@@ -2923,7 +2932,18 @@ pub fn LaTeXStudio(
                                                         "Repair status"
                                                     </button>
                                                 })}
-                                                {(!diag.log.is_empty()).then(|| view! {
+                                                {move || (!repairing.get() && !show_repair_ui).then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn secondary btn-sm"
+                                                        disabled=move || compiling.get()
+                                                        on:click=move |_| run_compile()
+                                                    >
+                                                        <Icon kind=IconKind::RefreshCcw size=13 />
+                                                        {move || if compiling.get() { "Compiling…" } else { "Retry compile" }}
+                                                    </button>
+                                                })}
+                                                {has_log.then(|| view! {
                                                     <button
                                                         type="button"
                                                         class="btn quiet btn-sm"
@@ -2937,16 +2957,13 @@ pub fn LaTeXStudio(
                                                 {move || if repairing.get() {
                                                     "The assistant is fixing errors and recompiling automatically.".to_string()
                                                 } else if show_repair_ui {
-                                                    "The document has not compiled yet. Open Repair status to continue or inspect the compiler details.".to_string()
+                                                    "LaTeX compilation failed with syntax errors. Open Repair status to fix them or inspect the compiler log.".to_string()
                                                 } else {
                                                     diag_msg.clone()
                                                 }}
                                             </p>
-                                            {move || (show_log.get() && !log_tail.is_empty()).then(|| view! {
-                                                <>
-                                                    <p>{diag.message.clone()}</p>
-                                                    <pre class="latex-log" aria-label="Compiler output">{log_tail.clone()}</pre>
-                                                </>
+                                            {move || (show_log.get() && has_log).then(|| view! {
+                                                <pre class="latex-log" aria-label="Compiler output">{log_tail.clone()}</pre>
                                             })}
                                         </div>
                                     }.into_any()

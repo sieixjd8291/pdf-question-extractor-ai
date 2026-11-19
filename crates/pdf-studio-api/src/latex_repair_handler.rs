@@ -147,9 +147,29 @@ fn describe_provider_error(errors: &[String]) -> &'static str {
     "The AI repair service could not produce a safe correction for this error. Review the highlighted compiler error in the log."
 }
 
+fn is_timeout_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("timeout") || lower.contains("timed out") || lower.contains("aborted")
+}
+
+fn is_transient_provider_error(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:500|502|503|504)\b|connection|connect error|dns|temporarily unavailable|bad gateway|service unavailable")
+            .unwrap()
+    });
+    re.is_match(text)
+}
+
 fn gateway_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| Client::builder().build().expect("gateway reqwest client"))
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .user_agent("pdf-studio/1.0")
+            .connect_timeout(Duration::from_secs(8))
+            .build()
+            .expect("gateway reqwest client")
+    })
 }
 
 fn gateway_bearer_token() -> Option<String> {
@@ -388,9 +408,19 @@ pub async fn repair_latex(
     let prompt_str = serde_json::to_string(&prompt_json).unwrap_or_default();
 
     let mut errors: Vec<String> = Vec::new();
+    let mut skipped_unconfigured_gateway = false;
+    let has_gateway_token = gateway_bearer_token().is_some();
     let deadline = Instant::now() + Duration::from_millis(budget_ms.unwrap_or(MODEL_FALLBACK_BUDGET_MS));
 
     for attempt in &prioritized {
+        if custom_gen.is_none() && attempt.is_gateway && !has_gateway_token {
+            if !skipped_unconfigured_gateway {
+                skipped_unconfigured_gateway = true;
+                errors.push("401 Vercel AI Gateway token is not configured in environment".to_string());
+            }
+            continue;
+        }
+
         let cooled = {
             let mut guard = cooldown_map().lock().unwrap();
             let now = Instant::now();
@@ -500,12 +530,25 @@ pub async fn repair_latex(
         }
     }
 
-    let status = if !errors.is_empty() && errors.iter().all(|e| is_rate_limit_error(e)) {
-        429
+    let (status, code, retryable) = if !errors.is_empty() && errors.iter().all(|e| is_rate_limit_error(e)) {
+        (429, "RATE_LIMITED", true)
+    } else if !errors.is_empty() && errors.iter().all(|e| is_auth_error(e)) {
+        (401, "AUTH_ERROR", false)
+    } else if !errors.is_empty() && errors.iter().all(|e| is_timeout_error(e)) {
+        (504, "REPAIR_TIMEOUT", true)
+    } else if errors.iter().any(|e| is_transient_provider_error(e)) {
+        (503, "PROVIDER_UNAVAILABLE", true)
     } else {
-        502
+        (502, "REPAIR_FAILED", true)
     };
-    (status, json!({ "error": describe_provider_error(&errors) }))
+    (
+        status,
+        json!({
+            "error": describe_provider_error(&errors),
+            "code": code,
+            "retryable": retryable,
+        }),
+    )
 }
 
 pub async fn automatically_repair_latex(
@@ -641,11 +684,21 @@ pub async fn automatically_repair_latex(
                 } else {
                     log
                 };
+                let compiler_msg = compiled
+                    .json
+                    .as_ref()
+                    .and_then(|j| j.get("error"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        "Compilation could not be verified. Check compiler availability and try again."
+                            .to_string()
+                    });
                 return make_response(
                     &source,
                     false,
-                    "Compilation could not be verified. Check compiler availability and try again."
-                        .to_string(),
+                    compiler_msg,
                     fallback_log,
                     repairs,
                     model_offset,
@@ -789,7 +842,7 @@ pub async fn automatically_repair_latex(
                 .and_then(Value::as_str)
                 .unwrap_or("The assistant could not safely fix this error.");
             if repairs == 0 {
-                return (rep_status, json!({ "error": err_m }));
+                return (rep_status, rep_json);
             }
             let plural = if repairs == 1 { "" } else { "s" };
             return make_response(
