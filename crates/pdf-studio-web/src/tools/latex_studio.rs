@@ -16,7 +16,10 @@ use crate::storage::{
     get_latex_autocompile, get_latex_sync_mode, is_online, next_uid, now_ms, save_local_workspace,
     set_latex_sync_mode, storage_get, storage_set, LATEX_AUTOCOMPILE_EVENT,
 };
-use crate::supabase::{record_and_sync_activity, save_cloud_workspace, use_auth};
+use crate::supabase::{
+    bump_workspace_revision, enqueue_cloud_save, record_and_sync_activity, use_auth,
+    write_cloud_cache,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use leptos::prelude::*;
@@ -31,9 +34,9 @@ use pdf_studio_core::latex_repair::{
 use pdf_studio_core::types::{ActivityEntry, ActivityStatus, ToolMode};
 use pdf_studio_core::workspace::{
     add_file, add_folder, add_project, count_tree_stats, find_file_location, find_project,
-    move_file, move_project, remove_tree_node, rename_tree_node, sanitize_file_name,
-    sanitize_folder_name, unique_name, update_file_content, LatexFileNode, LatexFolderNode,
-    LatexProjectNode, LatexRootNode, LatexWorkspaceState, DEFAULT_BLANK_LATEX,
+    first_file_id, move_file, move_project, remove_tree_node, rename_tree_node,
+    sanitize_file_name, sanitize_folder_name, unique_name, update_file_content, LatexFileNode,
+    LatexFolderNode, LatexProjectNode, LatexRootNode, LatexWorkspaceState, DEFAULT_BLANK_LATEX,
 };
 use pdf_studio_export::zip_writer::ZipBuilder;
 use serde::Deserialize;
@@ -896,6 +899,7 @@ pub fn LaTeXStudio(
     // Ensure opened project has at least one active file
     Effect::new(move |_| {
         if let Some(pid) = initial_project_id.get() {
+            let mut created_ws = None;
             workspace.update(|ws| {
                 if let Some(proj) = find_project(&ws.tree, &pid) {
                     if let Some(first) = proj.files.first() {
@@ -911,10 +915,17 @@ pub fn LaTeXStudio(
                         );
                         ws.tree = next_tree;
                         ws.active_file_id = Some(file.id);
-                        save_local_workspace(ws);
+                        created_ws = Some(ws.clone());
                     }
                 }
             });
+            if let Some(ws_snap) = created_ws {
+                if let Some(u) = auth.user.get_untracked() {
+                    enqueue_cloud_save(u.uid, u.email, ws_snap, HashSet::new(), |_| {});
+                } else {
+                    save_local_workspace(&ws_snap);
+                }
+            }
         }
     });
 
@@ -942,6 +953,7 @@ pub fn LaTeXStudio(
     let auto_compile = RwSignal::new(get_latex_autocompile());
     let auto_compile_gen = RwSignal::new(0u64);
     let auto_compile_timer = RwSignal::new(Option::<i32>::None);
+    let cloud_save_timer = RwSignal::new(Option::<i32>::None);
     let pending_auto_compile = RwSignal::new(false);
     let compile_seq = RwSignal::new(0u64);
     let last_compiled_sig = RwSignal::new(Option::<String>::None);
@@ -991,6 +1003,17 @@ pub fn LaTeXStudio(
                     w.clear_timeout_with_handle(id);
                 }
             }
+            if let Some(id) = cloud_save_timer.try_get_untracked().flatten() {
+                if let Some(w) = web_sys::window() {
+                    w.clear_timeout_with_handle(id);
+                }
+                if let (Some(u), Some(ws)) = (
+                    auth.user.try_get_untracked().flatten(),
+                    workspace.try_get_untracked(),
+                ) {
+                    enqueue_cloud_save(u.uid, u.email, ws, HashSet::new(), |_| {});
+                }
+            }
         });
     }
     let sync_mode = RwSignal::new(get_latex_sync_mode());
@@ -1029,9 +1052,19 @@ pub fn LaTeXStudio(
     let auth_modal_open = RwSignal::new(false);
     let auth_modal_mode = RwSignal::new(AuthMode::SignIn);
 
+    let cancel_cloud_save_timer = move || {
+        if let Some(id) = cloud_save_timer.get_untracked() {
+            if let Some(w) = web_sys::window() {
+                w.clear_timeout_with_handle(id);
+            }
+            cloud_save_timer.set(None);
+        }
+    };
+
     // Keep account popover and cloud status clean on login/logout transitions
     Effect::new(move |_| {
         let signed_in = auth.user.get().is_some();
+        cancel_cloud_save_timer();
         account_menu_open.set(false);
         if signed_in {
             auth_modal_open.set(false);
@@ -1050,19 +1083,63 @@ pub fn LaTeXStudio(
     let move_target_sel = RwSignal::new(String::new());
     let delete_prompt = RwSignal::new(Option::<DeletePrompt>::None);
 
-    let persist_ws = move |next_ws: LatexWorkspaceState, deleted: HashSet<String>| {
-        save_local_workspace(&next_ws);
+    let save_ws_cache_only = move |ws: &LatexWorkspaceState| {
+        if let Some(u) = auth.user.get_untracked() {
+            write_cloud_cache(&u.uid, ws);
+            bump_workspace_revision();
+        } else {
+            save_local_workspace(ws);
+        }
+    };
+
+    let persist_ws = move |mut next_ws: LatexWorkspaceState, deleted: HashSet<String>| {
+        cancel_cloud_save_timer();
+        next_ws.active_file_id = next_ws
+            .active_file_id
+            .filter(|id| find_file_location(&next_ws.tree, id).is_some())
+            .or_else(|| first_file_id(&next_ws.tree));
         workspace.set(next_ws.clone());
         if let Some(u) = auth.user.get_untracked() {
             cloud_status.set("syncing");
-            wasm_bindgen_futures::spawn_local(async move {
-                match save_cloud_workspace(&u.uid, &next_ws, u.email.as_deref(), &deleted).await {
-                    Ok(()) => cloud_status.set("synced"),
-                    Err(_) => cloud_status.set("error"),
-                }
+            enqueue_cloud_save(u.uid, u.email, next_ws, deleted, move |st| {
+                let _ = cloud_status.try_set(st);
             });
         } else {
+            save_local_workspace(&next_ws);
             cloud_status.set("local");
+        }
+    };
+
+    let schedule_cloud_save = move || {
+        let Some(u) = auth.user.get_untracked() else {
+            cloud_status.set("local");
+            return;
+        };
+        cancel_cloud_save_timer();
+        cloud_status.set("syncing");
+        let uid = u.uid;
+        let email = u.email;
+        if let Some(win) = web_sys::window() {
+            let cb = wasm_bindgen::closure::Closure::once(move || {
+                cloud_save_timer.set(None);
+                let Some(curr_u) = auth.user.get_untracked() else {
+                    return;
+                };
+                if curr_u.uid != uid {
+                    return;
+                }
+                let ws = workspace.get_untracked();
+                enqueue_cloud_save(uid, email, ws, HashSet::new(), move |st| {
+                    let _ = cloud_status.try_set(st);
+                });
+            });
+            if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                650,
+            ) {
+                cloud_save_timer.set(Some(id));
+                cb.forget();
+            }
         }
     };
 
@@ -1552,10 +1629,17 @@ pub fn LaTeXStudio(
                 tabindex="0"
                 on:click=move |_| {
                     cancel_auto_compile_timer();
-                    workspace.update(|ws| {
-                        ws.active_file_id = Some(fid_open.clone());
-                        save_local_workspace(ws);
-                    });
+                    let had_pending = cloud_save_timer.get_untracked().is_some();
+                    if had_pending {
+                        let mut next_ws = workspace.get_untracked();
+                        next_ws.active_file_id = Some(fid_open.clone());
+                        persist_ws(next_ws, HashSet::new());
+                    } else {
+                        workspace.update(|ws| {
+                            ws.active_file_id = Some(fid_open.clone());
+                            save_ws_cache_only(ws);
+                        });
+                    }
                     compile_error.set(None);
                     mobile_pane.set("editor");
                     if auto_compile.get_untracked() {
@@ -1566,10 +1650,17 @@ pub fn LaTeXStudio(
                     if ev.key() == "Enter" || ev.key() == " " {
                         ev.prevent_default();
                         cancel_auto_compile_timer();
-                        workspace.update(|ws| {
-                            ws.active_file_id = Some(fid_open_key.clone());
-                            save_local_workspace(ws);
-                        });
+                        let had_pending = cloud_save_timer.get_untracked().is_some();
+                        if had_pending {
+                            let mut next_ws = workspace.get_untracked();
+                            next_ws.active_file_id = Some(fid_open_key.clone());
+                            persist_ws(next_ws, HashSet::new());
+                        } else {
+                            workspace.update(|ws| {
+                                ws.active_file_id = Some(fid_open_key.clone());
+                                save_ws_cache_only(ws);
+                            });
+                        }
                         compile_error.set(None);
                         mobile_pane.set("editor");
                         if auto_compile.get_untracked() {
@@ -2598,14 +2689,17 @@ pub fn LaTeXStudio(
                                 workspace.update(|ws| {
                                     if let Some(ref fid) = ws.active_file_id.clone() {
                                         ws.tree = update_file_content(&ws.tree, fid, val, now_ms());
-                                        save_local_workspace(ws);
+                                        save_ws_cache_only(ws);
                                     }
                                 });
+                                schedule_cloud_save();
                                 schedule_auto_compile();
                             }
                             on:blur=move |_| {
-                                let ws = workspace.get_untracked();
-                                persist_ws(ws, HashSet::new());
+                                if cloud_save_timer.get_untracked().is_some() {
+                                    let ws = workspace.get_untracked();
+                                    persist_ws(ws, HashSet::new());
+                                }
                             }
                             on:scroll=move |_| {
                                 if let (Some(ed), Some(gut)) = (editor_ref.get(), gutter_ref.get()) {
@@ -2647,11 +2741,12 @@ pub fn LaTeXStudio(
                                         workspace.update(|ws| {
                                             if let Some(ref fid) = ws.active_file_id.clone() {
                                                 ws.tree = update_file_content(&ws.tree, fid, next, now_ms());
-                                                save_local_workspace(ws);
+                                                save_ws_cache_only(ws);
                                             }
                                         });
                                         let next_pos = (start + 2) as u32;
                                         let _ = ta.set_selection_range(next_pos, next_pos);
+                                        schedule_cloud_save();
                                         schedule_auto_compile();
                                     }
                                 }
@@ -3160,9 +3255,11 @@ pub fn LaTeXStudio(
                     confirm_label="Delete"
                     danger=true
                     on_confirm=Callback::new(move |_| {
+                        cancel_auto_compile_timer();
                         let ws_curr = workspace.get_untracked();
+                        let prev_active = ws_curr.active_file_id.clone();
                         let now = now_ms();
-                        if dp.kind == "selection" {
+                        let (next_tree, next_active, removed_ids) = if dp.kind == "selection" {
                             let mut tree = ws_curr.tree;
                             let mut removed_all = HashSet::new();
                             for fid in selected_file_ids.get_untracked() {
@@ -3172,26 +3269,35 @@ pub fn LaTeXStudio(
                             }
                             let next_active = ws_curr
                                 .active_file_id
-                                .filter(|a| !removed_all.contains(a));
+                                .filter(|a| !removed_all.contains(a))
+                                .or_else(|| first_file_id(&tree));
                             selected_file_ids.set(HashSet::new());
-                            persist_ws(
-                                LatexWorkspaceState {
-                                    tree,
-                                    active_file_id: next_active,
-                                },
-                                removed_all,
-                            );
+                            (tree, next_active, removed_all)
                         } else {
                             let (tree, rem) = remove_tree_node(&ws_curr.tree, &dp.id, now);
-                            let next_active = ws_curr.active_file_id.filter(|a| !rem.contains(a));
-                            persist_ws(
-                                LatexWorkspaceState {
-                                    tree,
-                                    active_file_id: next_active,
-                                },
-                                rem,
-                            );
+                            let next_active = ws_curr
+                                .active_file_id
+                                .filter(|a| !rem.contains(a))
+                                .or_else(|| first_file_id(&tree));
+                            (tree, next_active, rem)
+                        };
+                        if prev_active != next_active {
+                            compile_error.set(None);
+                            last_compiled_sig.set(None);
+                            if next_active.is_none() {
+                                if let Some(old) = compiled_pdf.get_untracked() {
+                                    revoke_blob_url(&old.url);
+                                }
+                                compiled_pdf.set(None);
+                            }
                         }
+                        persist_ws(
+                            LatexWorkspaceState {
+                                tree: next_tree,
+                                active_file_id: next_active,
+                            },
+                            removed_ids,
+                        );
                         toast.success("Deleted.");
                     })
                     on_close=Callback::new(move |_| delete_prompt.set(None))

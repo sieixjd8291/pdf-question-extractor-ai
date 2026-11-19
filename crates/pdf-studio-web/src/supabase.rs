@@ -2,8 +2,8 @@
 //! Storage (`workspace-files` gzipped objects), and multi-tab `BroadcastChannel` sync.
 
 use crate::storage::{
-    load_local_workspace, local_storage, now_ms, record_local_activity, storage_get,
-    storage_remove, storage_set,
+    local_storage, next_uid, now_ms, record_local_activity, storage_get, storage_remove,
+    storage_set,
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -12,11 +12,12 @@ use leptos::prelude::*;
 use pdf_studio_core::email_validation::validate_official_email;
 use pdf_studio_core::types::ActivityEntry;
 use pdf_studio_core::workspace::{
-    collect_all_files, count_tree_stats, describe_auth_error, normalize_supabase_url,
-    prune_tombstones, rebuild_tree_from_manifest, strip_file_contents, CloudManifestDoc,
-    LatexWorkspaceState, ManifestRootNode,
+    collect_all_files, count_tree_stats, describe_auth_error, find_file_location, first_file_id,
+    normalize_supabase_url, prune_tombstones, rebuild_tree_from_manifest, strip_file_contents,
+    CloudManifestDoc, LatexWorkspaceState, ManifestRootNode,
 };
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use wasm_bindgen::closure::Closure;
@@ -384,13 +385,7 @@ impl AuthContext {
         }
         if let Some(u) = session.user.as_ref().and_then(app_user_from_payload) {
             persist_user_session(Some(&u));
-            self.user.set(Some(u.clone()));
-            let local_ws = load_local_workspace();
-            let uid = u.uid.clone();
-            let mail = u.email.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let _ = provision_cloud_workspace(&uid, mail.as_deref(), Some(&local_ws)).await;
-            });
+            self.user.set(Some(u));
         }
         Ok(())
     }
@@ -432,14 +427,7 @@ impl AuthContext {
                 save_tokens(acc, session.refresh_token.as_deref());
                 if let Some(app_u) = session.user.as_ref().and_then(app_user_from_payload) {
                     persist_user_session(Some(&app_u));
-                    self.user.set(Some(app_u.clone()));
-                    let local_ws = load_local_workspace();
-                    let uid = app_u.uid.clone();
-                    let mail = app_u.email.clone();
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let _ =
-                            provision_cloud_workspace(&uid, mail.as_deref(), Some(&local_ws)).await;
-                    });
+                    self.user.set(Some(app_u));
                     return Ok(true);
                 }
             }
@@ -491,6 +479,7 @@ impl AuthContext {
     }
 
     pub async fn sign_out(&self) {
+        set_active_cloud_uid(None);
         let _ = supabase_json_request("POST", "/auth/v1/logout", None, &[]).await;
         persist_user_session(None);
         storage_remove(TOKEN_KEY);
@@ -540,8 +529,121 @@ fn local_backup_key(uid: &str) -> String {
     format!("pdf_studio_cloud_backup_{uid}")
 }
 
-fn read_local_backup(uid: &str) -> Option<LatexWorkspaceState> {
+fn cloud_tombstones_key(uid: &str) -> String {
+    format!("pdf_studio_cloud_tombstones_{uid}")
+}
+
+pub fn read_cloud_cache(uid: &str) -> Option<LatexWorkspaceState> {
     storage_get(&local_backup_key(uid)).and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+pub fn write_cloud_cache(uid: &str, state: &LatexWorkspaceState) {
+    if let Ok(backup_json) = serde_json::to_string(state) {
+        let _ = storage_set(&local_backup_key(uid), &backup_json);
+    }
+}
+
+pub fn read_cloud_tombstones(uid: &str) -> HashMap<String, u64> {
+    storage_get(&cloud_tombstones_key(uid))
+        .and_then(|raw| serde_json::from_str::<HashMap<String, u64>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_cloud_tombstones(uid: &str, tombstones: &HashMap<String, u64>) {
+    if let Ok(json) = serde_json::to_string(tombstones) {
+        let _ = storage_set(&cloud_tombstones_key(uid), &json);
+    }
+}
+
+struct PendingCloudSave {
+    uid: String,
+    email: Option<String>,
+    state: LatexWorkspaceState,
+    deleted_ids: HashSet<String>,
+    on_status: Option<Box<dyn Fn(&'static str)>>,
+}
+
+struct CloudSyncQueue {
+    in_flight: bool,
+    revision: u64,
+    active_uid: Option<String>,
+    pending: Option<PendingCloudSave>,
+    uploaded_sigs: HashMap<String, HashMap<String, (u64, usize)>>,
+}
+
+impl CloudSyncQueue {
+    fn new() -> Self {
+        Self {
+            in_flight: false,
+            revision: 0,
+            active_uid: None,
+            pending: None,
+            uploaded_sigs: HashMap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static TAB_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+    static CLOUD_QUEUE: RefCell<CloudSyncQueue> = RefCell::new(CloudSyncQueue::new());
+}
+
+fn current_tab_id() -> String {
+    TAB_ID.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(ref id) = *slot {
+            return id.clone();
+        }
+        let id = next_uid("tab");
+        *slot = Some(id.clone());
+        id
+    })
+}
+
+pub fn current_workspace_revision() -> u64 {
+    CLOUD_QUEUE.with(|q| q.borrow().revision)
+}
+
+pub fn bump_workspace_revision() -> u64 {
+    CLOUD_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.revision = q.revision.wrapping_add(1);
+        q.revision
+    })
+}
+
+pub fn set_active_cloud_uid(uid: Option<String>) {
+    CLOUD_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.active_uid != uid {
+            q.active_uid = uid;
+            q.pending = None;
+            q.revision = q.revision.wrapping_add(1);
+        }
+    });
+}
+
+fn record_uploaded_sigs(uid: &str, state: &LatexWorkspaceState) {
+    let files = collect_all_files(&state.tree);
+    CLOUD_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        let map = q.uploaded_sigs.entry(uid.to_string()).or_default();
+        map.clear();
+        for f in files {
+            map.insert(f.id, (f.updated_at, f.content.len()));
+        }
+    });
+}
+
+#[derive(Debug, Clone)]
+pub enum CloudLoadResult {
+    Found {
+        workspace: LatexWorkspaceState,
+        tombstones: HashMap<String, u64>,
+        updated_ms: u64,
+    },
+    NotFound,
+    Error(String),
 }
 
 fn gzip_compress_str(text: &str) -> Vec<u8> {
@@ -663,9 +765,24 @@ pub async fn fetch_cloud_manifest_meta(uid: &str) -> Option<(u64, usize, usize)>
     Some((updated, row.manifest.file_count, row.manifest.project_count))
 }
 
-pub async fn load_cloud_workspace(
-    uid: &str,
-) -> Option<(LatexWorkspaceState, HashMap<String, u64>)> {
+async fn delete_storage_objects(uid: &str, deleted_ids: &HashSet<String>) {
+    if deleted_ids.is_empty() {
+        return;
+    }
+    let prefixes: Vec<String> = deleted_ids
+        .iter()
+        .filter(|id| !id.starts_with("proj_") && !id.starts_with("dir_"))
+        .map(|id| format!("workspaces/{uid}/{id}"))
+        .collect();
+    if prefixes.is_empty() {
+        return;
+    }
+    let body = serde_json::json!({ "prefixes": prefixes }).to_string();
+    let path = format!("/storage/v1/object/{BUCKET}");
+    let _ = supabase_json_request("DELETE", &path, Some(body), &[]).await;
+}
+
+pub async fn load_cloud_workspace_strict(uid: &str) -> CloudLoadResult {
     match fetch_manifest_row(uid).await {
         Ok(Some(row)) if row.manifest.schema_version == 2 => {
             let mut file_ids = Vec::new();
@@ -681,48 +798,192 @@ pub async fn load_cloud_workspace(
                     }
                 }
             }
+            let cached_files: HashMap<String, String> = read_cloud_cache(uid)
+                .map(|ws| {
+                    collect_all_files(&ws.tree)
+                        .into_iter()
+                        .map(|f| (f.id, f.content))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let mut contents = HashMap::new();
             for fid in file_ids {
                 if let Some(c) = download_storage_file(uid, &fid).await {
                     contents.insert(fid, c);
+                } else if let Some(cached) = cached_files.get(&fid) {
+                    contents.insert(fid, cached.clone());
                 }
             }
             let tree = rebuild_tree_from_manifest(&row.manifest.tree, &contents);
+            let active_file_id = row
+                .manifest
+                .active_file_id
+                .filter(|id| find_file_location(&tree, id).is_some())
+                .or_else(|| first_file_id(&tree));
             let ws = LatexWorkspaceState {
                 tree,
-                active_file_id: row.manifest.active_file_id,
+                active_file_id,
             };
-            Some((ws, row.manifest.tombstones))
+            record_uploaded_sigs(uid, &ws);
+            write_cloud_cache(uid, &ws);
+            write_cloud_tombstones(uid, &row.manifest.tombstones);
+            let updated_ms = row.updated_ms.max(row.manifest.updated_at);
+            CloudLoadResult::Found {
+                workspace: ws,
+                tombstones: row.manifest.tombstones,
+                updated_ms,
+            }
         }
-        _ => read_local_backup(uid).map(|ws| (ws, HashMap::new())),
+        Ok(_) => CloudLoadResult::NotFound,
+        Err(err) => CloudLoadResult::Error(err),
+    }
+}
+
+pub async fn load_cloud_workspace(
+    uid: &str,
+) -> Option<(LatexWorkspaceState, HashMap<String, u64>)> {
+    match load_cloud_workspace_strict(uid).await {
+        CloudLoadResult::Found {
+            workspace,
+            tombstones,
+            ..
+        } => Some((workspace, tombstones)),
+        CloudLoadResult::NotFound => None,
+        CloudLoadResult::Error(_) => {
+            read_cloud_cache(uid).map(|ws| (ws, read_cloud_tombstones(uid)))
+        }
     }
 }
 
 pub async fn provision_cloud_workspace(
     uid: &str,
     email: Option<&str>,
-    local_state: Option<&LatexWorkspaceState>,
+    seed_state: Option<&LatexWorkspaceState>,
 ) -> Result<(), String> {
     if let Some(existing) = fetch_manifest_row(uid).await? {
         if existing.manifest.schema_version == 2 {
             return Ok(());
         }
     }
-    let fallback_ws;
-    let seed = match read_local_backup(uid) {
-        Some(b) if !b.tree.is_empty() => {
-            fallback_ws = b;
-            &fallback_ws
-        }
-        _ => match local_state {
-            Some(s) => s,
-            None => {
-                fallback_ws = load_local_workspace();
-                &fallback_ws
-            }
-        },
+    let empty_ws = LatexWorkspaceState {
+        tree: Vec::new(),
+        active_file_id: None,
     };
+    let seed = seed_state.unwrap_or(&empty_ws);
     save_cloud_workspace(uid, seed, email, &HashSet::new()).await
+}
+
+pub fn enqueue_cloud_save<F>(
+    uid: String,
+    email: Option<String>,
+    state: LatexWorkspaceState,
+    newly_deleted_ids: HashSet<String>,
+    on_status: F,
+) where
+    F: Fn(&'static str) + 'static,
+{
+    let now = now_ms();
+    write_cloud_cache(&uid, &state);
+    if !newly_deleted_ids.is_empty() {
+        let mut cached_ts = read_cloud_tombstones(&uid);
+        for del_id in &newly_deleted_ids {
+            cached_ts.insert(del_id.clone(), now);
+        }
+        let pruned = prune_tombstones(&cached_ts, now);
+        write_cloud_tombstones(&uid, &pruned);
+    }
+
+    on_status("syncing");
+
+    let should_spawn = CLOUD_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.active_uid = Some(uid.clone());
+        q.revision = q.revision.wrapping_add(1);
+        match q.pending.as_mut() {
+            Some(existing) if existing.uid == uid => {
+                existing.email = email;
+                existing.state = state;
+                existing.deleted_ids.extend(newly_deleted_ids);
+                existing.on_status = Some(Box::new(on_status));
+            }
+            _ => {
+                q.pending = Some(PendingCloudSave {
+                    uid,
+                    email,
+                    state,
+                    deleted_ids: newly_deleted_ids,
+                    on_status: Some(Box::new(on_status)),
+                });
+            }
+        }
+        if q.in_flight {
+            false
+        } else {
+            q.in_flight = true;
+            true
+        }
+    });
+
+    if !should_spawn {
+        return;
+    }
+
+    wasm_bindgen_futures::spawn_local(async move {
+        loop {
+            let next_job = CLOUD_QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                match q.pending.take() {
+                    Some(job) => {
+                        if q.active_uid.as_deref() == Some(job.uid.as_str()) {
+                            Some(job)
+                        } else {
+                            q.in_flight = false;
+                            None
+                        }
+                    }
+                    None => {
+                        q.in_flight = false;
+                        None
+                    }
+                }
+            });
+
+            let Some(job) = next_job else {
+                break;
+            };
+
+            let result = save_cloud_workspace(
+                &job.uid,
+                &job.state,
+                job.email.as_deref(),
+                &job.deleted_ids,
+            )
+            .await;
+
+            let (still_active, has_more) = CLOUD_QUEUE.with(|q| {
+                let q = q.borrow();
+                (
+                    q.active_uid.as_deref() == Some(job.uid.as_str()),
+                    q.pending.is_some(),
+                )
+            });
+
+            if !still_active {
+                CLOUD_QUEUE.with(|q| {
+                    let mut q = q.borrow_mut();
+                    q.in_flight = false;
+                });
+                break;
+            }
+
+            if !has_more {
+                if let Some(cb) = job.on_status {
+                    cb(if result.is_ok() { "synced" } else { "error" });
+                }
+            }
+        }
+    });
 }
 
 pub async fn save_cloud_workspace(
@@ -732,9 +993,7 @@ pub async fn save_cloud_workspace(
     newly_deleted_ids: &HashSet<String>,
 ) -> Result<(), String> {
     let now = now_ms();
-    if let Ok(backup_json) = serde_json::to_string(state) {
-        let _ = storage_set(&local_backup_key(uid), &backup_json);
-    }
+    write_cloud_cache(uid, state);
 
     let files = collect_all_files(&state.tree);
     let total_chars: usize = files.iter().map(|f| f.content.len()).sum();
@@ -751,18 +1010,51 @@ pub async fn save_cloud_workspace(
         .flatten()
         .map(|r| r.manifest.tombstones)
         .unwrap_or_default();
+    for (id, ts) in read_cloud_tombstones(uid) {
+        tombstones
+            .entry(id)
+            .and_modify(|existing| {
+                if ts > *existing {
+                    *existing = ts;
+                }
+            })
+            .or_insert(ts);
+    }
     for del_id in newly_deleted_ids {
         tombstones.insert(del_id.clone(), now);
     }
+    let pruned_tombstones = prune_tombstones(&tombstones, now);
+    write_cloud_tombstones(uid, &pruned_tombstones);
+
+    let prev_sigs: HashMap<String, (u64, usize)> = CLOUD_QUEUE.with(|q| {
+        q.borrow()
+            .uploaded_sigs
+            .get(uid)
+            .cloned()
+            .unwrap_or_default()
+    });
 
     let mut oversized = Vec::new();
+    let mut next_sigs: HashMap<String, (u64, usize)> = HashMap::new();
     for f in &files {
         if f.content.len() > MAX_FILE_CHARS {
             oversized.push(f.name.clone());
             continue;
         }
-        upload_storage_file(uid, &f.id, &f.content).await?;
+        let sig = (f.updated_at, f.content.len());
+        if prev_sigs.get(&f.id) != Some(&sig) {
+            upload_storage_file(uid, &f.id, &f.content).await?;
+        }
+        next_sigs.insert(f.id.clone(), sig);
     }
+
+    CLOUD_QUEUE.with(|q| {
+        q.borrow_mut()
+            .uploaded_sigs
+            .insert(uid.to_string(), next_sigs);
+    });
+
+    delete_storage_objects(uid, newly_deleted_ids).await;
 
     let (project_count, file_count) = count_tree_stats(&state.tree);
     let manifest = CloudManifestDoc {
@@ -771,7 +1063,7 @@ pub async fn save_cloud_workspace(
         schema_version: 2,
         tree: strip_file_contents(&state.tree),
         active_file_id: state.active_file_id.clone(),
-        tombstones: prune_tombstones(&tombstones, now),
+        tombstones: pruned_tombstones.clone(),
         project_count,
         file_count,
         updated_at: now,
@@ -793,7 +1085,7 @@ pub async fn save_cloud_workspace(
         return Err(extract_supabase_err(&text));
     }
 
-    broadcast_workspace_change(uid, state, now);
+    broadcast_workspace_change(uid, state, &pruned_tombstones, now);
 
     if !oversized.is_empty() {
         return Err(format!(
@@ -806,6 +1098,10 @@ pub async fn save_cloud_workspace(
 
 pub async fn delete_cloud_workspace(uid: &str) -> Result<(), String> {
     storage_remove(&local_backup_key(uid));
+    storage_remove(&cloud_tombstones_key(uid));
+    CLOUD_QUEUE.with(|q| {
+        q.borrow_mut().uploaded_sigs.remove(uid);
+    });
     let query = format!("/rest/v1/workspace_manifests?owner_id=eq.{uid}");
     let _ = supabase_json_request("DELETE", &query, None, &[]).await;
     let legacy_q = format!("/rest/v1/workspace_files?owner_id=eq.{uid}");
@@ -823,18 +1119,29 @@ struct BroadcastPayload {
     #[serde(rename = "type")]
     msg_type: String,
     user_id: String,
+    #[serde(default)]
+    tab_id: String,
     state: LatexWorkspaceState,
+    #[serde(default)]
+    tombstones: HashMap<String, u64>,
     updated_ms: u64,
 }
 
-pub fn broadcast_workspace_change(uid: &str, state: &LatexWorkspaceState, updated_ms: u64) {
+pub fn broadcast_workspace_change(
+    uid: &str,
+    state: &LatexWorkspaceState,
+    tombstones: &HashMap<String, u64>,
+    updated_ms: u64,
+) {
     let Ok(channel) = web_sys::BroadcastChannel::new(BROADCAST_NAME) else {
         return;
     };
     let payload = BroadcastPayload {
         msg_type: "WORKSPACE_UPDATE".to_string(),
         user_id: uid.to_string(),
+        tab_id: current_tab_id(),
         state: state.clone(),
+        tombstones: tombstones.clone(),
         updated_ms,
     };
     if let Ok(json) = serde_json::to_string(&payload) {
@@ -845,16 +1152,19 @@ pub fn broadcast_workspace_change(uid: &str, state: &LatexWorkspaceState, update
 
 pub fn install_broadcast_listener<F>(mut on_remote: F)
 where
-    F: FnMut(String, LatexWorkspaceState, u64) + 'static,
+    F: FnMut(String, LatexWorkspaceState, HashMap<String, u64>, u64) + 'static,
 {
     let Ok(channel) = web_sys::BroadcastChannel::new(BROADCAST_NAME) else {
         return;
     };
+    let my_tab_id = current_tab_id();
     let cb = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
         if let Some(raw) = ev.data().as_string() {
             if let Ok(msg) = serde_json::from_str::<BroadcastPayload>(&raw) {
-                if msg.msg_type == "WORKSPACE_UPDATE" {
-                    on_remote(msg.user_id, msg.state, msg.updated_ms);
+                if msg.msg_type == "WORKSPACE_UPDATE"
+                    && (msg.tab_id.is_empty() || msg.tab_id != my_tab_id)
+                {
+                    on_remote(msg.user_id, msg.state, msg.tombstones, msg.updated_ms);
                 }
             }
         }
