@@ -841,14 +841,19 @@ pub async fn automatically_repair_latex(
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("The assistant could not safely fix this error.");
-            if repairs == 0 {
+            if repairs == 0 && rep_status != 401 {
                 return (rep_status, rep_json);
             }
-            let plural = if repairs == 1 { "" } else { "s" };
+            let message = if repairs == 0 {
+                err_m.to_string()
+            } else {
+                let plural = if repairs == 1 { "" } else { "s" };
+                format!("{repairs} repair round{plural} applied automatically, but compilation still fails. {err_m}")
+            };
             return make_response(
                 &source,
                 false,
-                format!("{repairs} repair round{plural} applied automatically, but compilation still fails. {err_m}"),
+                message,
                 log,
                 repairs,
                 model_offset,

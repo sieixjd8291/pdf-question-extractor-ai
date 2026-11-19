@@ -43,7 +43,7 @@ use wasm_bindgen_futures::JsFuture;
 
 const SPLIT_KEY: &str = "pdf-studio-latex-split";
 const SIDE_W_KEY: &str = "pdf-studio-latex-side-w";
-const CLIENT_COMPILE_TIMEOUT_MS: i32 = 48_000;
+const CLIENT_COMPILE_TIMEOUT_MS: i32 = 95_000;
 
 fn compute_compile_signature(file_id: &str, tex: &str, context_files: &[LatexContextFile]) -> String {
     use std::collections::hash_map::DefaultHasher;
@@ -568,34 +568,38 @@ fn LaTeXRepairAssistant(
     let abort_ctrl = StoredValue::new_local(Option::<web_sys::AbortController>::None);
 
     let can_analyze = Signal::derive(move || {
-        !repairing.get()
-            && !compiling.get()
+        !repairing.try_get().unwrap_or(false)
+            && !compiling.try_get().unwrap_or(false)
             && diagnostic
-                .get()
+                .try_get()
+                .flatten()
                 .map(|d| d.repairable && is_displayable_compiler_log(&d.log))
                 .unwrap_or(false)
     });
 
     let stop_repair = move || {
-        abort_ctrl.update_value(|slot| {
+        let _ = abort_ctrl.try_update_value(|slot| {
             if let Some(ctrl) = slot.take() {
                 ctrl.abort();
             }
         });
-        repairing.set(false);
-        status_msg.set("Automatic repair stopped. Your source is unchanged.".to_string());
+        let _ = repairing.try_set(false);
+        let _ = status_msg.try_set("Automatic repair stopped. Your source is unchanged.".to_string());
     };
 
     // Clear stale assistant status/error messages once compilation succeeds
     Effect::new(move |_| {
-        if diagnostic.get().is_none() && !repairing.get_untracked() {
-            error_msg.set(String::new());
+        if diagnostic.try_get().flatten().is_none() && !repairing.try_get_untracked().unwrap_or(false) {
+            let _ = error_msg.try_set(String::new());
         }
     });
 
     // Abort in-flight automatic repair if auto_repair setting is turned off
     Effect::new(move |_| {
-        if !auto_repair.get() && automatic_session.get_untracked() && repairing.get_untracked() {
+        if !auto_repair.try_get().unwrap_or(false)
+            && automatic_session.try_get_untracked().unwrap_or(false)
+            && repairing.try_get_untracked().unwrap_or(false)
+        {
             stop_repair();
         }
     });
@@ -610,23 +614,25 @@ fn LaTeXRepairAssistant(
     });
 
     let start_repair = move |automatic: bool| {
-        let Some(diag) = diagnostic.get_untracked() else {
+        let Some(diag) = diagnostic.try_get_untracked().flatten() else {
             return;
         };
-        if !can_analyze.get_untracked() {
+        if !can_analyze.try_get_untracked().unwrap_or(false) {
             return;
         }
         let Ok(ctrl) = web_sys::AbortController::new() else {
             return;
         };
         let signal = ctrl.signal();
-        abort_ctrl.set_value(Some(ctrl));
-        automatic_session.set(automatic);
+        let _ = abort_ctrl.try_set_value(Some(ctrl));
+        let _ = automatic_session.try_set(automatic);
 
-        let mut expected_source = source.get_untracked();
+        let Some(mut expected_source) = source.try_get_untracked() else {
+            return;
+        };
         let mut curr_source = expected_source.clone();
-        let fname = file_name.get_untracked();
-        let ctx_files = context_files.get_untracked();
+        let fname = file_name.try_get_untracked().unwrap_or_else(|| "main.tex".to_string());
+        let ctx_files = context_files.try_get_untracked().unwrap_or_default();
         let mut curr_msg: String = {
             let trimmed = diag.message.trim();
             if trimmed.is_empty() {
@@ -641,10 +647,10 @@ fn LaTeXRepairAssistant(
             chars[skip..].iter().collect()
         };
 
-        repairing.set(true);
-        repair_rounds.set(0);
-        error_msg.set(String::new());
-        status_msg.set(String::new());
+        let _ = repairing.try_set(true);
+        let _ = repair_rounds.try_set(0);
+        let _ = error_msg.try_set(String::new());
+        let _ = status_msg.try_set(String::new());
 
         wasm_bindgen_futures::spawn_local(async move {
             let mut remaining = LATEX_MAX_AUTO_REPAIRS;
@@ -657,12 +663,21 @@ fn LaTeXRepairAssistant(
                 if signal.aborted() {
                     break;
                 }
-                if source.get_untracked() != expected_source {
-                    error_msg.set("Your project changed during repair. Compile the latest source and try again.".to_string());
+                let Some(live_source) = source.try_get_untracked() else {
+                    break;
+                };
+                if live_source != expected_source {
+                    let _ = error_msg.try_set(
+                        "Your project changed during repair. Compile the latest source and try again."
+                            .to_string(),
+                    );
                     break;
                 }
                 if !is_online() {
-                    error_msg.set("You're offline. AI repair needs an internet connection — try again once you reconnect.".to_string());
+                    let _ = error_msg.try_set(
+                        "You're offline. AI repair needs an internet connection — try again once you reconnect."
+                            .to_string(),
+                    );
                     break;
                 }
                 http_rounds += 1;
@@ -676,11 +691,11 @@ fn LaTeXRepairAssistant(
                     model_offset: Some(model_offset),
                 };
                 if let Err(v_err) = req.validate() {
-                    error_msg.set(v_err.to_string());
+                    let _ = error_msg.try_set(v_err.to_string());
                     break;
                 }
                 let Ok(payload) = serde_json::to_string(&req) else {
-                    error_msg.set("Could not serialize repair payload.".to_string());
+                    let _ = error_msg.try_set("Could not serialize repair payload.".to_string());
                     break;
                 };
                 match post_json_api_with_signal("/api/latex-repair", &payload, Some(&signal)).await {
@@ -692,7 +707,7 @@ fn LaTeXRepairAssistant(
                                 }
                                 let made_progress = res.repairs > 0 || res.source != curr_source;
                                 total_applied += res.repairs;
-                                repair_rounds.set(total_applied);
+                                let _ = repair_rounds.try_set(total_applied);
                                 curr_source = res.source.clone();
 
                                 let should_stop = res.success
@@ -707,9 +722,9 @@ fn LaTeXRepairAssistant(
                                 if should_stop {
                                     res.repairs = total_applied;
                                     if res.success {
-                                        status_msg.set(res.message.clone());
+                                        let _ = status_msg.try_set(res.message.clone());
                                     } else {
-                                        error_msg.set(res.message.clone());
+                                        let _ = error_msg.try_set(res.message.clone());
                                     }
                                     on_apply_repair.run(res);
                                     break;
@@ -731,35 +746,39 @@ fn LaTeXRepairAssistant(
                                 }
                             }
                             Err(_) => {
-                                error_msg.set("Unexpected response from /api/latex-repair.".to_string());
+                                let _ = error_msg.try_set(
+                                    "Unexpected response from /api/latex-repair.".to_string(),
+                                );
                                 break;
                             }
                         }
                     }
                     Err(err) => {
                         if err == "__ABORTED__" || signal.aborted() {
-                            status_msg.set("Automatic repair stopped. Your source is unchanged.".to_string());
+                            let _ = status_msg.try_set(
+                                "Automatic repair stopped. Your source is unchanged.".to_string(),
+                            );
                         } else {
-                            error_msg.set(err);
+                            let _ = error_msg.try_set(err);
                         }
                         break;
                     }
                 }
             }
-            abort_ctrl.set_value(None);
-            repairing.set(false);
+            let _ = abort_ctrl.try_set_value(None);
+            let _ = repairing.try_set(false);
         });
     };
 
     // Auto-trigger repair when `auto_run_id` advances and `auto_repair` is enabled
     Effect::new(move |_| {
-        let run_id = auto_run_id.get();
+        let run_id = auto_run_id.try_get().unwrap_or(0);
         if run_id > 0
-            && run_id != consumed_run_id.get_untracked()
-            && auto_repair.get()
-            && can_analyze.get()
+            && run_id != consumed_run_id.try_get_untracked().unwrap_or(0)
+            && auto_repair.try_get().unwrap_or(false)
+            && can_analyze.try_get().unwrap_or(false)
         {
-            consumed_run_id.set(run_id);
+            let _ = consumed_run_id.try_set(run_id);
             start_repair(true);
         }
     });
@@ -783,11 +802,11 @@ fn LaTeXRepairAssistant(
             <div class="latex-repair-body">
                 <p id="latex-assistant-description">
                     {move || {
-                        let diag = diagnostic.get();
+                        let diag = diagnostic.try_get().flatten();
                         let timed_out = diag.as_ref().map(|d| is_compiler_timeout(&d.log)).unwrap_or(false);
-                        if repairing.get() {
+                        if repairing.try_get().unwrap_or(false) {
                             "The assistant is fixing errors and recompiling in the background."
-                        } else if compiling.get() {
+                        } else if compiling.try_get().unwrap_or(false) {
                             "Waiting for compiler output…"
                         } else if timed_out {
                             "The compiler timed out before producing a TeX error log. Retry Compile first."
@@ -804,13 +823,13 @@ fn LaTeXRepairAssistant(
                         }
                     }}
                 </p>
-                <div aria-live="polite" aria-busy=move || repairing.get().to_string()>
-                    {move || repairing.get().then(|| view! {
+                <div aria-live="polite" aria-busy=move || repairing.try_get().unwrap_or(false).to_string()>
+                    {move || repairing.try_get().unwrap_or(false).then(|| view! {
                         <p class="latex-repair-progress">
                             <Icon kind=IconKind::RefreshCcw size=14 class="spinner" />
                             " "
                             {move || {
-                                let n = repair_rounds.get();
+                                let n = repair_rounds.try_get().unwrap_or(0);
                                 if n > 0 {
                                     format!("{n} repair rounds applied. Checking remaining errors…")
                                 } else {
@@ -820,7 +839,7 @@ fn LaTeXRepairAssistant(
                         </p>
                     })}
                     {move || {
-                        let e = error_msg.get();
+                        let e = error_msg.try_get().unwrap_or_default();
                         (!e.is_empty()).then(|| view! {
                             <div role="status">
                                 <p>"Automatic repair paused. Your source is preserved."</p>
@@ -829,12 +848,12 @@ fn LaTeXRepairAssistant(
                         })
                     }}
                     {move || {
-                        let s = status_msg.get();
+                        let s = status_msg.try_get().unwrap_or_default();
                         (!s.is_empty()).then(|| view! { <p>{s}</p> })
                     }}
                 </div>
                 <footer class="latex-repair-actions">
-                    {move || if repairing.get() {
+                    {move || if repairing.try_get().unwrap_or(false) {
                         view! {
                             <button
                                 type="button"
@@ -850,7 +869,7 @@ fn LaTeXRepairAssistant(
                             <button
                                 type="button"
                                 class="btn primary btn-sm"
-                                disabled=move || !can_analyze.get()
+                                disabled=move || !can_analyze.try_get().unwrap_or(false)
                                 on:click=move |_| start_repair(false)
                             >
                                 <Icon kind=IconKind::Sparkles size=14 />
@@ -2857,11 +2876,11 @@ pub fn LaTeXStudio(
                                                     <button
                                                         type="button"
                                                         class="btn secondary btn-sm"
-                                                        disabled=move || compiling.get()
+                                                        disabled=move || compiling.try_get().unwrap_or(false)
                                                         on:click=move |_| run_compile()
                                                     >
                                                         <Icon kind=IconKind::RefreshCcw size=13 />
-                                                        {move || if compiling.get() { "Compiling…" } else { "Retry" }}
+                                                        {move || if compiling.try_get().unwrap_or(false) { "Compiling…" } else { "Retry" }}
                                                     </button>
                                                     <button
                                                         type="button"
@@ -2932,15 +2951,15 @@ pub fn LaTeXStudio(
                                                         "Repair status"
                                                     </button>
                                                 })}
-                                                {move || (!repairing.get() && !show_repair_ui).then(|| view! {
+                                                {move || (!repairing.try_get().unwrap_or(false) && !show_repair_ui).then(|| view! {
                                                     <button
                                                         type="button"
                                                         class="btn secondary btn-sm"
-                                                        disabled=move || compiling.get()
+                                                        disabled=move || compiling.try_get().unwrap_or(false)
                                                         on:click=move |_| run_compile()
                                                     >
                                                         <Icon kind=IconKind::RefreshCcw size=13 />
-                                                        {move || if compiling.get() { "Compiling…" } else { "Retry compile" }}
+                                                        {move || if compiling.try_get().unwrap_or(false) { "Compiling…" } else { "Retry compile" }}
                                                     </button>
                                                 })}
                                                 {has_log.then(|| view! {
