@@ -1437,7 +1437,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .latex-doc > span:last-child { max-width: 96px; }
   /* Keep the source line count visible while hiding other pane metadata.
      Hide the account name so the avatar still fits in the compile row. */
-  .latex-pane:not(.latex-editor-pane) .latex-pane-meta { display: none; }
+  .latex-pane-meta { display: none; }
   .account-chip-name { display: none; }
   .btn { min-height: 42px; }
   .btn-sm { min-height: 36px; }
@@ -1819,7 +1819,8 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .latex-toolbar .chip-btn { height: 32px; }
 .latex-toolbar select { min-height: 32px; padding: 0 8px; max-width: 220px; }
 .latex-icon-btn { width: 32px; min-width: 32px; padding: 0; }
-.latex-pane-meta { font-weight: 500; font-size: 12px; white-space: nowrap; line-height: 32px; }
+.latex-pane-meta,
+.latex-source-meta { font-weight: 500; font-size: 12px; white-space: nowrap; line-height: 32px; }
 
 .latex-editor-wrap {
   flex: 1;

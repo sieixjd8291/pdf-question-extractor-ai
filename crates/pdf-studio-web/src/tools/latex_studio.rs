@@ -2689,10 +2689,15 @@ pub fn LaTeXStudio(
                 <section class="latex-pane latex-editor-pane" aria-label="LaTeX source editor">
                     <div class="latex-pane-head">
                         <span>"Source"</span>
-                        <span class="latex-pane-meta">
-                            {move || match active_location.get() {
-                                Some((_, f)) => {
-                                    let lines = f.content.split('\n').count();
+                        <span class="latex-source-meta">
+                            {move || if active_location.get().is_some() {
+                                let lines = active_source_sig.get().split('\n').count();
+                                format!("{lines} lines")
+                            } else {
+                                "no file open".to_string()
+                            }}
+                            <span class="latex-pane-meta">
+                                {move || active_location.get().is_some().then(|| {
                                     let sync_lbl = if auth.user.get().is_some() {
                                         match cloud_status.get() {
                                             "synced" => "synced with cloud",
@@ -2702,10 +2707,9 @@ pub fn LaTeXStudio(
                                     } else {
                                         "saved locally"
                                     };
-                                    format!("{lines} lines · {sync_lbl}")
-                                }
-                                None => "no file open".to_string(),
-                            }}
+                                    format!(" · {sync_lbl}")
+                                })}
+                            </span>
                         </span>
                     </div>
 
