@@ -1,4 +1,4 @@
-use pdf_studio_core::latex_repair::{has_fatal_tex_error, is_compiler_timeout, LatexContextFile};
+use pdf_studio_core::latex_repair::{has_fatal_tex_error, has_no_tex_pages, is_compiler_timeout, LatexContextFile};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -269,6 +269,17 @@ fn failure(status: u16, code: &str, message: impl Into<String>, log: &str) -> Co
     }
 }
 
+fn no_pages() -> CompileOutcome {
+    CompileOutcome { status_code: 204, json: None, pdf: None, engine: None, via: None }
+}
+
+fn is_empty_article_template(tex: &str) -> bool {
+    static TEMPLATE: OnceLock<Regex> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        Regex::new(r"\A[ \t\r\n]*\\documentclass\{article\}[ \t\r\n]*\\begin\{document\}[ \t\r\n]*\\end\{document\}[ \t\r\n]*\z").unwrap()
+    }).is_match(tex)
+}
+
 fn timeout_failure() -> CompileOutcome {
     failure(504, "COMPILATION_TIMEOUT", "The compiler did not finish within the time limit. Your source was not changed.", "COMPILATION_TIMEOUT")
 }
@@ -290,11 +301,15 @@ fn classify_response(status: u16, bytes: Vec<u8>, compiler: &str, service: &str)
     if (200..300).contains(&status) && bytes.starts_with(b"%PDF-") {
         return CompileOutcome { status_code: 200, json: None, pdf: Some(bytes), engine: Some(compiler.into()), via: Some("remote") };
     }
+    if status == 204 { return no_pages(); }
     if status == 504 { return timeout_failure(); }
     let log = compiler_log(&String::from_utf8_lossy(&bytes));
     if !matches!(status, 401 | 403 | 429 | 502 | 503) && looks_like_tex_log(&log) {
         if needs_unicode_engine(&log) || is_remote_env_or_package_error(&log) {
             return failure(424, "COMPILER_DEPENDENCY", format!("{service} could not satisfy a compiler, package, font, or input-file requirement. See the compiler log."), &log);
+        }
+        if has_no_tex_pages(&log) {
+            return no_pages();
         }
         if has_fatal_tex_error(&log) {
             return failure(422, "SYNTAX_ERROR", "LaTeX compilation failed. See the compiler log.", &log);
@@ -389,7 +404,7 @@ pub fn compile_remote<'a>(
                 if provider == Provider::YtoTech {
                     if result.status_code >= 500 { mark_ytotech_unhealthy(); } else { clear_ytotech_cooldown(); }
                 }
-                if dedicated.is_some() || matches!(result.status_code, 200 | 422) { return result; }
+                if dedicated.is_some() || matches!(result.status_code, 200 | 204 | 422) { return result; }
                 if let Some(first) = previous.take() {
                     // A concrete project/engine limitation is more useful than a gateway error.
                     if first.status_code == 424 && result.status_code != 424 { return first; }
@@ -432,15 +447,6 @@ async fn compile_json_endpoint(tex: &str, files: &[LatexContextFile], compiler: 
 }
 
 async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> CompileOutcome {
-    if tex.trim().is_empty() {
-        return CompileOutcome {
-            status_code: 400,
-            json: Some(json!({ "error": "Request body must include a non-empty `tex` string." })),
-            pdf: None,
-            engine: None,
-            via: None,
-        };
-    }
     if tex.len() > MAX_TEX_BYTES {
         return CompileOutcome {
             status_code: 413,
@@ -453,6 +459,9 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
 
     if !valid_context_paths(files) {
         return failure(400, "INVALID_FILES", "Project files must have distinct relative paths within the project.", "");
+    }
+    if tex.trim().is_empty() || is_empty_article_template(tex) {
+        return no_pages();
     }
     let preferred = detect_preferred_compiler(tex);
     if std::env::var_os("LATEX_COMPILER_URL").is_some() || main_filename(files) != "main.tex" {
@@ -507,6 +516,10 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
                         };
                     }
                 }
+            }
+
+            if finished && has_no_tex_pages(&output) {
+                return no_pages();
             }
 
             if has_definitive_local_syntax_error(&output) {
@@ -598,7 +611,7 @@ pub async fn compile_latex(tex: Option<&str>, files: &[LatexContextFile]) -> Com
 
     let result = tokio::time::timeout(Duration::from_secs(90), compile_latex_uncached(tex_str, files))
         .await.unwrap_or_else(|_| timeout_failure());
-    if result.status_code == 200 && result.pdf.is_some() {
+    if result.status_code == 204 || (result.status_code == 200 && result.pdf.is_some()) {
         if let Ok(mut guard) = success_cache.lock() {
             if guard.len() >= SUCCESS_CACHE_MAX {
                 if let Some(first_k) = guard.keys().next().cloned() {
@@ -662,6 +675,17 @@ mod compiler_regressions {
         assert!(valid_context_paths(&[file("chapters/intro.tex")]));
         assert!(!valid_context_paths(&[file("../outside.tex")]));
         assert!(!valid_context_paths(&[file("same.tex"), file("same.tex")]));
+    }
+
+    #[test]
+    fn empty_article_and_no_page_logs_are_not_syntax_errors() {
+        assert!(is_empty_article_template("\\documentclass{article}\n\\begin{document}\n\n\\end{document}\n"));
+        assert!(!is_empty_article_template("\\documentclass{article}\n\\begin{document}Hi\\end{document}"));
+        assert!(!is_empty_article_template("\\documentclass{article}\n\\begin{document}"));
+
+        let check = |body: &[u8]| classify_response(422, body.to_vec(), "pdflatex", "test");
+        assert_eq!(check(br#"{"log_files":{"main.log":"This is pdfTeX\nNo pages of output.\nTranscript written on main.log."}}"#).status_code, 204);
+        assert_eq!(check(b"! Undefined control sequence.\nNo pages of output.").status_code, 422);
     }
 
     #[test]
