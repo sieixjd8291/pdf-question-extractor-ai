@@ -273,11 +273,35 @@ fn no_pages() -> CompileOutcome {
     CompileOutcome { status_code: 204, json: None, pdf: None, engine: None, via: None }
 }
 
-fn is_empty_article_template(tex: &str) -> bool {
-    static TEMPLATE: OnceLock<Regex> = OnceLock::new();
-    TEMPLATE.get_or_init(|| {
-        Regex::new(r"\A[ \t\r\n]*\\documentclass\{article\}[ \t\r\n]*\\begin\{document\}[ \t\r\n]*\\end\{document\}[ \t\r\n]*\z").unwrap()
-    }).is_match(tex)
+fn compiled_without_pages(engine: &str, via: &'static str) -> CompileOutcome {
+    use std::fmt::Write as _;
+
+    // TeX succeeded without shipping a page; give the viewer a valid blank PDF.
+    let mut pdf = String::from("%PDF-1.4\n");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>",
+    ];
+    let mut offsets = [0; 3];
+    for (index, object) in objects.iter().enumerate() {
+        offsets[index] = pdf.len();
+        writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
+    }
+    let xref = pdf.len();
+    pdf.push_str("xref\n0 4\n0000000000 65535 f\r\n");
+    for offset in offsets {
+        write!(pdf, "{offset:010} 00000 n\r\n").unwrap();
+    }
+    writeln!(pdf, "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF").unwrap();
+
+    CompileOutcome {
+        status_code: 200,
+        json: None,
+        pdf: Some(pdf.into_bytes()),
+        engine: Some(engine.to_string()),
+        via: Some(via),
+    }
 }
 
 fn timeout_failure() -> CompileOutcome {
@@ -301,7 +325,7 @@ fn classify_response(status: u16, bytes: Vec<u8>, compiler: &str, service: &str)
     if (200..300).contains(&status) && bytes.starts_with(b"%PDF-") {
         return CompileOutcome { status_code: 200, json: None, pdf: Some(bytes), engine: Some(compiler.into()), via: Some("remote") };
     }
-    if status == 204 { return no_pages(); }
+    if status == 204 { return compiled_without_pages(compiler, "remote"); }
     if status == 504 { return timeout_failure(); }
     let log = compiler_log(&String::from_utf8_lossy(&bytes));
     if !matches!(status, 401 | 403 | 429 | 502 | 503) && looks_like_tex_log(&log) {
@@ -309,7 +333,7 @@ fn classify_response(status: u16, bytes: Vec<u8>, compiler: &str, service: &str)
             return failure(424, "COMPILER_DEPENDENCY", format!("{service} could not satisfy a compiler, package, font, or input-file requirement. See the compiler log."), &log);
         }
         if has_no_tex_pages(&log) {
-            return no_pages();
+            return compiled_without_pages(compiler, "remote");
         }
         if has_fatal_tex_error(&log) {
             return failure(422, "SYNTAX_ERROR", "LaTeX compilation failed. See the compiler log.", &log);
@@ -460,7 +484,7 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
     if !valid_context_paths(files) {
         return failure(400, "INVALID_FILES", "Project files must have distinct relative paths within the project.", "");
     }
-    if tex.trim().is_empty() || is_empty_article_template(tex) {
+    if tex.trim().is_empty() {
         return no_pages();
     }
     let preferred = detect_preferred_compiler(tex);
@@ -519,7 +543,7 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
             }
 
             if finished && has_no_tex_pages(&output) {
-                return no_pages();
+                return compiled_without_pages(engine, "server");
             }
 
             if has_definitive_local_syntax_error(&output) {
@@ -678,20 +702,37 @@ mod compiler_regressions {
     }
 
     #[test]
-    fn empty_article_and_no_page_logs_are_not_syntax_errors() {
-        assert!(is_empty_article_template("\\documentclass{article}\n\\begin{document}\n\n\\end{document}\n"));
-        assert!(!is_empty_article_template("\\documentclass{article}\n\\begin{document}Hi\\end{document}"));
-        assert!(!is_empty_article_template("\\documentclass{article}\n\\begin{document}"));
-
-        let check = |body: &[u8]| classify_response(422, body.to_vec(), "pdflatex", "test");
-        assert_eq!(check(br#"{"log_files":{"main.log":"This is pdfTeX\nNo pages of output.\nTranscript written on main.log."}}"#).status_code, 204);
-        assert_eq!(check(b"! Undefined control sequence.\nNo pages of output.").status_code, 422);
+    fn successful_no_page_compiles_return_a_blank_pdf_but_fatal_errors_do_not() {
+        let check = |status, body: &[u8]| classify_response(status, body.to_vec(), "pdflatex", "test");
+        let no_pages = br#"{"log_files":{"main.log":"This is pdfTeX\nNo pages of output.\nTranscript written on main.log."}}"#;
+        for outcome in [check(422, no_pages), check(204, b""), compiled_without_pages("pdflatex", "server")] {
+            assert_eq!(outcome.status_code, 200);
+            assert_eq!(outcome.engine.as_deref(), Some("pdflatex"));
+            let pdf = String::from_utf8(outcome.pdf.unwrap()).unwrap();
+            assert!(pdf.starts_with("%PDF-"));
+            assert!(pdf.contains("/Kids [3 0 R] /Count 1"));
+            let xref: usize = pdf.split_once("startxref\n").unwrap().1.lines().next().unwrap().parse().unwrap();
+            assert_eq!(&pdf[xref..xref + 4], "xref");
+            let entries: Vec<_> = pdf[xref..].lines().skip(3).take(3).collect();
+            assert_eq!(entries.len(), 3);
+            for (index, entry) in entries.iter().enumerate() {
+                let offset: usize = entry[..10].parse().unwrap();
+                let object_header = format!("{} 0 obj\n", index + 1);
+                assert!(pdf[offset..].starts_with(object_header.as_str()));
+            }
+        }
+        let failed = check(422, b"! Undefined control sequence.\nNo pages of output.");
+        assert_eq!(failed.status_code, 422);
+        assert!(failed.pdf.is_none());
     }
 
     #[test]
     fn distinguish_pdfs_project_errors_and_outages() {
         let check = |status, body: &[u8]| classify_response(status, body.to_vec(), "pdflatex", "test");
-        assert_eq!(check(200, b"%PDF-1.7\n").status_code, 200);
+        let pdf = b"%PDF-1.7\n";
+        let success = check(200, pdf);
+        assert_eq!(success.status_code, 200);
+        assert_eq!(success.pdf.as_deref(), Some(pdf.as_slice()));
         assert_eq!(check(200, b"<html>Maintenance</html>").status_code, 503);
         assert_eq!(check(502, b"Bad Gateway").status_code, 503);
         assert_eq!(check(504, b"").status_code, 504);
