@@ -66,21 +66,21 @@ fn tail_log(text: &str, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
-pub fn detect_preferred_compiler(tex: &str) -> &'static str {
+fn declared_engine(tex: &str) -> Option<&'static str> {
     static MAGIC_RE: OnceLock<Regex> = OnceLock::new();
+    let magic = MAGIC_RE.get_or_init(|| Regex::new(r"(?im)^\s*%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*(\w+)").unwrap());
+    match magic.captures(tex)?[1].to_ascii_lowercase().as_str() {
+        "xelatex" => Some("xelatex"),
+        "lualatex" => Some("lualatex"),
+        "pdflatex" => Some("pdflatex"),
+        _ => None,
+    }
+}
+
+pub fn detect_preferred_compiler(tex: &str) -> &'static str {
     static LUA_RE: OnceLock<Regex> = OnceLock::new();
     static XE_RE: OnceLock<Regex> = OnceLock::new();
-
-    let magic = MAGIC_RE
-        .get_or_init(|| Regex::new(r"(?im)^\s*%\s*!\s*TEX\s+(?:TS-)?program\s*=\s*(\w+)").unwrap());
-    if let Some(caps) = magic.captures(tex) {
-        match caps[1].to_ascii_lowercase().as_str() {
-            "xelatex" => return "xelatex",
-            "lualatex" => return "lualatex",
-            "pdflatex" => return "pdflatex",
-            _ => {}
-        }
-    }
+    if let Some(engine) = declared_engine(tex) { return engine; }
 
     let lua = LUA_RE.get_or_init(|| {
         Regex::new(r"\\usepackage(?:\[[^\]]*\])?\{[^}]*\b(?:luacode|luatextra|luacolor)\b|\\directlua\b")
@@ -162,33 +162,32 @@ async fn run_process(cmd: &str, args: &[&str], cwd: &Path, timeout: Duration) ->
     }
 }
 
-async fn detect_engine() -> Option<&'static str> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Option<&'static str>)>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some((checked_at, cached)) = *guard {
-            if checked_at.elapsed() < Duration::from_secs(600) {
-                return cached;
-            }
-        }
+fn compatible_engine(preferred: &'static str, implicit: bool, installed: &[&'static str]) -> Option<&'static str> {
+    if installed.contains(&preferred) {
+        Some(preferred)
+    } else if preferred == "xelatex" && installed.contains(&"tectonic") {
+        Some("tectonic")
+    } else if implicit && preferred == "pdflatex" {
+        installed.first().copied()
+    } else {
+        None
     }
+}
 
-    let Ok(tmp) = tempfile::tempdir() else {
-        return None;
-    };
-    let mut found = None;
+async fn detect_engine(preferred: &'static str, implicit: bool) -> Option<&'static str> {
+    static CACHE: OnceLock<Vec<&'static str>> = OnceLock::new();
+    if let Some(installed) = CACHE.get() {
+        return compatible_engine(preferred, implicit, installed);
+    }
+    let tmp = tempfile::tempdir().ok()?;
+    let mut installed = Vec::new();
     for &engine in ENGINES {
-        let (code, _, timed_out) = run_process(engine, &["--version"], tmp.path(), VERSION_TIMEOUT).await;
-        if code == 0 && !timed_out {
-            found = Some(engine);
-            break;
+        let (code, _, _) = run_process(engine, &["--version"], tmp.path(), VERSION_TIMEOUT).await;
+        if code == 0 {
+            installed.push(engine);
         }
     }
-
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((Instant::now(), found));
-    }
-    found
+    compatible_engine(preferred, implicit, CACHE.get_or_init(|| installed))
 }
 
 fn sanitize_relative_path(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -245,7 +244,7 @@ fn build_texlive_multipart(
     push_field(&mut body, "filecontents[]", tex);
     for f in files {
         let trimmed = f.name.trim();
-        if !trimmed.is_empty() && trimmed != "main.tex" && trimmed != "document.tex" {
+        if !trimmed.is_empty() && trimmed != "document.tex" {
             push_field(&mut body, "filename[]", trimmed);
             push_field(&mut body, "filecontents[]", &f.content);
         }
@@ -259,121 +258,95 @@ fn build_texlive_multipart(
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
-fn compile_remote_texlive<'a>(
-    tex: &'a str,
-    files: &'a [LatexContextFile],
-    compiler: &'static str,
-    tried_unicode_fallback: bool,
-    tried_retry: bool,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = CompileOutcome> + Send + 'a>> {
-    Box::pin(async move {
-        let (content_type, body) = build_texlive_multipart(tex, files, compiler);
-        match remote_client()
-            .post(FALLBACK_REMOTE_COMPILER_URL)
-            .timeout(FALLBACK_REMOTE_TIMEOUT)
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .header(reqwest::header::ACCEPT, "application/pdf, text/plain, */*")
-            .body(body)
-            .send()
-            .await
-        {
-            Ok(res) => {
-                let status = res.status();
-                let bytes = res.bytes().await.unwrap_or_default().to_vec();
-                if status.is_success() && bytes.starts_with(b"%PDF-") {
-                    return CompileOutcome {
-                        status_code: 200,
-                        json: None,
-                        pdf: Some(bytes),
-                        engine: Some(compiler.to_string()),
-                        via: Some("remote"),
-                    };
-                }
+fn failure(status: u16, code: &str, message: impl Into<String>, log: &str) -> CompileOutcome {
+    let message: String = message.into();
+    CompileOutcome {
+        status_code: status,
+        json: Some(json!({"error": message, "code": code, "log": tail_log(log, 100), "retryable": status >= 500})),
+        pdf: None,
+        engine: None,
+        via: None,
+    }
+}
 
-                let log = String::from_utf8_lossy(&bytes).into_owned();
-                if looks_like_tex_log(&log) && has_fatal_tex_error(&log) {
-                    if !tried_unicode_fallback
-                        && compiler == "pdflatex"
-                        && needs_unicode_engine(&log)
-                    {
-                        return compile_remote_texlive(tex, files, "xelatex", true, tried_retry)
-                            .await;
-                    }
-                    return CompileOutcome {
-                        status_code: 422,
-                        json: Some(json!({
-                            "error": "LaTeX compilation failed.",
-                            "code": "SYNTAX_ERROR",
-                            "retryable": false,
-                            "log": tail_log(&log, 100),
-                        })),
-                        pdf: None,
-                        engine: None,
-                        via: None,
-                    };
-                }
+fn timeout_failure() -> CompileOutcome {
+    failure(504, "COMPILATION_TIMEOUT", "The compiler did not finish within the time limit. Your source was not changed.", "COMPILATION_TIMEOUT")
+}
 
-                if !tried_retry && matches!(status.as_u16(), 429 | 500 | 502 | 503) {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    return compile_remote_texlive(
-                        tex,
-                        files,
-                        compiler,
-                        tried_unicode_fallback,
-                        true,
-                    )
-                    .await;
-                }
+fn compiler_log(body: &str) -> String {
+    let Ok(data) = serde_json::from_str::<Value>(body) else { return body.to_owned() };
+    if let Some(logs) = data.get("log_files") {
+        let combined = match logs {
+            Value::String(log) => log.clone(),
+            Value::Object(entries) => entries.values().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
+            _ => String::new(),
+        };
+        if !combined.trim().is_empty() { return combined; }
+    }
+    data.get("log").and_then(Value::as_str).or_else(|| data.get("error").and_then(Value::as_str)).unwrap_or("").to_owned()
+}
 
-                CompileOutcome {
-                    status_code: 503,
-                    json: Some(json!({
-                        "error": format!(
-                            "The backup online LaTeX compiler is temporarily unavailable (HTTP {}). Your source was not changed.",
-                            status.as_u16()
-                        ),
-                        "code": "COMPILER_UNAVAILABLE",
-                        "retryable": true,
-                    })),
-                    pdf: None,
-                    engine: None,
-                    via: None,
-                }
-            }
-            Err(err) => {
-                let is_timeout = err.is_timeout();
-                if !tried_retry && !is_timeout {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    return compile_remote_texlive(
-                        tex,
-                        files,
-                        compiler,
-                        tried_unicode_fallback,
-                        true,
-                    )
-                    .await;
-                }
-                let mut body = json!({
-                    "error": if is_timeout {
-                        "LaTeX compilation service timed out. Please try again.".to_string()
-                    } else {
-                        "The online LaTeX compiler is temporarily unreachable. Your source was not changed.".to_string()
-                    },
-                    "code": if is_timeout { "COMPILATION_TIMEOUT" } else { "COMPILER_UNAVAILABLE" },
-                    "retryable": true,
-                });
-                if is_timeout {
-                    body["log"] = json!("COMPILATION_TIMEOUT");
-                }
-                CompileOutcome {
-                    status_code: if is_timeout { 504 } else { 503 },
-                    json: Some(body),
-                    pdf: None,
-                    engine: None,
-                    via: None,
-                }
-            }
+fn classify_response(status: u16, bytes: Vec<u8>, compiler: &str, service: &str) -> CompileOutcome {
+    if (200..300).contains(&status) && bytes.starts_with(b"%PDF-") {
+        return CompileOutcome { status_code: 200, json: None, pdf: Some(bytes), engine: Some(compiler.into()), via: Some("remote") };
+    }
+    if status == 504 { return timeout_failure(); }
+    let log = compiler_log(&String::from_utf8_lossy(&bytes));
+    if !matches!(status, 401 | 403 | 429 | 502 | 503) && looks_like_tex_log(&log) {
+        if needs_unicode_engine(&log) || is_remote_env_or_package_error(&log) {
+            return failure(424, "COMPILER_DEPENDENCY", format!("{service} could not satisfy a compiler, package, font, or input-file requirement. See the compiler log."), &log);
         }
+        if has_fatal_tex_error(&log) {
+            return failure(422, "SYNTAX_ERROR", "LaTeX compilation failed. See the compiler log.", &log);
+        }
+    }
+    if is_compiler_timeout(&log) { return timeout_failure(); }
+    failure(503, "COMPILER_UNAVAILABLE", format!("{service} did not return a PDF or a TeX diagnostic (HTTP {status}). Your source was not changed."), "")
+}
+
+async fn read_compile_response(request: reqwest::RequestBuilder, compiler: &str, service: &str) -> CompileOutcome {
+    let response = async {
+        let res = request.send().await?;
+        let status = res.status().as_u16();
+        Ok::<_, reqwest::Error>((status, res.bytes().await?))
+    }.await;
+    match response {
+        Ok((status, bytes)) => classify_response(status, bytes.to_vec(), compiler, service),
+        Err(err) if err.is_timeout() => timeout_failure(),
+        Err(_) => failure(503, "COMPILER_UNAVAILABLE", format!("Could not reach {service} or read its response. Your source was not changed."), ""),
+    }
+}
+
+async fn compile_remote_texlive(tex: &str, files: &[LatexContextFile], compiler: &str) -> CompileOutcome {
+    // The public CGI accepts flat filenames only and reserves document.tex. Never silently omit a dependency.
+    if files.iter().any(|f| f.name == "document.tex" || f.name.starts_with('.') || f.name.contains(['/', '\\', ' ', '\t', '\n', '\r'])) {
+        return failure(424, "PROJECT_LAYOUT", "The backup compiler cannot accept this project's filenames. Use a dedicated compiler for nested paths, spaces or a sibling named document.tex.", "");
+    }
+    let (content_type, body) = build_texlive_multipart(tex, files, compiler);
+    if body.len() > 1_000_000 {
+        return failure(424, "PROJECT_SIZE", "This project exceeds the public backup compiler's 1 MB form limit. Use a dedicated compiler for larger projects.", "");
+    }
+    let request = remote_client().post(FALLBACK_REMOTE_COMPILER_URL).timeout(FALLBACK_REMOTE_TIMEOUT)
+        .header(reqwest::header::CONTENT_TYPE, content_type).body(body);
+    read_compile_response(request, compiler, "TeXLive.net").await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provider { Dedicated, YtoTech, TexLive }
+
+fn provider_order(dedicated: bool, cooldown: bool) -> &'static [Provider] {
+    use Provider::*;
+    if dedicated { &[Dedicated] } else if cooldown { &[TexLive, YtoTech] } else { &[YtoTech, TexLive] }
+}
+
+fn valid_context_paths(files: &[LatexContextFile]) -> bool {
+    let mut names = std::collections::HashSet::new();
+    files.iter().all(|file| {
+        let path = Path::new(&file.name);
+        !file.name.trim().is_empty() && !file.name.contains('\\')
+            && !file.name.chars().any(char::is_control)
+            && path.components().all(|c| matches!(c, Component::Normal(_)))
+            && names.insert(path)
     })
 }
 
@@ -384,202 +357,78 @@ pub fn compile_remote<'a>(
     tried_fallback: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CompileOutcome> + Send + 'a>> {
     Box::pin(async move {
-        // When primary upstream recently returned gateway/network failures, try backup first
-        // to avoid burning request budget on a downed service.
-        if !tried_fallback && is_ytotech_cooling_down() {
-            let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
-            if backup.status_code == 200 || backup.status_code == 422 {
-                return backup;
+        let job = async {
+            if !valid_context_paths(files) {
+                return failure(400, "INVALID_FILES", "Project files must have distinct relative paths within the project.", "");
             }
-        }
-
-        let mut resources = vec![json!({ "main": true, "path": "main.tex", "content": tex })];
-        for f in files {
-            if f.name != "main.tex" {
-                resources.push(json!({ "path": f.name, "content": f.content }));
-            }
-        }
-
-        let payload = json!({
-            "compiler": compiler,
-            "resources": resources,
-            "options": {
-                "response": { "log_files_on_failure": true }
-            }
-        });
-
-        match remote_client()
-            .post(REMOTE_COMPILER_URL)
-            .timeout(PRIMARY_REMOTE_TIMEOUT)
-            .header(
-                reqwest::header::ACCEPT,
-                "application/pdf, application/json, text/plain, */*",
-            )
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(res) => {
-                let status = res.status();
-                if status.is_success() {
-                    let bytes = res.bytes().await.unwrap_or_default().to_vec();
-                    if bytes.starts_with(b"%PDF-") {
-                        clear_ytotech_cooldown();
-                        return CompileOutcome {
-                            status_code: 200,
-                            json: None,
-                            pdf: Some(bytes),
-                            engine: Some(compiler.to_string()),
-                            via: Some("remote"),
-                        };
-                    }
-                    let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
-                    if backup.status_code == 200 || backup.status_code == 422 {
-                        return backup;
-                    }
-                    return CompileOutcome {
-                        status_code: 503,
-                        json: Some(json!({
-                            "error": "The online LaTeX compiler returned an invalid PDF. Your source was not changed.",
-                            "code": "COMPILER_UNAVAILABLE",
-                            "retryable": true,
-                        })),
-                        pdf: None,
-                        engine: None,
-                        via: None,
+            let dedicated = match std::env::var("LATEX_COMPILER_URL") {
+                Ok(value) => match reqwest::Url::parse(value.trim()) {
+                    Ok(url) if url.scheme() == "https" && url.host_str().is_some() && url.username().is_empty() && url.password().is_none() => Some(url),
+                    _ => return failure(503, "COMPILER_CONFIGURATION", "The dedicated compiler URL must be an HTTPS compile endpoint.", ""),
+                },
+                Err(std::env::VarError::NotPresent) => None,
+                Err(_) => return failure(503, "COMPILER_CONFIGURATION", "The dedicated compiler URL is invalid.", ""),
+            };
+            let mut previous: Option<CompileOutcome> = None;
+            let mut selected = compiler;
+            for &provider in provider_order(dedicated.is_some(), is_ytotech_cooling_down()) {
+                let mut result = loop {
+                    let outcome = match provider {
+                        Provider::TexLive => compile_remote_texlive(tex, files, selected).await,
+                        Provider::YtoTech | Provider::Dedicated => {
+                            compile_json_endpoint(tex, files, selected, dedicated.as_ref()).await
+                        }
                     };
-                }
-
-                let detail = res.text().await.unwrap_or_default();
-                let mut log = detail.clone();
-                if let Ok(parsed) = serde_json::from_str::<Value>(&detail) {
-                    let captured = match parsed.get("log_files") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(Value::Object(map)) => map
-                            .values()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        _ => String::new(),
-                    };
-                    if !captured.is_empty() {
-                        log = captured;
-                    } else if let Some(s) = parsed
-                        .get("log")
-                        .and_then(Value::as_str)
-                        .or_else(|| parsed.get("error").and_then(Value::as_str))
-                    {
-                        log = s.to_string();
+                    let log = outcome.json.as_ref().and_then(|v| v["log"].as_str()).unwrap_or("");
+                    if outcome.status_code == 424 && !tried_fallback && selected == "pdflatex" && declared_engine(tex).is_none() && needs_unicode_engine(log) {
+                        selected = "xelatex";
+                        continue;
                     }
+                    break outcome;
+                };
+                if provider == Provider::YtoTech {
+                    if result.status_code >= 500 { mark_ytotech_unhealthy(); } else { clear_ytotech_cooldown(); }
                 }
-
-                let timed_out = status.as_u16() == 504
-                    || log.to_ascii_lowercase().contains("compilation_timeout")
-                    || log.to_ascii_lowercase().contains("compilation timed out");
-                if timed_out {
-                    mark_ytotech_unhealthy();
-                    let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
-                    if backup.status_code == 200 || backup.status_code == 422 {
-                        return backup;
+                if dedicated.is_some() || matches!(result.status_code, 200 | 422) { return result; }
+                if let Some(first) = previous.take() {
+                    // A concrete project/engine limitation is more useful than a gateway error.
+                    if first.status_code == 424 && result.status_code != 424 { return first; }
+                    if let (Some(first_error), Some(last)) = (first.json.as_ref().and_then(|v| v["error"].as_str()), result.json.as_mut()) {
+                        let last_error = last["error"].as_str().unwrap_or("");
+                        last["error"] = json!(format!("{first_error} {last_error}"));
                     }
-                    return CompileOutcome {
-                        status_code: 504,
-                        json: Some(json!({
-                            "error": "The online LaTeX compiler timed out. Please try again in a moment.",
-                            "code": "COMPILATION_TIMEOUT",
-                            "retryable": true,
-                            "log": "COMPILATION_TIMEOUT",
-                        })),
-                        pdf: None,
-                        engine: None,
-                        via: None,
-                    };
+                    return result;
                 }
-
-                if !looks_like_tex_log(&log) {
-                    if matches!(status.as_u16(), 429 | 500 | 502 | 503) {
-                        mark_ytotech_unhealthy();
-                    }
-                    let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
-                    if backup.status_code == 200 || backup.status_code == 422 {
-                        return backup;
-                    }
-                    return CompileOutcome {
-                        status_code: 503,
-                        json: Some(json!({
-                            "error": format!(
-                                "The online LaTeX compiler is temporarily unavailable (HTTP {}). Your source was not changed.",
-                                status.as_u16()
-                            ),
-                            "code": "COMPILER_UNAVAILABLE",
-                            "retryable": true,
-                        })),
-                        pdf: None,
-                        engine: None,
-                        via: None,
-                    };
-                }
-
-                clear_ytotech_cooldown();
-                if !tried_fallback && compiler == "pdflatex" && needs_unicode_engine(&log) {
-                    return compile_remote(tex, files, "xelatex", true).await;
-                }
-
-                // If primary upstream failed due to a missing package/font/capacity limit
-                // or returned a truncated log without a fatal TeX error, fall back to
-                // texlive.net (full TeX Live) before claiming a syntax error.
-                if is_remote_env_or_package_error(&log) || !has_fatal_tex_error(&log) {
-                    let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
-                    if backup.status_code == 200 || backup.status_code == 422 {
-                        return backup;
-                    }
-                    if !has_fatal_tex_error(&log) {
-                        return backup;
-                    }
-                }
-
-                CompileOutcome {
-                    status_code: 422,
-                    json: Some(json!({
-                        "error": "LaTeX compilation failed.",
-                        "code": "SYNTAX_ERROR",
-                        "retryable": false,
-                        "log": tail_log(&log, 100),
-                    })),
-                    pdf: None,
-                    engine: None,
-                    via: None,
-                }
+                previous = Some(result);
             }
-            Err(err) => {
-                mark_ytotech_unhealthy();
-                let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
-                if backup.status_code == 200 || backup.status_code == 422 {
-                    return backup;
-                }
-                let is_timeout = err.is_timeout();
-                let mut body = json!({
-                    "error": if is_timeout {
-                        "LaTeX compilation service timed out. Please try again.".to_string()
-                    } else {
-                        "The online LaTeX compiler is temporarily unreachable. Your source was not changed.".to_string()
-                    },
-                    "code": if is_timeout { "COMPILATION_TIMEOUT" } else { "COMPILER_UNAVAILABLE" },
-                    "retryable": true,
-                });
-                if is_timeout {
-                    body["log"] = json!("COMPILATION_TIMEOUT");
-                }
-                CompileOutcome {
-                    status_code: if is_timeout { 504 } else { 503 },
-                    json: Some(body),
-                    pdf: None,
-                    engine: None,
-                    via: None,
-                }
-            }
-        }
+            unreachable!("both public compilers were attempted")
+        };
+        tokio::time::timeout(Duration::from_secs(90), job).await.unwrap_or_else(|_| timeout_failure())
     })
+}
+
+fn main_filename(files: &[LatexContextFile]) -> String {
+    let mut name = "main.tex".to_owned();
+    while files.iter().any(|f| Path::new(&f.name) == Path::new(&name)) { name.insert(0, '_'); }
+    name
+}
+
+async fn compile_json_endpoint(tex: &str, files: &[LatexContextFile], compiler: &str, dedicated: Option<&reqwest::Url>) -> CompileOutcome {
+    let mut resources = vec![json!({"main": true, "path": main_filename(files), "content": tex})];
+    resources.extend(files.iter().map(|f| json!({"path": &f.name, "content": &f.content})));
+    let payload = json!({"compiler": compiler, "resources": resources, "options": {"response": {"log_files_on_failure": true}}});
+    let (request, service) = if let Some(url) = dedicated {
+        // Don't forward documents or credentials to redirect targets or public fallback services.
+        static PRIVATE: OnceLock<Client> = OnceLock::new();
+        let client = PRIVATE.get_or_init(|| Client::builder().connect_timeout(REMOTE_CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none()).build().expect("valid dedicated client"));
+        let mut request = client.post(url.clone()).timeout(Duration::from_secs(85));
+        if let Ok(token) = std::env::var("LATEX_COMPILER_TOKEN") { request = request.bearer_auth(token); }
+        (request, "The dedicated LaTeX compiler")
+    } else {
+        (remote_client().post(REMOTE_COMPILER_URL).timeout(PRIMARY_REMOTE_TIMEOUT), "YtoTech")
+    };
+    read_compile_response(request.json(&payload), compiler, service).await
 }
 
 async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> CompileOutcome {
@@ -602,7 +451,14 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
         };
     }
 
-    if let Some(engine) = detect_engine().await {
+    if !valid_context_paths(files) {
+        return failure(400, "INVALID_FILES", "Project files must have distinct relative paths within the project.", "");
+    }
+    let preferred = detect_preferred_compiler(tex);
+    if std::env::var_os("LATEX_COMPILER_URL").is_some() || main_filename(files) != "main.tex" {
+        return compile_remote(tex, files, preferred, false).await;
+    }
+    if let Some(engine) = detect_engine(preferred, declared_engine(tex).is_none()).await {
         if let Ok(dir) = tempfile::tempdir() {
             let root = dir.path();
             let _ = tokio::fs::write(root.join("main.tex"), tex).await;
@@ -617,10 +473,8 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
                 }
             }
 
-            let preferred = detect_preferred_compiler(tex);
-            let unicode_only = preferred != "pdflatex" && engine == "pdflatex";
             let mut output = String::new();
-            let mut timed_out = false;
+            let mut finished = false;
 
             static RERUN_RE: OnceLock<Regex> = OnceLock::new();
             let rerun_re = RERUN_RE.get_or_init(|| {
@@ -628,29 +482,22 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
                     .unwrap()
             });
 
-            if !unicode_only {
-                for _ in 0..3 {
-                    let args: &[&str] = if engine == "tectonic" {
-                        &["--keep-logs", "main.tex"]
-                    } else {
-                        &["-interaction=nonstopmode", "-file-line-error", "main.tex"]
-                    };
-                    let (_, run_out, t_out) = run_process(engine, args, root, COMPILE_TIMEOUT).await;
-                    let needs_rerun = engine != "tectonic" && rerun_re.is_match(&run_out);
-                    output.push_str(&run_out);
-                    if t_out {
-                        timed_out = true;
-                        break;
-                    }
-                    if !needs_rerun {
-                        break;
-                    }
-                }
+            for _ in 0..3 {
+                let args: &[&str] = if engine == "tectonic" {
+                    &["--untrusted", "--keep-logs", "main.tex"]
+                } else {
+                    &["-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "-file-line-error", "main.tex"]
+                };
+                let (code, run_out, timed_out) = run_process(engine, args, root, COMPILE_TIMEOUT).await;
+                finished = code == 0 && !timed_out;
+                let needs_rerun = engine != "tectonic" && rerun_re.is_match(&run_out);
+                output.push_str(&run_out);
+                if !finished || !needs_rerun { break; }
             }
 
-            if !timed_out && !unicode_only {
+            if finished {
                 if let Ok(pdf) = tokio::fs::read(root.join("main.pdf")).await {
-                    if !pdf.is_empty() {
+                    if pdf.starts_with(b"%PDF-") {
                         return CompileOutcome {
                             status_code: 200,
                             json: None,
@@ -749,7 +596,8 @@ pub async fn compile_latex(tex: Option<&str>, files: &[LatexContextFile]) -> Com
         }
     }
 
-    let result = compile_latex_uncached(tex_str, files).await;
+    let result = tokio::time::timeout(Duration::from_secs(90), compile_latex_uncached(tex_str, files))
+        .await.unwrap_or_else(|_| timeout_failure());
     if result.status_code == 200 && result.pdf.is_some() {
         if let Ok(mut guard) = success_cache.lock() {
             if guard.len() >= SUCCESS_CACHE_MAX {
@@ -779,4 +627,54 @@ pub async fn compile_latex(tex: Option<&str>, files: &[LatexContextFile]) -> Com
         }
     }
     result
+}
+
+#[cfg(test)]
+mod compiler_regressions {
+    use super::*;
+
+    fn file(name: &str) -> LatexContextFile {
+        LatexContextFile { name: name.into(), content: "included content".into() }
+    }
+
+    #[test]
+    fn dedicated_jobs_never_use_public_providers() {
+        for cooldown in [false, true] {
+            assert_eq!(provider_order(true, cooldown), &[Provider::Dedicated]);
+        }
+        assert_eq!(provider_order(false, false), &[Provider::YtoTech, Provider::TexLive]);
+        assert_eq!(provider_order(false, true), &[Provider::TexLive, Provider::YtoTech]);
+    }
+
+    #[test]
+    fn explicit_luatex_is_not_substituted_with_a_different_engine() {
+        let engine = detect_preferred_compiler("% !TeX program = lualatex\n\\usepackage{fontspec}");
+        assert_eq!(compatible_engine(engine, false, &["tectonic", "xelatex"]), None);
+        assert_eq!(compatible_engine(engine, false, &["xelatex", "lualatex"]), Some("lualatex"));
+    }
+
+    #[test]
+    fn preserve_sibling_main_file_and_reject_ambiguous_paths() {
+        let files = [file("main.tex"), file("_main.tex")];
+        assert_eq!(main_filename(&files), "__main.tex");
+        let (_, form) = build_texlive_multipart("body", &files, "pdflatex");
+        assert!(String::from_utf8(form).unwrap().contains("\r\nmain.tex\r\n"));
+        assert!(valid_context_paths(&[file("chapters/intro.tex")]));
+        assert!(!valid_context_paths(&[file("../outside.tex")]));
+        assert!(!valid_context_paths(&[file("same.tex"), file("same.tex")]));
+    }
+
+    #[test]
+    fn distinguish_pdfs_project_errors_and_outages() {
+        let check = |status, body: &[u8]| classify_response(status, body.to_vec(), "pdflatex", "test");
+        assert_eq!(check(200, b"%PDF-1.7\n").status_code, 200);
+        assert_eq!(check(200, b"<html>Maintenance</html>").status_code, 503);
+        assert_eq!(check(502, b"Bad Gateway").status_code, 503);
+        assert_eq!(check(504, b"").status_code, 504);
+        let missing = check(200, b"! LaTeX Error: File `custom.sty' not found.");
+        assert_eq!(missing.status_code, 424);
+        assert!(missing.json.unwrap()["log"].as_str().unwrap().contains("custom.sty"));
+        let syntax = check(400, br#"{"log_files":{"main.log":"! Missing $ inserted.\n!  ==> Fatal error occurred, no output PDF file produced!"}}"#);
+        assert_eq!(syntax.status_code, 422);
+    }
 }
