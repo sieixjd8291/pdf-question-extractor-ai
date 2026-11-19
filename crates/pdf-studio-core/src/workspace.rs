@@ -252,33 +252,73 @@ pub fn merge_workspaces(
     ingest(&cloud.tree, &mut proj_map);
     ingest(&local.tree, &mut proj_map);
 
+    let mut folder_meta: HashMap<String, (String, Option<u64>, Option<u64>, Vec<String>)> =
+        HashMap::new();
+    let mut folder_order: Vec<String> = Vec::new();
+    for node in cloud.tree.iter().chain(local.tree.iter()) {
+        if let LatexRootNode::Folder(f) = node {
+            if is_deleted(&f.id, f.updated_at.unwrap_or(0)) {
+                continue;
+            }
+            match folder_meta.get_mut(&f.id) {
+                Some((name, created_at, updated_at, proj_ids)) => {
+                    if f.updated_at.unwrap_or(0) >= updated_at.unwrap_or(0) {
+                        *name = f.name.clone();
+                        *updated_at = f.updated_at;
+                    }
+                    if created_at.is_none() {
+                        *created_at = f.created_at;
+                    }
+                    for fp in &f.projects {
+                        if !proj_ids.contains(&fp.id) {
+                            proj_ids.push(fp.id.clone());
+                        }
+                    }
+                }
+                None => {
+                    folder_order.push(f.id.clone());
+                    folder_meta.insert(
+                        f.id.clone(),
+                        (
+                            f.name.clone(),
+                            f.created_at,
+                            f.updated_at,
+                            f.projects.iter().map(|p| p.id.clone()).collect(),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     let mut placed: HashSet<String> = HashSet::new();
+    let mut emitted_folders: HashSet<String> = HashSet::new();
     let mut out_tree: Vec<LatexRootNode> = Vec::new();
 
     for node in cloud.tree.iter().chain(local.tree.iter()) {
         match node {
             LatexRootNode::Folder(f) => {
-                if out_tree
-                    .iter()
-                    .any(|n| matches!(n, LatexRootNode::Folder(ef) if ef.id == f.id))
-                {
+                if !emitted_folders.insert(f.id.clone()) {
                     continue;
                 }
+                let Some((name, created_at, updated_at, proj_ids)) = folder_meta.get(&f.id) else {
+                    continue;
+                };
                 let mut folder_projs = Vec::new();
-                for fp in &f.projects {
-                    if !placed.contains(&fp.id) {
-                        if let Some(mp) = proj_map.get(&fp.id) {
-                            placed.insert(fp.id.clone());
+                for pid in proj_ids {
+                    if !placed.contains(pid) {
+                        if let Some(mp) = proj_map.get(pid) {
+                            placed.insert(pid.clone());
                             folder_projs.push(mp.clone());
                         }
                     }
                 }
                 out_tree.push(LatexRootNode::Folder(LatexFolderNode {
                     id: f.id.clone(),
-                    name: f.name.clone(),
+                    name: name.clone(),
                     projects: folder_projs,
-                    created_at: f.created_at,
-                    updated_at: f.updated_at,
+                    created_at: *created_at,
+                    updated_at: *updated_at,
                 }));
             }
             LatexRootNode::Project(p) => {
@@ -292,10 +332,18 @@ pub fn merge_workspaces(
         }
     }
 
+    let _ = folder_order;
     let active_file_id = local
         .active_file_id
         .clone()
-        .or_else(|| cloud.active_file_id.clone());
+        .filter(|id| find_file_location(&out_tree, id).is_some())
+        .or_else(|| {
+            cloud
+                .active_file_id
+                .clone()
+                .filter(|id| find_file_location(&out_tree, id).is_some())
+        })
+        .or_else(|| first_file_id(&out_tree));
     LatexWorkspaceState {
         tree: out_tree,
         active_file_id,
@@ -680,8 +728,9 @@ pub fn remove_tree_node(
     target_id: &str,
     now_ms: u64,
 ) -> (Vec<LatexRootNode>, HashSet<String>) {
-    let mut removed_files = HashSet::new();
+    let mut removed_ids = HashSet::new();
     let collect_proj = |p: &LatexProjectNode, set: &mut HashSet<String>| {
+        set.insert(p.id.clone());
         for f in &p.files {
             set.insert(f.id.clone());
         }
@@ -692,14 +741,14 @@ pub fn remove_tree_node(
         match node {
             LatexRootNode::Project(p) => {
                 if p.id == target_id {
-                    collect_proj(p, &mut removed_files);
+                    collect_proj(p, &mut removed_ids);
                     continue;
                 }
                 let mut p2 = p.clone();
                 let before = p2.files.len();
                 p2.files.retain(|f| {
                     if f.id == target_id {
-                        removed_files.insert(f.id.clone());
+                        removed_ids.insert(f.id.clone());
                         false
                     } else {
                         true
@@ -712,8 +761,9 @@ pub fn remove_tree_node(
             }
             LatexRootNode::Folder(folder) => {
                 if folder.id == target_id {
+                    removed_ids.insert(folder.id.clone());
                     for p in &folder.projects {
-                        collect_proj(p, &mut removed_files);
+                        collect_proj(p, &mut removed_ids);
                     }
                     continue;
                 }
@@ -721,7 +771,7 @@ pub fn remove_tree_node(
                 let before_proj = f2.projects.len();
                 f2.projects.retain(|p| {
                     if p.id == target_id {
-                        collect_proj(p, &mut removed_files);
+                        collect_proj(p, &mut removed_ids);
                         false
                     } else {
                         true
@@ -732,7 +782,7 @@ pub fn remove_tree_node(
                     let before_f = p.files.len();
                     p.files.retain(|f| {
                         if f.id == target_id {
-                            removed_files.insert(f.id.clone());
+                            removed_ids.insert(f.id.clone());
                             false
                         } else {
                             true
@@ -750,7 +800,7 @@ pub fn remove_tree_node(
             }
         }
     }
-    (next, removed_files)
+    (next, removed_ids)
 }
 
 pub fn move_project(

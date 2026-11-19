@@ -5,18 +5,22 @@ use crate::components::import_modal::ImportWorkspaceModal;
 use crate::components::modal::ConfirmDialog;
 use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
-use crate::storage::{next_uid, now_ms, save_local_workspace};
-use crate::supabase::{save_cloud_workspace, use_auth};
+use crate::storage::{
+    clear_local_workspace, has_local_workspace_items, load_local_workspace, next_uid, now_ms,
+    save_local_workspace,
+};
+use crate::supabase::{enqueue_cloud_save, use_auth};
 use leptos::prelude::*;
 use pdf_studio_core::archive_import::{
     integrate_imported_files, ExtractedCodeFile, IntegrationOptions,
 };
 use pdf_studio_core::types::AppMode;
 use pdf_studio_core::workspace::{
-    add_folder, add_project, relative_time_label, remove_tree_node, rename_tree_node,
-    sanitize_folder_name, unique_name, LatexFolderNode, LatexRootNode, LatexWorkspaceState,
+    add_folder, add_project, find_file_location, first_file_id, merge_workspaces,
+    relative_time_label, remove_tree_node, rename_tree_node, sanitize_folder_name, unique_name,
+    LatexFolderNode, LatexRootNode, LatexWorkspaceState,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProjectsView {
@@ -71,6 +75,12 @@ pub fn Dashboard(
     let name_input = RwSignal::new(String::new());
     let delete_prompt = RwSignal::new(Option::<DeletePromptState>::None);
     let import_open = RwSignal::new(false);
+    let local_import_available = RwSignal::new(has_local_workspace_items());
+
+    Effect::new(move |_| {
+        let _ = auth.user.get();
+        local_import_available.set(has_local_workspace_items());
+    });
 
     let commit_tree = move |next_tree: Vec<LatexRootNode>,
                             next_active: Option<String>,
@@ -79,16 +89,19 @@ pub fn Dashboard(
         updated_ws.tree = next_tree;
         if next_active.is_some() {
             updated_ws.active_file_id = next_active;
+        } else {
+            updated_ws.active_file_id = updated_ws
+                .active_file_id
+                .filter(|id| find_file_location(&updated_ws.tree, id).is_some())
+                .or_else(|| first_file_id(&updated_ws.tree));
         }
-        save_local_workspace(&updated_ws);
         workspace.set(updated_ws.clone());
 
         if let Some(u) = auth.user.get_untracked() {
-            let uid = u.uid;
-            let email = u.email;
-            wasm_bindgen_futures::spawn_local(async move {
-                let _ = save_cloud_workspace(&uid, &updated_ws, email.as_deref(), &deleted_ids).await;
-            });
+            enqueue_cloud_save(u.uid, u.email, updated_ws, deleted_ids, |_| {});
+        } else {
+            save_local_workspace(&updated_ws);
+            local_import_available.set(!updated_ws.tree.is_empty());
         }
     };
 
@@ -287,20 +300,25 @@ pub fn Dashboard(
                                         let tree = workspace.get().tree;
                                         let folder_count = tree.iter().filter(|n| matches!(n, LatexRootNode::Folder(_))).count();
                                         let root_proj_count = tree.iter().filter(|n| matches!(n, LatexRootNode::Project(_))).count();
+                                        let storage_badge = if auth.user.get().is_some() {
+                                            "Cloud synced"
+                                        } else {
+                                            "Local device storage"
+                                        };
                                         if let ProjectsView::Folder(fid) = view_state.get() {
                                             let count = tree.iter().find_map(|n| match n {
                                                 LatexRootNode::Folder(f) if f.id == fid => Some(f.projects.len()),
                                                 _ => None,
                                             }).unwrap_or(0);
-                                            format!("{count} project{} in this folder", if count == 1 { "" } else { "s" })
+                                            format!("{count} project{} in this folder · {storage_badge}", if count == 1 { "" } else { "s" })
                                         } else if root_proj_count > 0 {
                                             format!(
-                                                "{folder_count} folder{} · {root_proj_count} unfiled project{}",
+                                                "{folder_count} folder{} · {root_proj_count} unfiled project{} · {storage_badge}",
                                                 if folder_count == 1 { "" } else { "s" },
                                                 if root_proj_count == 1 { "" } else { "s" },
                                             )
                                         } else {
-                                            format!("{folder_count} folder{}", if folder_count == 1 { "" } else { "s" })
+                                            format!("{folder_count} folder{} · {storage_badge}", if folder_count == 1 { "" } else { "s" })
                                         }
                                     }}
                                 </span>
@@ -333,6 +351,29 @@ pub fn Dashboard(
                                     on:input=move |ev| query.set(event_target_value(&ev))
                                 />
                             </div>
+                            {move || (auth.user.get().is_some() && local_import_available.get()).then(|| view! {
+                                <button
+                                    type="button"
+                                    class="btn quiet btn-sm"
+                                    title="Move projects saved locally on this device into your signed-in cloud account"
+                                    on:click=move |_| {
+                                        let local_ws = load_local_workspace();
+                                        if local_ws.tree.is_empty() {
+                                            local_import_available.set(false);
+                                            return;
+                                        }
+                                        let current_ws = workspace.get_untracked();
+                                        let merged = merge_workspaces(&current_ws, &local_ws, &HashMap::new());
+                                        clear_local_workspace();
+                                        local_import_available.set(false);
+                                        commit_tree(merged.tree, merged.active_file_id, HashSet::new());
+                                        toast.success("Imported local projects into your cloud account.");
+                                    }
+                                >
+                                    <Icon kind=IconKind::Cloud size=14 />
+                                    <span>"Import local"</span>
+                                </button>
+                            })}
                             <button
                                 type="button"
                                 class="btn quiet btn-sm"

@@ -360,6 +360,20 @@ pub fn save_local_workspace(state: &LatexWorkspaceState) {
     }
 }
 
+pub fn has_local_workspace_items() -> bool {
+    !load_local_workspace().tree.is_empty()
+}
+
+pub fn clear_local_workspace() {
+    let empty = LatexWorkspaceState {
+        tree: Vec::new(),
+        active_file_id: None,
+    };
+    save_local_workspace(&empty);
+    storage_remove(LEGACY_V1_KEY);
+    storage_remove(LEGACY_DRAFT_KEY);
+}
+
 /* --------------------------------------------------------------------------
    Local Activity History
    -------------------------------------------------------------------------- */
