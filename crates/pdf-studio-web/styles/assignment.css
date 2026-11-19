@@ -775,6 +775,8 @@
   .am-floating-dialog { width: 100%; max-width: 480px; max-height: 70dvh; overflow-y: auto; }
 }
 @media (max-width: 640px) {
+  .am-toolbar { flex-wrap: wrap; padding: 8px 10px; gap: 6px; }
+  .am-actionbar { flex-wrap: wrap; gap: 6px; padding: 6px 8px; }
   .am-root .am-sidebar { grid-template-columns: 1fr; gap: 8px; padding: 10px; }
   .am-root .am-stage { padding: 10px 10px 24px; }
   .am-root .am-section { gap: 10px; padding: 12px; border-radius: 12px; }

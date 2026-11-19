@@ -48,7 +48,7 @@ pub const MODEL_FALLBACK_BUDGET_MS: u64 = 90_000;
 pub const MISSING_GEMINI_KEY_MESSAGE: &str =
     "No AI provider is configured. Enable Vercel AI Gateway or enter a Gemini API key in Settings.";
 pub const REQUEST_BUDGET_MS: u64 = 270_000;
-const COMPILE_RESERVE_MS: u64 = 125_000;
+const COMPILE_RESERVE_MS: u64 = 45_000;
 const MIN_AI_BUDGET_MS: u64 = 15_000;
 const MAX_ESCALATIONS: usize = 2;
 
@@ -535,6 +535,8 @@ pub async fn automatically_repair_latex(
     let mut seen = HashSet::new();
     seen.insert(source.clone());
     let mut last_log = parsed_req.log.clone();
+    let mut use_initial_log =
+        !parsed_req.log.trim().is_empty() && !is_compiler_timeout(&parsed_req.log);
     let all_labels = repair_model_labels();
 
     let make_response = |source: &str,
@@ -584,86 +586,96 @@ pub async fn automatically_repair_latex(
             );
         }
 
-        let compiled: CompileOutcome = compile_latex(Some(&source), &parsed_req.files).await;
-        if compiled.status_code == 200 {
-            if let Some(pdf) = compiled.pdf.filter(|b| !b.is_empty()) {
+        let (log, step_error_msg) = if use_initial_log {
+            use_initial_log = false;
+            (parsed_req.log.clone(), parsed_req.message.clone())
+        } else {
+            let compiled: CompileOutcome = compile_latex(Some(&source), &parsed_req.files).await;
+            if compiled.status_code == 200 {
+                if let Some(pdf) = compiled.pdf.filter(|b| !b.is_empty()) {
+                    let msg = if repairs > 0 {
+                        "Errors fixed. PDF compiled successfully.".to_string()
+                    } else {
+                        "The document already compiles without errors.".to_string()
+                    };
+                    return make_response(
+                        &source,
+                        true,
+                        msg,
+                        String::new(),
+                        repairs,
+                        model_offset,
+                        Some(pdf),
+                        compiled.engine,
+                        compiled.via,
+                        false,
+                    );
+                }
+            }
+
+            let log = compiled
+                .json
+                .as_ref()
+                .and_then(|j| j.get("log"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !log.trim().is_empty() {
+                let chars: Vec<char> = log.chars().collect();
+                let s = chars.len().saturating_sub(16_000);
+                last_log = chars[s..].iter().collect();
+            }
+
+            if is_compiler_timeout(&log) {
                 let msg = if repairs > 0 {
-                    "Errors fixed. PDF compiled successfully.".to_string()
+                    "Recompilation timed out. The targeted fixes are retained, but the PDF could not be verified. Retry Compile.".to_string()
                 } else {
-                    "The document already compiles without errors.".to_string()
+                    "Compilation timed out before producing a usable TeX error log. Your source is unchanged. Retry Compile; if it keeps timing out, compile smaller sections or simplify expensive TikZ/pgfplots figures.".to_string()
+                };
+                return make_response(&source, false, msg, log, repairs, model_offset, None, None, None, false);
+            }
+
+            if compiled.status_code != 422 || log.trim().is_empty() {
+                let fallback_log = if log.trim().is_empty() {
+                    last_log.clone()
+                } else {
+                    log
                 };
                 return make_response(
                     &source,
-                    true,
-                    msg,
-                    String::new(),
+                    false,
+                    "Compilation could not be verified. Check compiler availability and try again."
+                        .to_string(),
+                    fallback_log,
                     repairs,
                     model_offset,
-                    Some(pdf),
-                    compiled.engine,
-                    compiled.via,
+                    None,
+                    None,
+                    None,
                     false,
                 );
             }
-        }
 
-        let log = compiled
-            .json
-            .as_ref()
-            .and_then(|j| j.get("log"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if !log.trim().is_empty() {
-            let chars: Vec<char> = log.chars().collect();
-            let s = chars.len().saturating_sub(16_000);
-            last_log = chars[s..].iter().collect();
-        }
-
-        if is_compiler_timeout(&log) {
-            let msg = if repairs > 0 {
-                "Recompilation timed out. The targeted fixes are retained, but the PDF could not be verified. Retry Compile.".to_string()
-            } else {
-                "Compilation timed out before producing a usable TeX error log. Your source is unchanged. Retry Compile; if it keeps timing out, compile smaller sections or simplify expensive TikZ/pgfplots figures.".to_string()
-            };
-            return make_response(&source, false, msg, log, repairs, model_offset, None, None, None, false);
-        }
-
-        if compiled.status_code != 422 || log.trim().is_empty() {
-            return make_response(
-                &source,
-                false,
-                "Compilation could not be verified. Check compiler availability and try again."
-                    .to_string(),
-                log,
-                repairs,
-                model_offset,
-                None,
-                None,
-                None,
-                false,
-            );
-        }
+            let err_msg = compiled
+                .json
+                .as_ref()
+                .and_then(|j| j.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("Compilation failed")
+                .to_string();
+            (log, err_msg)
+        };
 
         if repairs >= max_repairs {
-            if repairs > 0 {
-                return make_response(
-                    &source,
-                    false,
-                    "Continuing automatically with the updated source and fresh compiler diagnostics…".to_string(),
-                    log,
-                    repairs,
-                    model_offset,
-                    None,
-                    None,
-                    None,
-                    true,
-                );
-            }
+            let msg = if repairs > 0 {
+                "Applied maximum repair rounds for this session, but a compilation error persists. Review the log or click Analyze and fix errors to run another session.".to_string()
+            } else {
+                "No repairs were requested for this batch.".to_string()
+            };
             return make_response(
                 &source,
                 false,
-                "No repairs were requested for this batch.".to_string(),
+                msg,
                 log,
                 repairs,
                 model_offset,
@@ -757,15 +769,7 @@ pub async fn automatically_repair_latex(
                 c
             }
         };
-        let step_msg: String = compiled
-            .json
-            .as_ref()
-            .and_then(|j| j.get("error"))
-            .and_then(Value::as_str)
-            .unwrap_or("Compilation failed")
-            .chars()
-            .take(2000)
-            .collect();
+        let step_msg: String = step_error_msg.chars().take(2000).collect();
 
         let step_req = LatexRepairRequest {
             source: source.clone(),

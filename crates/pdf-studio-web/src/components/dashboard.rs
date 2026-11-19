@@ -5,22 +5,18 @@ use crate::components::import_modal::ImportWorkspaceModal;
 use crate::components::modal::ConfirmDialog;
 use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
-use crate::storage::{load_local_workspace, next_uid, now_ms, save_local_workspace};
-use crate::supabase::{
-    install_broadcast_listener, load_cloud_workspace, provision_cloud_workspace,
-    save_cloud_workspace, use_auth,
-};
+use crate::storage::{next_uid, now_ms, save_local_workspace};
+use crate::supabase::{save_cloud_workspace, use_auth};
 use leptos::prelude::*;
 use pdf_studio_core::archive_import::{
     integrate_imported_files, ExtractedCodeFile, IntegrationOptions,
 };
 use pdf_studio_core::types::AppMode;
 use pdf_studio_core::workspace::{
-    add_folder, add_project, merge_workspaces, relative_time_label, remove_tree_node,
-    rename_tree_node, sanitize_folder_name, unique_name, LatexFolderNode, LatexRootNode,
-    LatexWorkspaceState,
+    add_folder, add_project, relative_time_label, remove_tree_node, rename_tree_node,
+    sanitize_folder_name, unique_name, LatexFolderNode, LatexRootNode, LatexWorkspaceState,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProjectsView {
@@ -75,52 +71,6 @@ pub fn Dashboard(
     let name_input = RwSignal::new(String::new());
     let delete_prompt = RwSignal::new(Option::<DeletePromptState>::None);
     let import_open = RwSignal::new(false);
-    let cloud_synced_uid = RwSignal::new(Option::<String>::None);
-
-    // Multi-tab BroadcastChannel listener
-    install_broadcast_listener(move |remote_uid, remote_state, _updated_ms| {
-        if let Some(curr_u) = auth.user.get_untracked() {
-            if curr_u.uid == remote_uid {
-                workspace.update(|local| {
-                    let merged = merge_workspaces(local, &remote_state, &HashMap::new());
-                    save_local_workspace(&merged);
-                    *local = merged;
-                });
-            }
-        }
-    });
-
-    // Cloud load & provisioning when user logs in
-    Effect::new(move |_| {
-        let Some(u) = auth.user.get() else {
-            cloud_synced_uid.set(None);
-            return;
-        };
-        if cloud_synced_uid.get_untracked().as_deref() == Some(u.uid.as_str()) {
-            return;
-        }
-        let uid = u.uid.clone();
-        let email = u.email.clone();
-        cloud_synced_uid.set(Some(uid.clone()));
-
-        wasm_bindgen_futures::spawn_local(async move {
-            let mut loaded = load_cloud_workspace(&uid).await;
-            if loaded.as_ref().map(|(ws, _)| ws.tree.is_empty()).unwrap_or(true) {
-                let seed = load_local_workspace();
-                let _ = provision_cloud_workspace(&uid, email.as_deref(), Some(&seed)).await;
-                loaded = load_cloud_workspace(&uid).await;
-            }
-            if let Some((cloud_ws, tombstones)) = loaded {
-                if !cloud_ws.tree.is_empty() {
-                    workspace.update(|local| {
-                        let merged = merge_workspaces(local, &cloud_ws, &tombstones);
-                        save_local_workspace(&merged);
-                        *local = merged;
-                    });
-                }
-            }
-        });
-    });
 
     let commit_tree = move |next_tree: Vec<LatexRootNode>,
                             next_active: Option<String>,
