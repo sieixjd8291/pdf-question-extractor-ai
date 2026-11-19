@@ -1435,10 +1435,9 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .latex-toolbar .field-group { flex: 1 1 100%; min-width: 0; row-gap: 6px; }
   .latex-doc { padding: 0 2px; }
   .latex-doc > span:last-child { max-width: 96px; }
-  /* Non-essential chrome on phones: pane meta lines and the account name
-     (the avatar chip itself stays — this keeps the compile row inside the
-     screen so the account button can't be pushed off-edge) */
-  .latex-pane-meta { display: none; }
+  /* Keep the source line count visible while hiding other pane metadata.
+     Hide the account name so the avatar still fits in the compile row. */
+  .latex-pane:not(.latex-editor-pane) .latex-pane-meta { display: none; }
   .account-chip-name { display: none; }
   .btn { min-height: 42px; }
   .btn-sm { min-height: 36px; }
