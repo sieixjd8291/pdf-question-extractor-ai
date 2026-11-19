@@ -12,3 +12,9 @@ crates/*/target/
 # Ignore incidental sandbox Node artifacts
 /node_modules/
 pnpm-lock.yaml
+
+target/
+dist/
+node_modules/
+.next/
+.env*
