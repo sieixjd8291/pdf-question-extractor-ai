@@ -1,4 +1,4 @@
-use pdf_studio_core::latex_repair::{has_fatal_tex_error, is_compiler_timeout, LatexContextFile};
+use pdf_studio_core::latex_repair::{has_fatal_tex_error, has_no_tex_pages, is_compiler_timeout, LatexContextFile};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -269,6 +269,41 @@ fn failure(status: u16, code: &str, message: impl Into<String>, log: &str) -> Co
     }
 }
 
+fn no_pages() -> CompileOutcome {
+    CompileOutcome { status_code: 204, json: None, pdf: None, engine: None, via: None }
+}
+
+fn compiled_without_pages(engine: &str, via: &'static str) -> CompileOutcome {
+    use std::fmt::Write as _;
+
+    // TeX succeeded without shipping a page; give the viewer a valid blank PDF.
+    let mut pdf = String::from("%PDF-1.4\n");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>",
+    ];
+    let mut offsets = [0; 3];
+    for (index, object) in objects.iter().enumerate() {
+        offsets[index] = pdf.len();
+        writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
+    }
+    let xref = pdf.len();
+    pdf.push_str("xref\n0 4\n0000000000 65535 f\r\n");
+    for offset in offsets {
+        write!(pdf, "{offset:010} 00000 n\r\n").unwrap();
+    }
+    writeln!(pdf, "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF").unwrap();
+
+    CompileOutcome {
+        status_code: 200,
+        json: None,
+        pdf: Some(pdf.into_bytes()),
+        engine: Some(engine.to_string()),
+        via: Some(via),
+    }
+}
+
 fn timeout_failure() -> CompileOutcome {
     failure(504, "COMPILATION_TIMEOUT", "The compiler did not finish within the time limit. Your source was not changed.", "COMPILATION_TIMEOUT")
 }
@@ -290,11 +325,15 @@ fn classify_response(status: u16, bytes: Vec<u8>, compiler: &str, service: &str)
     if (200..300).contains(&status) && bytes.starts_with(b"%PDF-") {
         return CompileOutcome { status_code: 200, json: None, pdf: Some(bytes), engine: Some(compiler.into()), via: Some("remote") };
     }
+    if status == 204 { return compiled_without_pages(compiler, "remote"); }
     if status == 504 { return timeout_failure(); }
     let log = compiler_log(&String::from_utf8_lossy(&bytes));
     if !matches!(status, 401 | 403 | 429 | 502 | 503) && looks_like_tex_log(&log) {
         if needs_unicode_engine(&log) || is_remote_env_or_package_error(&log) {
             return failure(424, "COMPILER_DEPENDENCY", format!("{service} could not satisfy a compiler, package, font, or input-file requirement. See the compiler log."), &log);
+        }
+        if has_no_tex_pages(&log) {
+            return compiled_without_pages(compiler, "remote");
         }
         if has_fatal_tex_error(&log) {
             return failure(422, "SYNTAX_ERROR", "LaTeX compilation failed. See the compiler log.", &log);
@@ -389,7 +428,7 @@ pub fn compile_remote<'a>(
                 if provider == Provider::YtoTech {
                     if result.status_code >= 500 { mark_ytotech_unhealthy(); } else { clear_ytotech_cooldown(); }
                 }
-                if dedicated.is_some() || matches!(result.status_code, 200 | 422) { return result; }
+                if dedicated.is_some() || matches!(result.status_code, 200 | 204 | 422) { return result; }
                 if let Some(first) = previous.take() {
                     // A concrete project/engine limitation is more useful than a gateway error.
                     if first.status_code == 424 && result.status_code != 424 { return first; }
@@ -432,15 +471,6 @@ async fn compile_json_endpoint(tex: &str, files: &[LatexContextFile], compiler: 
 }
 
 async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> CompileOutcome {
-    if tex.trim().is_empty() {
-        return CompileOutcome {
-            status_code: 400,
-            json: Some(json!({ "error": "Request body must include a non-empty `tex` string." })),
-            pdf: None,
-            engine: None,
-            via: None,
-        };
-    }
     if tex.len() > MAX_TEX_BYTES {
         return CompileOutcome {
             status_code: 413,
@@ -453,6 +483,9 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
 
     if !valid_context_paths(files) {
         return failure(400, "INVALID_FILES", "Project files must have distinct relative paths within the project.", "");
+    }
+    if tex.trim().is_empty() {
+        return no_pages();
     }
     let preferred = detect_preferred_compiler(tex);
     if std::env::var_os("LATEX_COMPILER_URL").is_some() || main_filename(files) != "main.tex" {
@@ -507,6 +540,10 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
                         };
                     }
                 }
+            }
+
+            if finished && has_no_tex_pages(&output) {
+                return compiled_without_pages(engine, "server");
             }
 
             if has_definitive_local_syntax_error(&output) {
@@ -598,7 +635,7 @@ pub async fn compile_latex(tex: Option<&str>, files: &[LatexContextFile]) -> Com
 
     let result = tokio::time::timeout(Duration::from_secs(90), compile_latex_uncached(tex_str, files))
         .await.unwrap_or_else(|_| timeout_failure());
-    if result.status_code == 200 && result.pdf.is_some() {
+    if result.status_code == 204 || (result.status_code == 200 && result.pdf.is_some()) {
         if let Ok(mut guard) = success_cache.lock() {
             if guard.len() >= SUCCESS_CACHE_MAX {
                 if let Some(first_k) = guard.keys().next().cloned() {
@@ -665,9 +702,37 @@ mod compiler_regressions {
     }
 
     #[test]
+    fn successful_no_page_compiles_return_a_blank_pdf_but_fatal_errors_do_not() {
+        let check = |status, body: &[u8]| classify_response(status, body.to_vec(), "pdflatex", "test");
+        let no_pages = br#"{"log_files":{"main.log":"This is pdfTeX\nNo pages of output.\nTranscript written on main.log."}}"#;
+        for outcome in [check(422, no_pages), check(204, b""), compiled_without_pages("pdflatex", "server")] {
+            assert_eq!(outcome.status_code, 200);
+            assert_eq!(outcome.engine.as_deref(), Some("pdflatex"));
+            let pdf = String::from_utf8(outcome.pdf.unwrap()).unwrap();
+            assert!(pdf.starts_with("%PDF-"));
+            assert!(pdf.contains("/Kids [3 0 R] /Count 1"));
+            let xref: usize = pdf.split_once("startxref\n").unwrap().1.lines().next().unwrap().parse().unwrap();
+            assert_eq!(&pdf[xref..xref + 4], "xref");
+            let entries: Vec<_> = pdf[xref..].lines().skip(3).take(3).collect();
+            assert_eq!(entries.len(), 3);
+            for (index, entry) in entries.iter().enumerate() {
+                let offset: usize = entry[..10].parse().unwrap();
+                let object_header = format!("{} 0 obj\n", index + 1);
+                assert!(pdf[offset..].starts_with(object_header.as_str()));
+            }
+        }
+        let failed = check(422, b"! Undefined control sequence.\nNo pages of output.");
+        assert_eq!(failed.status_code, 422);
+        assert!(failed.pdf.is_none());
+    }
+
+    #[test]
     fn distinguish_pdfs_project_errors_and_outages() {
         let check = |status, body: &[u8]| classify_response(status, body.to_vec(), "pdflatex", "test");
-        assert_eq!(check(200, b"%PDF-1.7\n").status_code, 200);
+        let pdf = b"%PDF-1.7\n";
+        let success = check(200, pdf);
+        assert_eq!(success.status_code, 200);
+        assert_eq!(success.pdf.as_deref(), Some(pdf.as_slice()));
         assert_eq!(check(200, b"<html>Maintenance</html>").status_code, 503);
         assert_eq!(check(502, b"Bad Gateway").status_code, 503);
         assert_eq!(check(504, b"").status_code, 504);

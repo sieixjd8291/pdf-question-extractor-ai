@@ -253,6 +253,8 @@ async fn latex_compile_route(Json(body): Json<Value>) -> Response {
             }
         }
         resp
+    } else if outcome.status_code == 204 {
+        StatusCode::NO_CONTENT.into_response()
     } else {
         let code =
             StatusCode::from_u16(outcome.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

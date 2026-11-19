@@ -156,6 +156,10 @@ pub struct LatexAutoRepairResult {
     pub model_offset: Option<usize>,
 }
 
+pub fn has_no_tex_pages(log: &str) -> bool {
+    log.lines().any(|line| line.trim() == "No pages of output.") && !has_fatal_tex_error(log)
+}
+
 pub fn has_fatal_tex_error(log: &str) -> bool {
     static BANG_RE: OnceLock<Regex> = OnceLock::new();
     static FATAL_RE: OnceLock<Regex> = OnceLock::new();
@@ -165,7 +169,7 @@ pub fn has_fatal_tex_error(log: &str) -> bool {
     let bang = BANG_RE.get_or_init(|| Regex::new(r"(?m)^!\s+\S").unwrap());
     let fatal = FATAL_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)Fatal error occurred|Emergency stop|No pages of output|LaTeX Error:|Package .+ Error:|Runaway argument\?|Paragraph ended before|TeX capacity exceeded|Undefined control sequence|Missing .* inserted|File `.*' not found",
+            r"(?i)Fatal error occurred|Emergency stop|LaTeX Error:|Package .+ Error:|Runaway argument\?|Paragraph ended before|TeX capacity exceeded|Undefined control sequence|Missing .* inserted|File `.*' not found",
         )
         .unwrap()
     });

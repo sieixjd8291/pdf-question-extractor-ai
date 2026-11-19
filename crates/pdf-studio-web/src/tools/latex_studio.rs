@@ -28,8 +28,8 @@ use pdf_studio_core::archive_import::{
 };
 use pdf_studio_core::email_validation::validate_official_email;
 use pdf_studio_core::latex_repair::{
-    is_compiler_timeout, LatexAutoRepairResult, LatexContextFile, LatexRepairRequest,
-    LATEX_MAX_AUTO_REPAIRS,
+    has_fatal_tex_error, has_no_tex_pages, is_compiler_timeout, LatexAutoRepairResult,
+    LatexContextFile, LatexRepairRequest, LATEX_MAX_AUTO_REPAIRS,
 };
 use pdf_studio_core::types::{ActivityEntry, ActivityStatus, ToolMode};
 use pdf_studio_core::workspace::{
@@ -84,11 +84,32 @@ struct CompiledPdfData {
     duration_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompileDiagnosticKind {
+    NoPages,
+    Syntax,
+    Other,
+}
+
 #[derive(Debug, Clone)]
 struct CompileDiagnostic {
     message: String,
     log: String,
-    repairable: bool,
+    kind: CompileDiagnosticKind,
+}
+
+impl CompileDiagnostic {
+    fn no_pages() -> Self {
+        Self {
+            message: "Add content between \\begin{document} and \\end{document}, then compile to preview it.".to_string(),
+            log: String::new(),
+            kind: CompileDiagnosticKind::NoPages,
+        }
+    }
+
+    fn repairable(&self) -> bool {
+        self.kind == CompileDiagnosticKind::Syntax
+    }
 }
 
 fn is_displayable_compiler_log(log: &str) -> bool {
@@ -103,12 +124,15 @@ async fn compile_latex_source(
     context_files: &[LatexContextFile],
     signal: Option<&web_sys::AbortSignal>,
 ) -> Result<CompiledPdfData, CompileDiagnostic> {
+    if tex.trim().is_empty() {
+        return Err(CompileDiagnostic::no_pages());
+    }
     let started = now_ms();
     let Some(win) = web_sys::window() else {
         return Err(CompileDiagnostic {
             message: "Browser window is unavailable for compilation.".to_string(),
             log: String::new(),
-            repairable: false,
+            kind: CompileDiagnosticKind::Other,
         });
     };
 
@@ -124,7 +148,7 @@ async fn compile_latex_source(
             return Err(CompileDiagnostic {
                 message: "LaTeX compilation timed out. Please try again.".to_string(),
                 log: "COMPILATION_TIMEOUT".to_string(),
-                repairable: false,
+                kind: CompileDiagnosticKind::Other,
             });
         }
 
@@ -144,7 +168,7 @@ async fn compile_latex_source(
                 message: "Failed to build compilation request. Your source was not changed."
                     .to_string(),
                 log: String::new(),
-                repairable: false,
+                kind: CompileDiagnosticKind::Other,
             });
         };
 
@@ -154,10 +178,13 @@ async fn compile_latex_source(
                     return Err(CompileDiagnostic {
                         message: "LaTeX compiler returned an invalid response. Your source was not changed.".to_string(),
                         log: String::new(),
-                        repairable: false,
+                        kind: CompileDiagnosticKind::Other,
                     });
                 };
 
+                if resp.status() == 204 {
+                    return Err(CompileDiagnostic::no_pages());
+                }
                 if resp.ok() {
                     if let Ok(ab_prom) = resp.array_buffer() {
                         if let Ok(ab) = JsFuture::from(ab_prom).await {
@@ -190,7 +217,7 @@ async fn compile_latex_source(
                     return Err(CompileDiagnostic {
                         message: "LaTeX compiler returned an invalid PDF response. Your source was not changed.".to_string(),
                         log: String::new(),
-                        repairable: false,
+                        kind: CompileDiagnosticKind::Other,
                     });
                 }
 
@@ -241,11 +268,15 @@ async fn compile_latex_source(
                     None => String::new(),
                 };
 
-                let repairable = status == 422
-                    && !log.trim().is_empty()
-                    && !is_compiler_timeout(&log);
-
-                Err(CompileDiagnostic { message: msg, log, repairable })
+                if status == 422 && has_no_tex_pages(&log) {
+                    return Err(CompileDiagnostic::no_pages());
+                }
+                let kind = if status == 422 && has_fatal_tex_error(&log) {
+                    CompileDiagnosticKind::Syntax
+                } else {
+                    CompileDiagnosticKind::Other
+                };
+                Err(CompileDiagnostic { message: msg, log, kind })
             }
             Err(_) => {
                 if signal.map(|s| s.aborted()).unwrap_or(false) {
@@ -253,13 +284,13 @@ async fn compile_latex_source(
                         message: "LaTeX compilation timed out. Your source was not changed. Please try again."
                             .to_string(),
                         log: "COMPILATION_TIMEOUT".to_string(),
-                        repairable: false,
+                        kind: CompileDiagnosticKind::Other,
                     });
                 }
                 Err(CompileDiagnostic {
                     message: "Could not reach the LaTeX compilation service. Check your connection and try again. Your source was not changed.".to_string(),
                     log: String::new(),
-                    repairable: false,
+                    kind: CompileDiagnosticKind::Other,
                 })
             }
         }
@@ -526,6 +557,7 @@ fn LaTeXPdfViewer(
 
 #[component]
 fn LaTeXRepairAssistant(
+    active_file_id: Memo<Option<String>>,
     file_name: Signal<String>,
     source: Signal<String>,
     context_files: Signal<Vec<LatexContextFile>>,
@@ -550,7 +582,7 @@ fn LaTeXRepairAssistant(
             && diagnostic
                 .try_get()
                 .flatten()
-                .map(|d| d.repairable && is_displayable_compiler_log(&d.log))
+                .map(|d| d.repairable() && is_displayable_compiler_log(&d.log))
                 .unwrap_or(false)
     });
 
@@ -597,16 +629,18 @@ fn LaTeXRepairAssistant(
         if !can_analyze.try_get_untracked().unwrap_or(false) {
             return;
         }
+        let Some(file_id) = active_file_id.try_get_untracked().flatten() else {
+            return;
+        };
+        let Some(mut expected_source) = source.try_get_untracked() else {
+            return;
+        };
         let Ok(ctrl) = web_sys::AbortController::new() else {
             return;
         };
         let signal = ctrl.signal();
         let _ = abort_ctrl.try_set_value(Some(ctrl));
         let _ = automatic_session.try_set(automatic);
-
-        let Some(mut expected_source) = source.try_get_untracked() else {
-            return;
-        };
         let mut curr_source = expected_source.clone();
         let fname = file_name.try_get_untracked().unwrap_or_else(|| "main.tex".to_string());
         let ctx_files = context_files.try_get_untracked().unwrap_or_default();
@@ -638,7 +672,7 @@ fn LaTeXRepairAssistant(
 
             loop {
                 if signal.aborted() {
-                    break;
+                    return;
                 }
                 let Some(live_source) = source.try_get_untracked() else {
                     break;
@@ -675,13 +709,20 @@ fn LaTeXRepairAssistant(
                     let _ = error_msg.try_set("Could not serialize repair payload.".to_string());
                     break;
                 };
-                match post_json_api_with_signal("/api/latex-repair", &payload, Some(&signal)).await {
+                let response = post_json_api_with_signal("/api/latex-repair", &payload, Some(&signal)).await;
+                if signal.aborted() {
+                    return;
+                }
+                if active_file_id.try_get_untracked().flatten().as_deref() != Some(file_id.as_str())
+                    || source.try_get_untracked().as_deref() != Some(expected_source.as_str())
+                {
+                    let _ = error_msg.try_set("Your project changed during repair. Compile the latest source and try again.".to_string());
+                    break;
+                }
+                match response {
                     Ok(resp_text) => {
                         match serde_json::from_str::<LatexAutoRepairResult>(&resp_text) {
                             Ok(mut res) => {
-                                if signal.aborted() {
-                                    break;
-                                }
                                 let made_progress = res.repairs > 0 || res.source != curr_source;
                                 total_applied += res.repairs;
                                 let _ = repair_rounds.try_set(total_applied);
@@ -789,7 +830,7 @@ fn LaTeXRepairAssistant(
                             "The compiler timed out before producing a TeX error log. Retry Compile first."
                         } else if diag
                             .as_ref()
-                            .map(|d| d.repairable && is_displayable_compiler_log(&d.log))
+                            .map(|d| d.repairable() && is_displayable_compiler_log(&d.log))
                             .unwrap_or(false)
                         {
                             "The assistant applies all safe fixes together, recompiles, and automatically handles newly revealed errors in the same session."
@@ -1155,6 +1196,8 @@ pub fn LaTeXStudio(
         Some((proj.clone(), file.clone()))
     });
 
+    let active_file_id = Memo::new(move |_| active_location.get().map(|(_, file)| file.id));
+
     let sidebar_tree = Signal::derive(move || {
         let ws = workspace.get();
         if let Some(scoped_id) = initial_project_id.get() {
@@ -1195,7 +1238,7 @@ pub fn LaTeXStudio(
         let Some(diag) = compile_error.get() else {
             return;
         };
-        if !diag.repairable || diag.log.trim().is_empty() || is_compiler_timeout(&diag.log) {
+        if !diag.repairable() || diag.log.trim().is_empty() || is_compiler_timeout(&diag.log) {
             return;
         }
         if !auto_repair.get() || repairing.get_untracked() || compiling.get_untracked() {
@@ -1252,12 +1295,6 @@ pub fn LaTeXStudio(
             }
             return;
         };
-        if file.content.trim().is_empty() {
-            if !quiet {
-                toast.error("Nothing to compile — the open file is empty.");
-            }
-            return;
-        }
         let tex = file.content.clone();
         let fname = file.name.clone();
         let fid = file.id.clone();
@@ -1273,8 +1310,11 @@ pub fn LaTeXStudio(
 
         let sig = compute_compile_signature(&fid, &tex, &ctx_files);
         if quiet
-            && compiled_pdf.get_untracked().is_some()
             && last_compiled_sig.get_untracked().as_deref() == Some(sig.as_str())
+            && (compiled_pdf.get_untracked().is_some()
+                || compile_error.with_untracked(|diag| {
+                    diag.as_ref().is_some_and(|d| d.kind == CompileDiagnosticKind::NoPages)
+                }))
         {
             return;
         }
@@ -1315,15 +1355,21 @@ pub fn LaTeXStudio(
                 return;
             }
             compile_abort_ctrl.set_value(None);
-            if !active_location.with_untracked(|loc| loc.as_ref().is_some_and(|(_, file)| file.id == fid)) {
+            let current_input = active_location.with_untracked(|loc| {
+                loc.as_ref().is_some_and(|(proj, file)| {
+                    file.id == fid && file.content == tex && collect_project_context_files(proj, &fid) == ctx_files
+                })
+            });
+            let outcome = if current_input {
+                Some(outcome)
+            } else {
                 if let Ok(unused) = outcome { revoke_blob_url(&unused.url); }
-                compiling.set(false);
-                pending_auto_compile.set(false);
-                return;
-            }
+                None
+            };
 
-            let succeeded = match outcome {
-                Ok(res) => {
+            let can_run_queued = match outcome {
+                None => true,
+                Some(Ok(res)) => {
                     if let Some(old) = compiled_pdf.get_untracked() {
                         revoke_blob_url(&old.url);
                     }
@@ -1346,8 +1392,17 @@ pub fn LaTeXStudio(
                     );
                     true
                 }
-                Err(diag) => {
-                    let is_rep = diag.repairable;
+                Some(Err(diag)) if diag.kind == CompileDiagnosticKind::NoPages => {
+                    if let Some(old) = compiled_pdf.get_untracked() {
+                        revoke_blob_url(&old.url);
+                        compiled_pdf.set(None);
+                    }
+                    compile_error.set(Some(diag));
+                    last_compiled_sig.set(Some(sig));
+                    true
+                }
+                Some(Err(diag)) => {
+                    let is_rep = diag.repairable();
                     compile_error.set(Some(diag.clone()));
                     if is_rep {
                         assistant_open.set(true);
@@ -1364,8 +1419,8 @@ pub fn LaTeXStudio(
             compiling.set(false);
             if pending_auto_compile.get_untracked() {
                 pending_auto_compile.set(false);
-                // Only re-run queued auto-compile after a successful compile (never loop on errors/timeouts)
-                if succeeded && auto_compile.get_untracked() {
+                // Run queued work after a success or a superseded result, never retry the same failure.
+                if can_run_queued && auto_compile.get_untracked() {
                     run_compile_impl(
                         compiling,
                         repairing,
@@ -1602,6 +1657,32 @@ pub fn LaTeXStudio(
         name_prompt.set(None);
     };
 
+    let open_file = move |file_id: String| {
+        // Updating the workspace can rebuild the row and drop its active DOM listener.
+        wasm_bindgen_futures::spawn_local(async move {
+            let Some(mut next_ws) = workspace.try_get_untracked() else { return };
+            if find_file_location(&next_ws.tree, &file_id).is_none() {
+                return;
+            }
+            mobile_pane.set("editor");
+            if next_ws.active_file_id.as_deref() == Some(file_id.as_str()) {
+                return;
+            }
+            cancel_auto_compile_timer();
+            next_ws.active_file_id = Some(file_id);
+            if cloud_save_timer.get_untracked().is_some() {
+                persist_ws(next_ws, HashSet::new());
+            } else {
+                save_ws_cache_only(&next_ws);
+                workspace.set(next_ws);
+            }
+            compile_error.set(None);
+            if auto_compile.get_untracked() {
+                run_compile_quiet();
+            }
+        });
+    };
+
     let render_file_row = move |file: LatexFileNode, depth: usize| {
         let fid = file.id.clone();
         let fid_open = file.id.clone();
@@ -1627,45 +1708,12 @@ pub fn LaTeXStudio(
                 style=format!("padding-left: {}px;", 8 + depth * 16)
                 role="button"
                 tabindex="0"
-                on:click=move |_| {
-                    cancel_auto_compile_timer();
-                    let had_pending = cloud_save_timer.get_untracked().is_some();
-                    if had_pending {
-                        let mut next_ws = workspace.get_untracked();
-                        next_ws.active_file_id = Some(fid_open.clone());
-                        persist_ws(next_ws, HashSet::new());
-                    } else {
-                        workspace.update(|ws| {
-                            ws.active_file_id = Some(fid_open.clone());
-                            save_ws_cache_only(ws);
-                        });
-                    }
-                    compile_error.set(None);
-                    mobile_pane.set("editor");
-                    if auto_compile.get_untracked() {
-                        run_compile_quiet();
-                    }
-                }
+                on:click=move |_| open_file(fid_open.clone())
                 on:keydown=move |ev: web_sys::KeyboardEvent| {
+                    if ev.is_composing() || ev.key_code() == 229 { return; }
                     if ev.key() == "Enter" || ev.key() == " " {
                         ev.prevent_default();
-                        cancel_auto_compile_timer();
-                        let had_pending = cloud_save_timer.get_untracked().is_some();
-                        if had_pending {
-                            let mut next_ws = workspace.get_untracked();
-                            next_ws.active_file_id = Some(fid_open_key.clone());
-                            persist_ws(next_ws, HashSet::new());
-                        } else {
-                            workspace.update(|ws| {
-                                ws.active_file_id = Some(fid_open_key.clone());
-                                save_ws_cache_only(ws);
-                            });
-                        }
-                        compile_error.set(None);
-                        mobile_pane.set("editor");
-                        if auto_compile.get_untracked() {
-                            run_compile_quiet();
-                        }
+                        open_file(fid_open_key.clone());
                     }
                 }
             >
@@ -2028,7 +2076,8 @@ pub fn LaTeXStudio(
             let total = tasks.len();
             let mut zip = ZipBuilder::new();
             let mut ok_count = 0usize;
-            let mut failed: Vec<String> = Vec::new();
+            let mut skipped_empty = 0usize;
+            let mut failed_count = 0usize;
 
             for (idx, (rel_path, tex_src, ctx_files)) in tasks.into_iter().enumerate() {
                 batch_pdf_busy.set(Some(format!("Compiling {}/{total}…", idx + 1)));
@@ -2043,23 +2092,21 @@ pub fn LaTeXStudio(
                         zip.add_file(&pdf_path, compiled.bytes);
                         ok_count += 1;
                     }
-                    Err(_) => {
-                        failed.push(rel_path);
-                    }
+                    Err(diag) if diag.kind == CompileDiagnosticKind::NoPages => skipped_empty += 1,
+                    Err(_) => failed_count += 1,
                 }
             }
             batch_pdf_busy.set(None);
             if ok_count > 0 {
                 let bytes = zip.finish();
                 let _ = download_bytes(&bytes, "application/zip", &format!("{stem}-pdfs.zip"));
-                if failed.is_empty() {
+                if failed_count == 0 && skipped_empty == 0 {
                     toast.success(format!("Compiled & exported {ok_count} PDF(s) as ZIP."));
                 } else {
-                    toast.info(format!(
-                        "Exported {ok_count} PDF(s); {} failed to compile.",
-                        failed.len()
-                    ));
+                    toast.info(format!("Exported {ok_count} PDF(s); {skipped_empty} had no pages, {failed_count} failed to compile."));
                 }
+            } else if failed_count == 0 {
+                toast.info("The selected files had no pages to export.");
             } else {
                 toast.error("None of the selected files compiled into a PDF.");
             }
@@ -2754,8 +2801,9 @@ pub fn LaTeXStudio(
                         />
                     </div>
 
-                    {move || (assistant_open.get() && active_location.get().is_some()).then(|| view! {
+                    {move || (assistant_open.get() && active_file_id.get().is_some()).then(|| view! {
                         <LaTeXRepairAssistant
+                            active_file_id=active_file_id
                             file_name=active_fname_sig
                             source=active_source_sig
                             context_files=active_ctx_files_sig
@@ -2818,11 +2866,15 @@ pub fn LaTeXStudio(
                                     } else {
                                         prev_log
                                     };
-                                    let repairable = is_displayable_compiler_log(&effective_log);
+                                    let kind = if has_fatal_tex_error(&effective_log) {
+                                        CompileDiagnosticKind::Syntax
+                                    } else {
+                                        CompileDiagnosticKind::Other
+                                    };
                                     compile_error.set(Some(CompileDiagnostic {
                                         message: res.message,
                                         log: effective_log,
-                                        repairable,
+                                        kind,
                                     }));
                                 }
                             })
@@ -2915,10 +2967,25 @@ pub fn LaTeXStudio(
                                 let has_prev_pdf = compiled_pdf.get().is_some();
                                 let has_log = is_displayable_compiler_log(&diag.log);
                                 let timed_out = is_compiler_timeout(&diag.log);
-                                let show_repair_ui = diag.repairable && has_log;
+                                let show_repair_ui = diag.repairable() && has_log;
                                 let is_transient = !show_repair_ui && !has_log && !repairing.get();
 
-                                if is_transient && has_prev_pdf {
+                                if diag.kind == CompileDiagnosticKind::NoPages && !compiling.get() {
+                                    view! {
+                                        <div class="latex-preview-empty" role="status">
+                                            <Icon kind=IconKind::FileCode2 size=30 />
+                                            <p>"No pages to preview yet."</p>
+                                            <small>{diag.message}</small>
+                                        </div>
+                                    }.into_any()
+                                } else if diag.kind == CompileDiagnosticKind::NoPages {
+                                    view! {
+                                        <div class="latex-preview-empty" role="status">
+                                            <Icon kind=IconKind::RefreshCcw size=26 class="spinner" />
+                                            <p>"Compiling your document…"</p>
+                                        </div>
+                                    }.into_any()
+                                } else if is_transient && has_prev_pdf {
                                     let banner_title = if !online.get() {
                                         "Offline — showing last compiled PDF"
                                     } else if timed_out {
