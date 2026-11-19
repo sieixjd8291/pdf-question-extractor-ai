@@ -16,8 +16,8 @@ const MAX_TEX_BYTES: usize = 4 * 1024 * 1024;
 const REMOTE_COMPILER_URL: &str = "https://latex.ytotech.com/builds/sync";
 const FALLBACK_REMOTE_COMPILER_URL: &str = "https://texlive.net/cgi-bin/latexcgi";
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const PRIMARY_REMOTE_TIMEOUT: Duration = Duration::from_secs(20);
-const FALLBACK_REMOTE_TIMEOUT: Duration = Duration::from_secs(24);
+const PRIMARY_REMOTE_TIMEOUT: Duration = Duration::from_secs(35);
+const FALLBACK_REMOTE_TIMEOUT: Duration = Duration::from_secs(45);
 const UPSTREAM_COOLDOWN: Duration = Duration::from_secs(60);
 const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(600);
 const SUCCESS_CACHE_MAX: usize = 24;
@@ -133,6 +133,15 @@ fn needs_unicode_engine(log: &str) -> bool {
     re.is_match(log)
 }
 
+fn is_remote_env_or_package_error(log: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)File `[^']+\.(?:sty|cls|def|fd|clo|cfg|tex)' not found|can't find file|cannot find|font.*(?:missing|unavailable)|failed to (?:download|load)|format file|TeX capacity exceeded|out of memory|signal:\s*killed")
+            .unwrap()
+    });
+    re.is_match(log)
+}
+
 async fn run_process(cmd: &str, args: &[&str], cwd: &Path, timeout: Duration) -> (i32, String, bool) {
     let mut command = Command::new(cmd);
     command
@@ -205,7 +214,7 @@ fn remote_client() -> &'static Client {
         Client::builder()
             .user_agent("pdf-studio/1.0")
             .connect_timeout(REMOTE_CONNECT_TIMEOUT)
-            .timeout(Duration::from_secs(28))
+            .timeout(Duration::from_secs(50))
             .build()
             .expect("valid remote compiler client")
     })
@@ -282,7 +291,7 @@ fn compile_remote_texlive<'a>(
                 }
 
                 let log = String::from_utf8_lossy(&bytes).into_owned();
-                if looks_like_tex_log(&log) {
+                if looks_like_tex_log(&log) && has_fatal_tex_error(&log) {
                     if !tried_unicode_fallback
                         && compiler == "pdflatex"
                         && needs_unicode_engine(&log)
@@ -514,6 +523,19 @@ pub fn compile_remote<'a>(
                 clear_ytotech_cooldown();
                 if !tried_fallback && compiler == "pdflatex" && needs_unicode_engine(&log) {
                     return compile_remote(tex, files, "xelatex", true).await;
+                }
+
+                // If primary upstream failed due to a missing package/font/capacity limit
+                // or returned a truncated log without a fatal TeX error, fall back to
+                // texlive.net (full TeX Live) before claiming a syntax error.
+                if is_remote_env_or_package_error(&log) || !has_fatal_tex_error(&log) {
+                    let backup = compile_remote_texlive(tex, files, compiler, false, false).await;
+                    if backup.status_code == 200 || backup.status_code == 422 {
+                        return backup;
+                    }
+                    if !has_fatal_tex_error(&log) {
+                        return backup;
+                    }
                 }
 
                 CompileOutcome {
