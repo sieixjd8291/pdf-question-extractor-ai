@@ -176,7 +176,6 @@ async fn compile_latex_source(
                                 });
                             let repairable = status == 422
                                 && !log.trim().is_empty()
-                                && has_fatal_tex_error(&log)
                                 && !is_compiler_timeout(&log);
                             return Err(CompileDiagnostic {
                                 message: msg,
@@ -623,6 +622,13 @@ fn LaTeXRepairAssistant(
         status_msg.set("Automatic repair stopped. Your source is unchanged.".to_string());
     };
 
+    // Clear stale assistant status/error messages once compilation succeeds
+    Effect::new(move |_| {
+        if diagnostic.get().is_none() && !repairing.get_untracked() {
+            error_msg.set(String::new());
+        }
+    });
+
     // Abort in-flight automatic repair if auto_repair setting is turned off
     Effect::new(move |_| {
         if !auto_repair.get() && automatic_session.get_untracked() && repairing.get_untracked() {
@@ -653,11 +659,18 @@ fn LaTeXRepairAssistant(
         abort_ctrl.set_value(Some(ctrl));
         automatic_session.set(automatic);
 
-        let initial_source = source.get_untracked();
-        let mut curr_source = initial_source.clone();
+        let mut expected_source = source.get_untracked();
+        let mut curr_source = expected_source.clone();
         let fname = file_name.get_untracked();
         let ctx_files = context_files.get_untracked();
-        let mut curr_msg: String = diag.message.chars().take(2000).collect();
+        let mut curr_msg: String = {
+            let trimmed = diag.message.trim();
+            if trimmed.is_empty() {
+                "Compilation failed".to_string()
+            } else {
+                trimmed.chars().take(2000).collect()
+            }
+        };
         let mut curr_log: String = {
             let chars: Vec<char> = diag.log.chars().collect();
             let skip = chars.len().saturating_sub(16_000);
@@ -673,12 +686,14 @@ fn LaTeXRepairAssistant(
             let mut remaining = LATEX_MAX_AUTO_REPAIRS;
             let mut model_offset = 0usize;
             let mut total_applied = 0usize;
+            let mut http_rounds = 0usize;
+            const MAX_HTTP_ROUNDS: usize = 6;
 
             loop {
                 if signal.aborted() {
                     break;
                 }
-                if source.get_untracked() != initial_source {
+                if source.get_untracked() != expected_source {
                     error_msg.set("Your project changed during repair. Compile the latest source and try again.".to_string());
                     break;
                 }
@@ -686,6 +701,7 @@ fn LaTeXRepairAssistant(
                     error_msg.set("You're offline. AI repair needs an internet connection — try again once you reconnect.".to_string());
                     break;
                 }
+                http_rounds += 1;
                 let req = LatexRepairRequest {
                     source: curr_source.clone(),
                     file_name: fname.clone(),
@@ -710,10 +726,21 @@ fn LaTeXRepairAssistant(
                                 if signal.aborted() {
                                     break;
                                 }
+                                let made_progress = res.repairs > 0 || res.source != curr_source;
                                 total_applied += res.repairs;
                                 repair_rounds.set(total_applied);
                                 curr_source = res.source.clone();
-                                if res.success || res.continue_repair != Some(true) || remaining <= 1 {
+
+                                let should_stop = res.success
+                                    || res.continue_repair != Some(true)
+                                    || remaining <= 1
+                                    || http_rounds >= MAX_HTTP_ROUNDS
+                                    || !made_progress;
+
+                                // Always sync updated source/diagnostics into the editor so partial fixes are never lost
+                                expected_source = res.source.clone();
+
+                                if should_stop {
                                     res.repairs = total_applied;
                                     if res.success {
                                         status_msg.set(res.message.clone());
@@ -723,10 +750,21 @@ fn LaTeXRepairAssistant(
                                     on_apply_repair.run(res);
                                     break;
                                 }
+
+                                // Apply intermediate progress before continuing
+                                on_apply_repair.run(res.clone());
+
                                 remaining = remaining.saturating_sub(res.repairs.max(1));
                                 model_offset = res.model_offset.unwrap_or(0);
-                                curr_msg = res.message;
-                                curr_log = res.log;
+                                let next_msg = res.message.trim();
+                                if !next_msg.is_empty() {
+                                    curr_msg = next_msg.chars().take(2000).collect();
+                                }
+                                if !res.log.trim().is_empty() {
+                                    let chars: Vec<char> = res.log.chars().collect();
+                                    let skip = chars.len().saturating_sub(16_000);
+                                    curr_log = chars[skip..].iter().collect();
+                                }
                             }
                             Err(_) => {
                                 error_msg.set("Unexpected response from /api/latex-repair.".to_string());
@@ -1029,6 +1067,20 @@ pub fn LaTeXStudio(
     let batch_pdf_busy = RwSignal::new(Option::<String>::None);
     let auth_modal_open = RwSignal::new(false);
     let auth_modal_mode = RwSignal::new(AuthMode::SignIn);
+
+    // Keep account popover and cloud status clean on login/logout transitions
+    Effect::new(move |_| {
+        let signed_in = auth.user.get().is_some();
+        account_menu_open.set(false);
+        if signed_in {
+            auth_modal_open.set(false);
+            if cloud_status.get_untracked() == "local" {
+                cloud_status.set("synced");
+            }
+        } else {
+            cloud_status.set("local");
+        }
+    });
     let profile_open = RwSignal::new(false);
     let confirm_clear = RwSignal::new(false);
     let name_prompt = RwSignal::new(Option::<NamePrompt>::None);
@@ -1115,7 +1167,12 @@ pub fn LaTeXStudio(
             .get_untracked()
             .map(|(_, f)| f.content)
             .unwrap_or_default();
-        let sig = format!("{}::{}", src_now.len(), &diag.log[diag.log.len().saturating_sub(512)..]);
+        let log_tail: String = {
+            let chars: Vec<char> = diag.log.chars().collect();
+            let skip = chars.len().saturating_sub(512);
+            chars[skip..].iter().collect()
+        };
+        let sig = format!("{}::{}", src_now.len(), log_tail);
         if last_auto_repair_sig.get_untracked() == sig {
             return;
         }
@@ -2679,15 +2736,31 @@ pub fn LaTeXStudio(
                                                     duration_ms: res.duration_ms,
                                                 }));
                                                 compile_error.set(None);
+                                                pending_auto_compile.set(false);
+                                                if let Some((proj, file)) = active_location.get_untracked() {
+                                                    let ctx = collect_project_context_files(&proj, &file.id);
+                                                    last_compiled_sig.set(Some(compute_compile_signature(&res.source, &ctx)));
+                                                }
                                                 toast.success(res.message);
                                             }
                                         }
                                     }
                                 } else {
+                                    let prev_log = compile_error
+                                        .get_untracked()
+                                        .map(|d| d.log)
+                                        .unwrap_or_default();
+                                    let effective_log = if res.log.trim().is_empty() {
+                                        prev_log
+                                    } else {
+                                        res.log.clone()
+                                    };
+                                    let repairable = !effective_log.trim().is_empty()
+                                        && !is_compiler_timeout(&effective_log);
                                     compile_error.set(Some(CompileDiagnostic {
                                         message: res.message,
-                                        log: res.log.clone(),
-                                        repairable: !res.log.trim().is_empty(),
+                                        log: effective_log,
+                                        repairable,
                                     }));
                                 }
                             })

@@ -1420,13 +1420,13 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 
 @media (max-width: 720px) {
-  .header-inner { padding: 8px 12px; flex-wrap: nowrap; gap: 8px; }
-  .brand { min-width: 0; }
-  .brand > div { font-size: 14.5px; white-space: nowrap; }
+  .header-inner { padding: 8px 10px; flex-wrap: wrap; row-gap: 6px; column-gap: 8px; }
+  .brand { min-width: 0; overflow: hidden; flex: 1 1 auto; }
+  .brand > div { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .brand small { display: none; }
-  .brand-icon { width: 28px; height: 28px; }
-  .header-actions { flex: initial; }
-  .mode-nav { width: auto; max-width: none; min-width: 0; margin-left: auto; }
+  .brand-icon { width: 28px; height: 28px; flex-shrink: 0; }
+  .header-actions { flex: 0 0 auto; gap: 4px; }
+  .mode-nav { width: auto; max-width: none; min-width: 0; flex-shrink: 0; }
   .mode-nav button { min-width: 0; min-height: 32px; gap: 5px; padding: 0 10px; font-size: 12.5px; }
   .header-actions .icon-button { min-width: 34px; min-height: 34px; width: 34px; height: 34px; }
   .latex-toolbar { row-gap: 8px; }
@@ -1621,12 +1621,14 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .latex-side-tools {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 8px;
   border-bottom: 1px solid var(--line);
 }
 .latex-side .btn-sm { min-height: 30px; }
-.latex-file-count { margin-left: auto; font-size: 11.5px; font-weight: 500; color: var(--secondary); white-space: nowrap; }
+.latex-file-count { font-size: 11.5px; font-weight: 500; color: var(--secondary); white-space: nowrap; }
 
 .latex-tree { flex: 1; min-height: 0; overflow: auto; padding: 6px 4px; }
 .latex-tree-row {
@@ -2017,168 +2019,101 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   outline-offset: 3px;
 }
 
-@media (max-width: 600px) {
-  .latex-toolbar > .field-group { width: 100%; min-width: 0; }
-  .latex-toolbar .latex-toolbar-actions,
-  .latex-toolbar .latex-toolbar-files {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    justify-items: center;
-    align-items: start;
-    gap: 4px;
-    padding-bottom: 20px;
-  }
-  .latex-toolbar-actions > *,
-  .latex-toolbar-files .auth-header-toggle { flex-shrink: 0; }
-  .latex-toolbar .latex-toolbar-files .auth-header-toggle {
-    display: contents;
-  }
-  .latex-toolbar-actions .btn-sm,
-  .latex-toolbar-actions .chip-btn,
-  .latex-toolbar-files .auth-header-toggle button,
-  .latex-toolbar-files .latex-account-profile,
-  .latex-toolbar-files > button {
-    min-height: 44px;
-    height: 44px;
-    min-width: 44px;
-    width: 44px;
-    position: relative;
-    margin-inline: 0;
-    padding: 0;
-    border-radius: 14px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0;
-    font-size: 12px;
-    white-space: nowrap;
-  }
-  .latex-toolbar .latex-toolbar-files .auth-header-toggle button {
-    border-radius: 14px;
-    background: var(--surface);
-    border: 1px solid var(--line);
-  }
-  .latex-toolbar-actions > button > svg,
-  .latex-toolbar-files .auth-header-toggle button > svg,
-  .latex-toolbar-files > button > svg {
-    display: block;
-    width: 18px;
-    height: 18px;
-  }
-  .latex-toolbar-actions > button > span,
-  .latex-toolbar-files .auth-header-toggle button > span,
-  .latex-toolbar-files > button > span {
-    display: block;
-    position: absolute;
-    top: calc(100% + 5px);
-    left: 50%;
-    transform: translateX(-50%);
-    color: var(--ink);
-    font-size: 10px;
-    font-weight: 500;
-    line-height: 14px;
-    white-space: nowrap;
-  }
-}
-
-@media (max-width: 600px) {
-  .latex-toolbar .latex-toolbar-files {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    justify-items: center;
-    align-items: start;
-    gap: 4px;
-    padding-bottom: 20px;
-  }
-  .latex-toolbar-files > button {
-    flex-shrink: 0;
-    background: var(--surface);
-    border: 1px solid var(--line);
-    position: relative;
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    min-height: 44px;
-    margin-inline: 0;
-    padding: 0;
-    border-radius: 14px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0;
-  }
-  .latex-toolbar-files > button > svg { width: 18px; height: 18px; }
-  .latex-toolbar-files > button > span {
-    display: block;
-    position: absolute;
-    top: calc(100% + 5px);
-    left: 50%;
-    transform: translateX(-50%);
-    color: var(--ink);
-    font-size: 10px;
-    font-weight: 500;
-    line-height: 14px;
-    white-space: nowrap;
-  }
-  .latex-toolbar-files .latex-doc {
-    padding: 0 !important;
-    border-radius: 14px !important;
-    gap: 0 !important;
-    background: var(--surface) !important;
-    border: 1px solid var(--line) !important;
-  }
-  .latex-toolbar-files .latex-doc > svg:last-child { display: none; }
-  .latex-toolbar-files .latex-doc > span {
-    max-width: 54px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-}
-
 .latex-rename-caption,
 .latex-mobile-caption { display: none; }
 
 @media (max-width: 600px) {
+  .latex-studio {
+    padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+    gap: 8px;
+    overflow: hidden;
+  }
   .latex-studio .latex-toolbar {
     background: var(--surface);
-    padding: 10px 8px 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    padding: 8px;
+    flex-direction: column;
+    align-items: stretch;
     gap: 8px;
+  }
+  .latex-toolbar > .field-group {
+    width: 100%;
+    min-width: 0;
   }
   .latex-toolbar .latex-toolbar-files,
   .latex-toolbar .latex-toolbar-actions {
-    grid-template-columns: repeat(5, 54px);
-    justify-content: start;
-    column-gap: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding-bottom: 0;
   }
-  .latex-toolbar .latex-toolbar-files:has(.auth-header-toggle) {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    column-gap: 4px;
-  }
-  .latex-toolbar-files > .latex-tool-icon { display: none; }
   .latex-toolbar .latex-toolbar-files {
-    padding-bottom: 20px;
+    padding-bottom: 8px;
     border-bottom: 1px solid var(--line);
   }
-  .latex-toolbar .latex-toolbar-actions { padding-bottom: 20px; }
-  .latex-toolbar-files .latex-doc > span {
-    max-width: 54px;
-    overflow: visible;
+  .latex-toolbar-files > .latex-tool-icon { display: none; }
+  .latex-toolbar-actions > *,
+  .latex-toolbar-files > * { flex-shrink: 0; }
+  .latex-toolbar-actions .btn-sm,
+  .latex-toolbar-actions .chip-btn,
+  .latex-toolbar-files > button {
+    position: static;
+    min-height: 36px;
+    height: auto;
+    width: auto;
+    min-width: 0;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-size: 12px;
+    white-space: nowrap;
   }
-  .latex-filename-caption {
-    display: block;
-    max-width: 54px;
+  .latex-toolbar-files .latex-doc {
+    max-width: 150px;
+    overflow: hidden;
+  }
+  .latex-toolbar-files .latex-doc > span {
+    max-width: 110px;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  .latex-rename-caption {
-    display: block;
-    font-size: 10px;
-    line-height: 14px;
-    color: var(--ink);
-    font-weight: 500;
+  .latex-toolbar-files .auth-header-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+  }
+  .latex-toolbar-files .auth-header-toggle button {
+    min-height: 34px;
+    height: auto;
+    width: auto;
+    padding: 5px 9px;
+    font-size: 12px;
+    gap: 4px;
+  }
+  .latex-toolbar-files .latex-account-profile {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: var(--r-sm);
+  }
+  .latex-toolbar-files > div:has(.latex-account-profile) {
+    margin-left: auto;
   }
   .latex-desktop-caption { display: none; }
   .latex-mobile-caption { display: inline; }
+  .latex-pane-head {
+    min-height: auto;
+    padding: 8px 10px;
+    gap: 6px;
+  }
 }
 
 /* Import Modal */
@@ -2221,27 +2156,38 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   background: var(--accent-soft) !important;
 }
 
-/* Account Dropdown & Cloud Sync — positioned (and centered on the account
-   chip) via inline fixed styles set when the menu opens; these base rules
-   are only the pre-measurement fallback frame. */
+/* Account Dropdown & Cloud Sync — anchored right so it never clips off-viewport */
 .account-menu-popover {
   position: absolute;
   top: calc(100% + 6px);
-  left: 50%;
-  right: auto;
-  transform: translateX(-50%);
+  right: 0;
+  left: auto;
+  transform: none;
   width: 270px;
-  max-width: calc(100vw - 16px);
+  max-width: calc(100vw - 24px);
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 8px;
   box-shadow: 0 8px 24px -8px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.04);
-  z-index: 60;
+  z-index: 120;
   padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   animation: fadeIn 0.15s ease-out;
+}
+@media (max-width: 600px) {
+  .account-menu-popover {
+    position: fixed;
+    top: 108px;
+    right: 12px;
+    left: auto;
+    transform: none;
+    width: min(290px, calc(100vw - 24px));
+    max-height: calc(100dvh - 130px);
+    overflow-y: auto;
+    z-index: 140;
+  }
 }
 /* The mobile toolbar turns its buttons into icon tiles; the account menu
    lives inside that toolbar, so restore normal button shapes here. */
@@ -3597,6 +3543,35 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 .scanner-slider { display: grid; grid-template-columns: 74px 1fr; align-items: center; gap: 10px; font-size: 12.8px; color: var(--secondary); }
 .scanner-slider input[type="range"] { width: 100%; accent-color: var(--accent); }
 .scanner-side-note { margin: 0; font-size: 12px; color: var(--secondary); line-height: 1.5; padding: 0 4px; }
+
+/* Mobile non-overlap safeguards across feature apps (Scanner, Book Mapper, Question Extractor, Modals) */
+@media (max-width: 720px) {
+  .scanner-page {
+    padding: 12px 10px calc(24px + env(safe-area-inset-bottom, 0px));
+    gap: 10px;
+  }
+  .scanner-erase-bar,
+  .scanner-hardness-drawer,
+  .document-bar,
+  .document-actions {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .scanner-erase-sep { display: none; }
+  .scanner-erase-actions {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .modal-panel {
+    width: calc(100vw - 20px);
+    max-width: calc(100vw - 20px);
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+  }
+}
 
 /* Page strip */
 .scanner-strip { display: flex; gap: 10px; overflow-x: auto; padding: 4px 2px 8px; }

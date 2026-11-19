@@ -17,8 +17,14 @@ use crate::pdf_interop::{
     detect_questions_hybrid, encode_data_url, extract_pdf_page_text, open_pdf_document,
     render_pdf_page_jpeg_bytes, run_book_mapping_on_pdf,
 };
-use crate::storage::{detect_in_app_browser, load_local_workspace, load_settings, next_uid, now_ms};
-use crate::supabase::{provide_auth_context, record_and_sync_activity, use_auth};
+use crate::storage::{
+    detect_in_app_browser, load_local_workspace, load_settings, next_uid, now_ms,
+    save_local_workspace,
+};
+use crate::supabase::{
+    install_broadcast_listener, load_cloud_workspace, provide_auth_context,
+    provision_cloud_workspace, record_and_sync_activity, use_auth,
+};
 use crate::theme::init_theme;
 use crate::tools::assignment_maker::AssignmentMaker;
 use crate::tools::book_mapper::BookChapterMapperView;
@@ -31,6 +37,8 @@ use pdf_studio_core::types::{
     ActivityEntry, ActivityStatus, AppMode, BookMappingResult, PageData, PageStatus,
     QuestionDetection, QuestionValidation, ToolMode,
 };
+use pdf_studio_core::workspace::merge_workspaces;
+use std::collections::HashMap;
 use wasm_bindgen_futures::JsFuture;
 
 #[component]
@@ -45,6 +53,52 @@ pub fn App() -> impl IntoView {
     let app_mode = RwSignal::new(AppMode::Dashboard);
     let opened_project_id = RwSignal::new(Option::<String>::None);
     let workspace = RwSignal::new(load_local_workspace());
+    let cloud_synced_uid = RwSignal::new(Option::<String>::None);
+
+    // Multi-tab BroadcastChannel listener active across Dashboard & LaTeX Studio
+    install_broadcast_listener(move |remote_uid, remote_state, _updated_ms| {
+        if let Some(curr_u) = auth.user.get_untracked() {
+            if curr_u.uid == remote_uid {
+                workspace.update(|local| {
+                    let merged = merge_workspaces(local, &remote_state, &HashMap::new());
+                    save_local_workspace(&merged);
+                    *local = merged;
+                });
+            }
+        }
+    });
+
+    // Immediately load & merge cloud workspace on login from any screen (Dashboard, LaTeX Studio, or Header)
+    Effect::new(move |_| {
+        let Some(u) = auth.user.get() else {
+            cloud_synced_uid.set(None);
+            return;
+        };
+        if cloud_synced_uid.get_untracked().as_deref() == Some(u.uid.as_str()) {
+            return;
+        }
+        let uid = u.uid.clone();
+        let email = u.email.clone();
+        cloud_synced_uid.set(Some(uid.clone()));
+
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut loaded = load_cloud_workspace(&uid).await;
+            if loaded.as_ref().map(|(ws, _)| ws.tree.is_empty()).unwrap_or(true) {
+                let seed = load_local_workspace();
+                let _ = provision_cloud_workspace(&uid, email.as_deref(), Some(&seed)).await;
+                loaded = load_cloud_workspace(&uid).await;
+            }
+            if let Some((cloud_ws, tombstones)) = loaded {
+                if !cloud_ws.tree.is_empty() {
+                    workspace.update(|local| {
+                        let merged = merge_workspaces(local, &cloud_ws, &tombstones);
+                        save_local_workspace(&merged);
+                        *local = merged;
+                    });
+                }
+            }
+        });
+    });
 
     // Shared document & processing state across Book Mapper & Question Extractor
     let file_name = RwSignal::new(Option::<String>::None);

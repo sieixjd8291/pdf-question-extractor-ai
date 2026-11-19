@@ -164,12 +164,15 @@ pub fn has_fatal_tex_error(log: &str) -> bool {
 
     let bang = BANG_RE.get_or_init(|| Regex::new(r"(?m)^!\s+\S").unwrap());
     let fatal = FATAL_RE.get_or_init(|| {
-        Regex::new(r"(?i)Fatal error occurred|Emergency stop|No pages of output").unwrap()
+        Regex::new(
+            r"(?i)Fatal error occurred|Emergency stop|No pages of output|LaTeX Error:|Package .+ Error:|Runaway argument\?|Paragraph ended before|TeX capacity exceeded|Undefined control sequence|Missing .* inserted|File `.*' not found",
+        )
+        .unwrap()
     });
     let file_line = FILE_LINE_RE.get_or_init(|| Regex::new(r"(?m)^.+:\d+:\s+\S.*$").unwrap());
     let file_line_hint = FILE_LINE_HINT_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)-file-line-error|Undefined control sequence|Missing .* inserted|File `.*' not found",
+            r"(?i)-file-line-error|Undefined control sequence|Missing .* inserted|File `.*' not found|LaTeX Error:|Environment .+ undefined|Extra \}|Too many \}",
         )
         .unwrap()
     });
