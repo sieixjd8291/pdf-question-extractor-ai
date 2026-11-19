@@ -59,6 +59,20 @@ fn compute_compile_signature(file_id: &str, tex: &str, context_files: &[LatexCon
     format!("{:016x}:{}", h.finish(), tex.len())
 }
 
+fn collect_project_context_files(
+    proj: &LatexProjectNode,
+    exclude_file_id: &str,
+) -> Vec<LatexContextFile> {
+    proj.files
+        .iter()
+        .filter(|f| f.id != exclude_file_id)
+        .map(|f| LatexContextFile {
+            name: f.name.clone(),
+            content: f.content.clone(),
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct CompiledPdfData {
     bytes: Vec<u8>,
@@ -2739,7 +2753,11 @@ pub fn LaTeXStudio(
                                                 pending_auto_compile.set(false);
                                                 if let Some((proj, file)) = active_location.get_untracked() {
                                                     let ctx = collect_project_context_files(&proj, &file.id);
-                                                    last_compiled_sig.set(Some(compute_compile_signature(&res.source, &ctx)));
+                                                    last_compiled_sig.set(Some(compute_compile_signature(
+                                                        &file.id,
+                                                        &res.source,
+                                                        &ctx,
+                                                    )));
                                                 }
                                                 toast.success(res.message);
                                             }
