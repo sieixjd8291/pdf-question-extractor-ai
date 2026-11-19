@@ -115,12 +115,8 @@ async fn compile_latex_source(
     })
     .to_string();
 
-    let mut last_diag: Option<CompileDiagnostic> = None;
-
-    // Route all compilation through same-origin `/api/latex-compile` (never direct cross-origin
-    // requests to `latex.ytotech.com` which fail CORS preflight). Retry once on transient
-    // 502/503/network failures so the server's upstream cooldown routes cleanly to backup.
-    for attempt in 0..2 {
+    // Failover belongs to the API. Reposting here starts a second compilation job.
+    {
         if signal.map(|s| s.aborted()).unwrap_or(false) {
             return Err(CompileDiagnostic {
                 message: "LaTeX compilation timed out. Please try again.".to_string(),
@@ -152,13 +148,11 @@ async fn compile_latex_source(
         match JsFuture::from(win.fetch_with_request(&req)).await {
             Ok(resp_val) => {
                 let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() else {
-                    last_diag = Some(CompileDiagnostic {
-                        message: "LaTeX compiler returned an invalid response. Your source was not changed."
-                            .to_string(),
+                    return Err(CompileDiagnostic {
+                        message: "LaTeX compiler returned an invalid response. Your source was not changed.".to_string(),
                         log: String::new(),
                         repairable: false,
                     });
-                    continue;
                 };
 
                 if resp.ok() {
@@ -190,13 +184,11 @@ async fn compile_latex_source(
                             }
                         }
                     }
-                    last_diag = Some(CompileDiagnostic {
-                        message: "LaTeX compiler returned an invalid PDF response. Your source was not changed."
-                            .to_string(),
+                    return Err(CompileDiagnostic {
+                        message: "LaTeX compiler returned an invalid PDF response. Your source was not changed.".to_string(),
                         log: String::new(),
                         repairable: false,
                     });
-                    continue;
                 }
 
                 let status = resp.status();
@@ -250,17 +242,7 @@ async fn compile_latex_source(
                     && !log.trim().is_empty()
                     && !is_compiler_timeout(&log);
 
-                let diag = CompileDiagnostic {
-                    message: msg,
-                    log,
-                    repairable,
-                };
-
-                if attempt == 0 && matches!(status, 502 | 503) {
-                    last_diag = Some(diag);
-                    continue;
-                }
-                return Err(diag);
+                Err(CompileDiagnostic { message: msg, log, repairable })
             }
             Err(_) => {
                 if signal.map(|s| s.aborted()).unwrap_or(false) {
@@ -271,22 +253,14 @@ async fn compile_latex_source(
                         repairable: false,
                     });
                 }
-                last_diag = Some(CompileDiagnostic {
-                    message: "Could not reach the LaTeX compilation service. Check your connection and try again. Your source was not changed."
-                        .to_string(),
+                Err(CompileDiagnostic {
+                    message: "Could not reach the LaTeX compilation service. Check your connection and try again. Your source was not changed.".to_string(),
                     log: String::new(),
                     repairable: false,
-                });
+                })
             }
         }
     }
-
-    Err(last_diag.unwrap_or_else(|| CompileDiagnostic {
-        message: "No LaTeX compiler reachable. Check your connection and try again. Your source was not changed."
-            .to_string(),
-        log: String::new(),
-        repairable: false,
-    }))
 }
 
 /* --------------------------------------------------------------------------
@@ -817,7 +791,7 @@ fn LaTeXRepairAssistant(
                         {
                             "The assistant applies all safe fixes together, recompiles, and automatically handles newly revealed errors in the same session."
                         } else if diag.is_some() {
-                            "The last failure was a compiler service or network error, not a LaTeX syntax error. Retry Compile once the service responds."
+                            "No repairable syntax error was reported. Check the compiler details in Preview before retrying; your source has not been changed."
                         } else {
                             "No compilation errors to fix. Compile your document first if you have made changes."
                         }
@@ -1192,16 +1166,8 @@ pub fn LaTeXStudio(
             return;
         }
         if compiling.get_untracked() {
-            if quiet {
-                pending_auto_compile.set(true);
-                return;
-            }
-            // Manual compile supersedes any stuck in-flight compile
-            compile_abort_ctrl.update_value(|slot| {
-                if let Some(ctrl) = slot.take() {
-                    ctrl.abort();
-                }
-            });
+            if quiet { pending_auto_compile.set(true); }
+            return;
         }
         let Some((proj, file)) = active_location.get_untracked() else {
             if !quiet {
@@ -1252,8 +1218,7 @@ pub fn LaTeXStudio(
                     CLIENT_COMPILE_TIMEOUT_MS,
                 )
                 .ok();
-            cb.forget();
-            handle
+            handle.map(|id| (id, cb))
         } else {
             None
         };
@@ -1265,13 +1230,20 @@ pub fn LaTeXStudio(
 
         wasm_bindgen_futures::spawn_local(async move {
             let outcome = compile_latex_source(&tex, &ctx_files, abort_signal.as_ref()).await;
-            if let (Some(win), Some(h)) = (web_sys::window(), timeout_handle) {
-                win.clear_timeout_with_handle(h);
+            if let (Some(win), Some((id, _callback))) = (web_sys::window(), timeout_handle) {
+                win.clear_timeout_with_handle(id);
             }
-            if compile_seq.get_untracked() != my_seq {
+            if compile_seq.try_get_untracked() != Some(my_seq) {
+                if let Ok(unused) = outcome { revoke_blob_url(&unused.url); }
                 return;
             }
             compile_abort_ctrl.set_value(None);
+            if !active_location.with_untracked(|loc| loc.as_ref().is_some_and(|(_, file)| file.id == fid)) {
+                if let Ok(unused) = outcome { revoke_blob_url(&unused.url); }
+                compiling.set(false);
+                pending_auto_compile.set(false);
+                return;
+            }
 
             let succeeded = match outcome {
                 Ok(res) => {
@@ -1390,6 +1362,7 @@ pub fn LaTeXStudio(
         auto_compile_gen.update(|g| *g = g.wrapping_add(1));
     };
 
+    let debounce_callback = StoredValue::new_local(None::<wasm_bindgen::closure::Closure<dyn FnMut()>>);
     let schedule_auto_compile = move || {
         if !auto_compile.get_untracked() {
             return;
@@ -1408,8 +1381,8 @@ pub fn LaTeXStudio(
                 1200,
             ) {
                 auto_compile_timer.set(Some(id));
+                debounce_callback.set_value(Some(cb));
             }
-            cb.forget();
         }
     };
 
@@ -2657,6 +2630,7 @@ pub fn LaTeXStudio(
                                 }
                             }
                             on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                if ev.is_composing() || ev.key_code() == 229 { return; }
                                 if (ev.ctrl_key() || ev.meta_key()) && ev.key() == "Enter" {
                                     ev.prevent_default();
                                     run_compile();
@@ -2847,7 +2821,7 @@ pub fn LaTeXStudio(
                                 let has_log = is_displayable_compiler_log(&diag.log);
                                 let timed_out = is_compiler_timeout(&diag.log);
                                 let show_repair_ui = diag.repairable && has_log;
-                                let is_transient = !show_repair_ui && !repairing.get();
+                                let is_transient = !show_repair_ui && !has_log && !repairing.get();
 
                                 if is_transient && has_prev_pdf {
                                     let banner_title = if !online.get() {
@@ -2855,7 +2829,7 @@ pub fn LaTeXStudio(
                                     } else if timed_out {
                                         "Compilation timed out — showing last compiled PDF"
                                     } else {
-                                        "Compiler service unavailable — showing last compiled PDF"
+                                        "Compilation did not finish — showing last compiled PDF"
                                     };
                                     let banner_msg = if !online.get() {
                                         "Your edits are saved on this device. Press Retry once you reconnect."
@@ -2934,8 +2908,10 @@ pub fn LaTeXStudio(
                                                         "LaTeX syntax error"
                                                     } else if timed_out {
                                                         "Compilation timed out"
+                                                    } else if has_log {
+                                                        "Compiler requirements not met"
                                                     } else {
-                                                        "Compiler service unavailable"
+                                                        "Compilation did not finish"
                                                     }}
                                                 </strong>
                                                 {move || (repairing.get() || show_repair_ui).then(|| view! {
