@@ -88,6 +88,13 @@ struct CompileDiagnostic {
     repairable: bool,
 }
 
+fn is_displayable_compiler_log(log: &str) -> bool {
+    let trimmed = log.trim();
+    !trimmed.is_empty()
+        && !is_compiler_timeout(trimmed)
+        && !(trimmed.starts_with('{') && trimmed.ends_with('}'))
+}
+
 async fn compile_latex_source(
     tex: &str,
     context_files: &[LatexContextFile],
@@ -565,7 +572,7 @@ fn LaTeXRepairAssistant(
             && !compiling.get()
             && diagnostic
                 .get()
-                .map(|d| d.repairable && !d.log.trim().is_empty())
+                .map(|d| d.repairable && is_displayable_compiler_log(&d.log))
                 .unwrap_or(false)
     });
 
@@ -783,11 +790,15 @@ fn LaTeXRepairAssistant(
                         } else if compiling.get() {
                             "Waiting for compiler output…"
                         } else if timed_out {
-                            "The compiler timed out. Retry compilation and let the assistant fix any TeX errors it finds."
-                        } else if diag.as_ref().map(|d| d.repairable).unwrap_or(false) {
+                            "The compiler timed out before producing a TeX error log. Retry Compile first."
+                        } else if diag
+                            .as_ref()
+                            .map(|d| d.repairable && is_displayable_compiler_log(&d.log))
+                            .unwrap_or(false)
+                        {
                             "The assistant applies all safe fixes together, recompiles, and automatically handles newly revealed errors in the same session."
                         } else if diag.is_some() {
-                            "This failure has no repairable compiler log. Check compiler availability and try compiling again."
+                            "The last failure was a compiler service or network error, not a LaTeX syntax error. Retry Compile once the service responds."
                         } else {
                             "No compilation errors to fix. Compile your document first if you have made changes."
                         }
@@ -2710,14 +2721,16 @@ pub fn LaTeXStudio(
                                     let prev_log = compile_error
                                         .get_untracked()
                                         .map(|d| d.log)
+                                        .filter(|l| is_displayable_compiler_log(l))
                                         .unwrap_or_default();
-                                    let effective_log = if res.log.trim().is_empty() {
-                                        prev_log
-                                    } else {
+                                    let effective_log = if is_displayable_compiler_log(&res.log)
+                                        || is_compiler_timeout(&res.log)
+                                    {
                                         res.log.clone()
+                                    } else {
+                                        prev_log
                                     };
-                                    let repairable = !effective_log.trim().is_empty()
-                                        && !is_compiler_timeout(&effective_log);
+                                    let repairable = is_displayable_compiler_log(&effective_log);
                                     compile_error.set(Some(CompileDiagnostic {
                                         message: res.message,
                                         log: effective_log,
@@ -2811,7 +2824,68 @@ pub fn LaTeXStudio(
                                     </div>
                                 }.into_any()
                             } else if let Some(diag) = compile_error.get() {
-                                if !online.get() && !repairing.get() {
+                                let has_prev_pdf = compiled_pdf.get().is_some();
+                                let has_log = is_displayable_compiler_log(&diag.log);
+                                let timed_out = is_compiler_timeout(&diag.log);
+                                let show_repair_ui = diag.repairable && has_log;
+                                let is_transient = !show_repair_ui && !repairing.get();
+
+                                if is_transient && has_prev_pdf {
+                                    let banner_title = if !online.get() {
+                                        "Offline — showing last compiled PDF"
+                                    } else if timed_out {
+                                        "Compilation timed out — showing last compiled PDF"
+                                    } else {
+                                        "Compiler service unavailable — showing last compiled PDF"
+                                    };
+                                    let banner_msg = if !online.get() {
+                                        "Your edits are saved on this device. Press Retry once you reconnect."
+                                            .to_string()
+                                    } else {
+                                        diag.message.clone()
+                                    };
+                                    view! {
+                                        <div style="display: flex; flex-direction: column; height: 100%; min-height: 0;">
+                                            <div class="latex-error" role="status" style="margin: 12px 12px 0 12px; flex-shrink: 0;">
+                                                <div class="latex-error-head">
+                                                    {if !online.get() {
+                                                        view! { <Icon kind=IconKind::WifiOff size=16 /> }.into_any()
+                                                    } else {
+                                                        view! { <Icon kind=IconKind::AlertCircle size=16 /> }.into_any()
+                                                    }}
+                                                    <strong>{banner_title}</strong>
+                                                    <button
+                                                        type="button"
+                                                        class="btn secondary btn-sm"
+                                                        disabled=move || compiling.get()
+                                                        on:click=move |_| run_compile()
+                                                    >
+                                                        <Icon kind=IconKind::RefreshCcw size=13 />
+                                                        {move || if compiling.get() { "Compiling…" } else { "Retry" }}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn quiet btn-sm"
+                                                        aria-label="Dismiss status banner"
+                                                        on:click=move |_| compile_error.set(None)
+                                                    >
+                                                        <Icon kind=IconKind::X size=13 />
+                                                    </button>
+                                                </div>
+                                                <p>{banner_msg}</p>
+                                            </div>
+                                            <div style="flex: 1; min-height: 0;">
+                                                <LaTeXPdfViewer
+                                                    pdf_bytes=pdf_bytes_sig
+                                                    sync_mode=sync_mode
+                                                    sync_scroll_lock=sync_scroll_lock
+                                                    editor_ref=editor_ref
+                                                    gutter_ref=gutter_ref
+                                                />
+                                            </div>
+                                        </div>
+                                    }.into_any()
+                                } else if !online.get() && !repairing.get() {
                                     view! {
                                         <div class="latex-error">
                                             <div class="latex-error-head">
@@ -2822,12 +2896,13 @@ pub fn LaTeXStudio(
                                         </div>
                                     }.into_any()
                                 } else {
-                                    let log_tail: String = {
+                                    let log_tail: String = if has_log {
                                         let chars: Vec<char> = diag.log.chars().collect();
                                         let skip = chars.len().saturating_sub(6000);
                                         chars[skip..].iter().collect()
+                                    } else {
+                                        String::new()
                                     };
-                                    let show_repair_ui = diag.repairable;
                                     let diag_msg = diag.message.clone();
                                     view! {
                                         <div class="latex-error">
@@ -2837,9 +2912,11 @@ pub fn LaTeXStudio(
                                                     {move || if repairing.get() {
                                                         "Repairing your document"
                                                     } else if show_repair_ui {
-                                                        "PDF preview pending"
+                                                        "LaTeX syntax error"
+                                                    } else if timed_out {
+                                                        "Compilation timed out"
                                                     } else {
-                                                        "Compilation unavailable"
+                                                        "Compiler service unavailable"
                                                     }}
                                                 </strong>
                                                 {move || (repairing.get() || show_repair_ui).then(|| view! {
@@ -2855,7 +2932,18 @@ pub fn LaTeXStudio(
                                                         "Repair status"
                                                     </button>
                                                 })}
-                                                {(!diag.log.is_empty()).then(|| view! {
+                                                {move || (!repairing.get() && !show_repair_ui).then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class="btn secondary btn-sm"
+                                                        disabled=move || compiling.get()
+                                                        on:click=move |_| run_compile()
+                                                    >
+                                                        <Icon kind=IconKind::RefreshCcw size=13 />
+                                                        {move || if compiling.get() { "Compiling…" } else { "Retry compile" }}
+                                                    </button>
+                                                })}
+                                                {has_log.then(|| view! {
                                                     <button
                                                         type="button"
                                                         class="btn quiet btn-sm"
@@ -2869,16 +2957,13 @@ pub fn LaTeXStudio(
                                                 {move || if repairing.get() {
                                                     "The assistant is fixing errors and recompiling automatically.".to_string()
                                                 } else if show_repair_ui {
-                                                    "The document has not compiled yet. Open Repair status to continue or inspect the compiler details.".to_string()
+                                                    "LaTeX compilation failed with syntax errors. Open Repair status to fix them or inspect the compiler log.".to_string()
                                                 } else {
                                                     diag_msg.clone()
                                                 }}
                                             </p>
-                                            {move || (show_log.get() && !log_tail.is_empty()).then(|| view! {
-                                                <>
-                                                    <p>{diag.message.clone()}</p>
-                                                    <pre class="latex-log" aria-label="Compiler output">{log_tail.clone()}</pre>
-                                                </>
+                                            {move || (show_log.get() && has_log).then(|| view! {
+                                                <pre class="latex-log" aria-label="Compiler output">{log_tail.clone()}</pre>
                                             })}
                                         </div>
                                     }.into_any()
