@@ -8,15 +8,6 @@ pub mod theme;
 pub mod tools;
 pub mod workspace_actions;
 
-/// Re-exported pure-Rust WASM engines linked across all studio tools.
-pub mod engines {
-    pub use handwriting_engine as handwriting;
-    pub use pdf_studio_core as core;
-    pub use pdf_studio_cv as cv;
-    pub use pdf_studio_export as export;
-    pub use pdf_studio_orient as orient;
-}
-
 #[cfg(target_arch = "wasm32")]
 static WASM_APP_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

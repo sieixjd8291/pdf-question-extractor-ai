@@ -6,7 +6,7 @@ license.workspace = true
 description = "100% pure-Rust Cam Scanner CV & pixel engine (SuperScan, Magic, Grayscale, 6-point de-warp, paper-model clean-up eraser) for WebAssembly"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 path = "src/lib.rs"
 
 [dependencies]
