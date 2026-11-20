@@ -3,21 +3,17 @@ pub mod latex_handler;
 pub mod latex_repair_handler;
 
 use ai_handlers::{
-    analyze_page_handler, detect_chapter_title_handler, detect_orientation_handler,
-    gemini_model_chain, map_book_chapters_handler, resolve_api_key, transcribe_handwriting_handler,
-    validate_crop_handler, validate_gemini_key_handler, AiHandlerResult, ApiError,
+    analyze_page_handler, detect_chapter_title_handler, gemini_model_chain, resolve_api_key,
+    transcribe_handwriting_handler, AiHandlerResult, ApiError,
 };
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Multipart};
+use axum::extract::DefaultBodyLimit;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use base64::Engine as _;
 use latex_handler::compile_latex;
 use latex_repair_handler::automatically_repair_latex;
 use pdf_studio_core::latex_repair::LatexContextFile;
-use pdf_studio_orient::{analyze_and_correct_buffer_orientation, OrientationEngineOptions};
 use serde_json::{json, Value};
 
 fn extract_request_key(headers: &HeaderMap) -> Option<String> {
@@ -74,30 +70,6 @@ async fn analyze_page_route(headers: HeaderMap, Json(body): Json<Value>) -> Resp
     ai_response(analyze_page_handler(&body, &key).await)
 }
 
-async fn detect_orientation_route(headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let key = match resolve_key_from_headers(&headers) {
-        Ok(k) => k,
-        Err(e) => return ai_response(Err(e)),
-    };
-    ai_response(detect_orientation_handler(&body, &key).await)
-}
-
-async fn validate_crop_route(headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let key = match resolve_key_from_headers(&headers) {
-        Ok(k) => k,
-        Err(e) => return ai_response(Err(e)),
-    };
-    ai_response(validate_crop_handler(&body, &key).await)
-}
-
-async fn map_book_chapters_route(headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let key = match resolve_key_from_headers(&headers) {
-        Ok(k) => k,
-        Err(e) => return ai_response(Err(e)),
-    };
-    ai_response(map_book_chapters_handler(&body, &key).await)
-}
-
 async fn detect_chapter_title_route(headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let key = match resolve_key_from_headers(&headers) {
         Ok(k) => k,
@@ -112,121 +84,6 @@ async fn transcribe_handwriting_route(headers: HeaderMap, Json(body): Json<Value
         Err(e) => return ai_response(Err(e)),
     };
     ai_response(transcribe_handwriting_handler(&body, &key).await)
-}
-
-async fn validate_gemini_key_route(headers: HeaderMap) -> Response {
-    let Ok(key) = resolve_key_from_headers(&headers) else {
-        return Json(json!({ "valid": false, "error": "No API key provided." })).into_response();
-    };
-    ai_response(Ok(validate_gemini_key_handler(&key).await))
-}
-
-async fn local_orient_route(headers: HeaderMap, body: Bytes) -> Response {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let mut image_bytes: Option<Vec<u8>> = None;
-    let mut skip_rotated_buffer = false;
-
-    if content_type.starts_with("multipart/form-data") {
-        let req = axum::http::Request::builder()
-            .header(header::CONTENT_TYPE, content_type)
-            .body(axum::body::Body::from(body))
-            .unwrap();
-        if let Ok(mut mp) =
-            <Multipart as axum::extract::FromRequest<()>>::from_request(req, &()).await
-        {
-            while let Ok(Some(field)) = mp.next_field().await {
-                let name = field.name().unwrap_or("").to_string();
-                if name == "image" {
-                    if let Ok(b) = field.bytes().await {
-                        image_bytes = Some(b.to_vec());
-                    }
-                } else if name == "rotatedBuffer" || name == "returnRotatedBuffer" {
-                    if let Ok(t) = field.text().await {
-                        if t.trim().eq_ignore_ascii_case("false") {
-                            skip_rotated_buffer = true;
-                        }
-                    }
-                }
-            }
-        }
-    } else if let Ok(json_body) = serde_json::from_slice::<Value>(&body) {
-        if let Some(b64) = json_body.get("imageBase64").and_then(Value::as_str) {
-            let stripped = b64
-                .split_once(";base64,")
-                .map(|(_, d)| d)
-                .unwrap_or(b64);
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(stripped.trim()) {
-                image_bytes = Some(decoded);
-            }
-        }
-        if json_body.get("rotatedBuffer") == Some(&Value::Bool(false))
-            || json_body.get("rotatedBuffer").and_then(Value::as_str) == Some("false")
-            || json_body.get("returnRotatedBuffer") == Some(&Value::Bool(false))
-        {
-            skip_rotated_buffer = true;
-        }
-    }
-
-    let Some(buf) = image_bytes.filter(|b| !b.is_empty()) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "success": false,
-                "error": "No image buffer provided. Send multipart form-data \"image\" or JSON \"imageBase64\"."
-            })),
-        )
-            .into_response();
-    };
-
-    let opts = OrientationEngineOptions {
-        return_rotated_buffer: !skip_rotated_buffer,
-        ..Default::default()
-    };
-
-    let res = tokio::task::spawn_blocking(move || analyze_and_correct_buffer_orientation(&buf, &opts))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r);
-
-    match res {
-        Ok(r) => {
-            let corrected_b64 = r.corrected_buffer.as_ref().map(|b| {
-                format!(
-                    "data:image/jpeg;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(b)
-                )
-            });
-            Json(json!({
-                "success": true,
-                "detectedRotation": r.detected_rotation,
-                "confidence": r.confidence,
-                "isSideways": r.is_sideways,
-                "textAxis": r.text_axis,
-                "periodicityRatio": r.periodicity_ratio,
-                "horizontalPeriodicityScore": r.horizontal_periodicity_score,
-                "verticalPeriodicityScore": r.vertical_periodicity_score,
-                "ascenderPolarityScore": r.ascender_polarity_score,
-                "roi": r.roi,
-                "reason": r.reason,
-                "votes": r.votes,
-                "exifApplied": r.exif_applied,
-                "inkCoverage": r.ink_coverage,
-                "elapsedMs": r.elapsed_ms,
-                "needsRotation": r.detected_rotation.as_u16() != 0,
-                "correctedBase64": corrected_b64,
-            }))
-            .into_response()
-        }
-        Err(err_msg) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "success": false, "error": err_msg })),
-        )
-            .into_response(),
-    }
 }
 
 async fn latex_compile_route(Json(body): Json<Value>) -> Response {
@@ -287,16 +144,11 @@ pub fn build_api_router() -> Router {
     Router::new()
         .route("/api/health", get(health_route))
         .route("/api/analyze-page", post(analyze_page_route))
-        .route("/api/detect-orientation", post(detect_orientation_route))
-        .route("/api/local-orient", post(local_orient_route))
-        .route("/api/validate-crop", post(validate_crop_route))
-        .route("/api/map-book-chapters", post(map_book_chapters_route))
         .route("/api/detect-chapter-title", post(detect_chapter_title_route))
         .route(
             "/api/transcribe-handwriting",
             post(transcribe_handwriting_route),
         )
-        .route("/api/validate-gemini-key", post(validate_gemini_key_route))
         .route("/api/latex-compile", post(latex_compile_route))
         .route("/api/latex-repair", post(latex_repair_route))
         .route("/api/{*rest}", any(api_not_found))
@@ -312,7 +164,7 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn axum_router_serves_health_and_json_404_and_local_orient() {
+    async fn axum_router_serves_health_and_json_404() {
         let app = build_api_router();
 
         // 1. GET /api/health
@@ -334,7 +186,6 @@ mod tests {
 
         // 2. Unknown /api/unknown -> 404 JSON
         let res404 = app
-            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/does-not-exist")
@@ -344,19 +195,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res404.status(), StatusCode::NOT_FOUND);
-
-        // 3. POST /api/local-orient without image -> 400 JSON
-        let res400 = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/local-orient")
-                    .header("content-type", "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res400.status(), StatusCode::BAD_REQUEST);
     }
 }

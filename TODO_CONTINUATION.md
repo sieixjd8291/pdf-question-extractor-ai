@@ -9,10 +9,10 @@ Remove completely unused files and dead/obsolete code from the pure-Rust PDF Stu
 - [x] Task 2: Remove dead C-ABI WASM exports and unused `cdylib` crate types
   - [x] Remove `layout_for`, `cv_alloc`, `cv_free`, `cv_detect_document_quad`, `cv_enhance_rgba` from `crates/pdf-studio-cv/src/lib.rs` and change `crate-type` to `["rlib"]` in `crates/pdf-studio-cv/Cargo.toml`
   - [x] Remove `OUT_F32`, `OUT_U8`, `layout_for`, and all `hw_*` C-ABI functions from `rust/handwriting-engine/src/lib.rs` and change `crate-type` to `["rlib"]` in `rust/handwriting-engine/Cargo.toml`
-- [ ] Task 3: Remove uncalled backend API routes & handlers (`crates/pdf-studio-api`)
-  - [ ] Remove `/api/validate-crop`, `/api/map-book-chapters`, `/api/detect-orientation`, `/api/local-orient`, `/api/validate-gemini-key` routes/tests from `crates/pdf-studio-api/src/lib.rs`
-  - [ ] Remove corresponding handler functions from `crates/pdf-studio-api/src/ai_handlers.rs`
-  - [ ] Remove unused `pdf-studio-orient` (and any other now-unused deps like `base64`/`Multipart`) from `crates/pdf-studio-api/Cargo.toml` if unused
+- [x] Task 3: Remove uncalled backend API routes & handlers (`crates/pdf-studio-api`)
+  - [x] Remove `/api/validate-crop`, `/api/map-book-chapters`, `/api/detect-orientation`, `/api/local-orient`, `/api/validate-gemini-key` routes/tests from `crates/pdf-studio-api/src/lib.rs`
+  - [x] Remove corresponding handler functions from `crates/pdf-studio-api/src/ai_handlers.rs`
+  - [x] Remove unused `pdf-studio-orient` (and any other now-unused deps like `base64`/`Multipart`) from `crates/pdf-studio-api/Cargo.toml` if unused
 - [ ] Task 4: Prune unused CV helpers and unused `IconKind` variants
   - [ ] Remove test-only `prepare_local_edges` / `detect_document_quad_rgba` (and their dead helpers/tests) in `crates/pdf-studio-cv/src/edge_detector.rs` and `crates/pdf-studio-cv/src/lib.rs`
   - [ ] Remove `#[allow(dead_code)]` and unused `IconKind` variants from `crates/pdf-studio-web/src/icons.rs`
@@ -22,4 +22,5 @@ Remove completely unused files and dead/obsolete code from the pure-Rust PDF Stu
 - Edited `crates/pdf-studio-vercel/Cargo.toml`, `crates/pdf-studio-web/src/lib.rs`, `.gitignore`
 - Edited `crates/pdf-studio-cv/src/lib.rs`, `crates/pdf-studio-cv/Cargo.toml`
 - Edited `rust/handwriting-engine/src/lib.rs`, `rust/handwriting-engine/Cargo.toml`
-- Verification: `cargo` unavailable in sandbox; `git diff --check` passed (exit 0). Local/CI `cargo check` & `cargo test` still required.
+- Edited `crates/pdf-studio-api/Cargo.toml`, `crates/pdf-studio-api/src/lib.rs`, `crates/pdf-studio-api/src/ai_handlers.rs`
+- Verification: `cargo` unavailable in sandbox; `git diff --check` pending for Task 3. Local/CI `cargo check` & `cargo test` still required.
