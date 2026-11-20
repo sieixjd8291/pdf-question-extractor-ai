@@ -246,7 +246,7 @@ pub fn export_project_zip(project: &LatexProjectNode) -> Result<String, String> 
     for file in &project.files {
         let entry_path = file.name.trim_start_matches('/');
         if !entry_path.is_empty() {
-            zip.add_file(entry_path, file.content.as_bytes());
+            zip.add_file(entry_path, file.content.as_bytes().to_vec());
         }
     }
     let bytes = zip.finish();
