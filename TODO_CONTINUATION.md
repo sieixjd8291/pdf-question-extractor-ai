@@ -17,8 +17,8 @@ Restructure LaTeX Studio file management cleanly:
 - [x] Task 3: Clean Tool-Launcher Dashboard (`crates/pdf-studio-web/src/components/dashboard.rs` & `app.rs`)
   - [x] Remove embedded projects/folders browser, dialogs, and search from `Dashboard` so it renders only the 5 tool launcher cards cleanly
   - [x] Ensure clicking LaTeX Studio enters `AppMode::LatexStudio` with `opened_project_id = None`
-- [ ] Task 4: Dedicated Projects Hub (`crates/pdf-studio-web/src/components/latex_projects_hub.rs` & `components/mod.rs`)
-  - [ ] Build `LatexProjectsHub` with left folder rail, search/sort toolbar, project table, Move-to-Folder modal, Rename/Delete/Import modals, and `Import local` cloud merge
+- [x] Task 4: Dedicated Projects Hub (`crates/pdf-studio-web/src/components/latex_projects_hub.rs` & `components/mod.rs`)
+  - [x] Build `LatexProjectsHub` with left folder rail, search/sort toolbar, project table, Move-to-Folder modal, Rename/Delete/Import modals, and `Import local` cloud merge
 - [ ] Task 5: Scoped LaTeX Studio Editor & Styles (`crates/pdf-studio-web/src/tools/latex_studio.rs` & `crates/pdf-studio-web/styles/`)
   - [ ] Render `LatexProjectsHub` when `opened_project_id.is_none()` and scoped single-project IDE when `Some(id)`
   - [ ] Replace global multi-project sidebar with single-project virtual folder tree, `← Projects` breadcrumb/switcher, and `main_file_id` compile target
@@ -27,5 +27,6 @@ Restructure LaTeX Studio file management cleanly:
 ## Changes & Verification
 - Task 1: Updated `crates/pdf-studio-core/src/workspace.rs` (`main_file_id`, `resolve_main_file_id`, `set_project_main_file`, relative-path + companion-ext `sanitize_file_name`) and struct literals in `archive_import.rs`, `lib.rs`, `storage.rs`.
 - Task 2: Added `crates/pdf-studio-web/src/workspace_actions.rs` and exported in `lib.rs`.
-- Task 3: Simplified `crates/pdf-studio-web/src/components/dashboard.rs` to a pure 5-card tool launcher; removed unused `handle_open_project` and extra `<Dashboard />` props in `crates/pdf-studio-web/src/app.rs` (`request_mode_change` sets `opened_project_id = None`).
-- Verification: pending `git diff --check` (`cargo` unavailable in sandbox).
+- Task 3: Simplified `crates/pdf-studio-web/src/components/dashboard.rs` to a pure 5-card tool launcher; removed unused `handle_open_project` and extra `<Dashboard />` props in `crates/pdf-studio-web/src/app.rs`.
+- Task 4: Added `crates/pdf-studio-web/src/components/latex_projects_hub.rs` (`LatexProjectsHub` with folder rail, search/sort toolbar, project table, Move-to-Folder modal, Rename/Delete/Import modals, `Import local` cloud merge, ZIP export) and exported it in `crates/pdf-studio-web/src/components/mod.rs`.
+- Verification: `git diff --check` (`cargo` unavailable in sandbox).
