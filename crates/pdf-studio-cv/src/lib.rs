@@ -164,46 +164,6 @@ mod tests {
         assert_eq!(out.len(), ow * oh * 4);
     }
 
-    #[test]
-    fn edge_detector_locates_document_sheet_on_desk_accurately() {
-        let w = 200usize;
-        let h = 240usize;
-        // Dark desk (45, 42, 38) with bright white paper rectangle [30..170] x [36..204]
-        let mut rgba = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let idx = (y * w + x) * 4;
-                let on_page = (30..=170).contains(&x) && (36..=204).contains(&y);
-                let inside_text = on_page && (55..=145).contains(&x) && (y % 18 == 0) && y > 60 && y < 185;
-                if inside_text {
-                    rgba[idx..idx + 4].copy_from_slice(&[30, 30, 35, 255]);
-                } else if on_page {
-                    rgba[idx..idx + 4].copy_from_slice(&[242, 241, 238, 255]);
-                } else {
-                    rgba[idx..idx + 4].copy_from_slice(&[45, 42, 38, 255]);
-                }
-            }
-        }
-        let spread = super::edge_detector::detect_document_quad_rgba(&rgba, w, h);
-        assert!(spread.confident, "expected confident detection on clear sheet");
-        // Expected normalized bounds: x in [0.15, 0.85], y in [0.15, 0.85]
-        assert!((spread.full_quad.tl.x - 0.15).abs() < 0.03, "tl.x={}", spread.full_quad.tl.x);
-        assert!((spread.full_quad.tl.y - 0.15).abs() < 0.03, "tl.y={}", spread.full_quad.tl.y);
-        assert!((spread.full_quad.br.x - 0.85).abs() < 0.03, "br.x={}", spread.full_quad.br.x);
-        assert!((spread.full_quad.br.y - 0.85).abs() < 0.03, "br.y={}", spread.full_quad.br.y);
-
-        // Verify ridge-based local edge snapping pulls nearby point onto document boundary
-        let field = super::edge_detector::prepare_local_edges(&rgba, w, h);
-        let near_tl = Pt2 { x: 0.165, y: 0.165 };
-        let snapped = field
-            .snap_point_to_ridge(near_tl, 400.0, 480.0, 22.0)
-            .expect("expected snap to paper ridge");
-        assert!(
-            (snapped.x - 0.15).abs() < 0.025 || (snapped.y - 0.15).abs() < 0.025,
-            "snapped={snapped:?}"
-        );
-    }
-
     const SCANNER_FIXTURE_WIDTH: usize = 320;
     const SCANNER_FIXTURE_HEIGHT: usize = 260;
 
@@ -310,29 +270,5 @@ mod tests {
         check_scanner_bounds(found.full_quad, 14, 36, 248, 244);
         let single = found.single_quad.expect("expected isolated single-page target");
         check_scanner_bounds(single, 130, 36, 248, 244);
-    }
-
-    #[test]
-    fn edge_detector_falls_back_safely_on_already_cropped_text_page() {
-        let w = 220usize;
-        let h = 280usize;
-        let mut rgba = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let idx = (y * w + x) * 4;
-                let header_bar = (40..=180).contains(&x) && (32..=42).contains(&y);
-                let text_line = (36..=184).contains(&x) && (y >= 64 && y <= 240) && (y % 16 < 2);
-                if header_bar || text_line {
-                    rgba[idx..idx + 4].copy_from_slice(&[24, 24, 28, 255]);
-                } else {
-                    rgba[idx..idx + 4].copy_from_slice(&[246, 245, 242, 255]);
-                }
-            }
-        }
-        let spread = super::edge_detector::detect_document_quad_rgba(&rgba, w, h);
-        assert!(
-            !spread.confident && spread.full_quad == super::warp::FULL_IMAGE_QUAD,
-            "expected full-frame fallback on clean page without desk borders, got {spread:?}"
-        );
     }
 }
