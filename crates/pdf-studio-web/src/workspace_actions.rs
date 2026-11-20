@@ -252,6 +252,6 @@ pub fn export_project_zip(project: &LatexProjectNode) -> Result<String, String> 
     let bytes = zip.finish();
     let stem = sanitize_export_stem(&project.name);
     let filename = format!("{stem}.zip");
-    download_bytes(&bytes, &filename, "application/zip");
+    download_bytes(&bytes, "application/zip", &filename)?;
     Ok(filename)
 }
