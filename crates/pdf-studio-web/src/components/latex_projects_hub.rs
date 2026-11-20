@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HubFilter {
+    AllFolders,
     All,
     Unfiled,
     Folder(String),
@@ -83,7 +84,7 @@ pub fn LatexProjectsHub(
     let toast = use_toast();
     let auth = use_auth();
 
-    let filter = RwSignal::new(HubFilter::All);
+    let filter = RwSignal::new(HubFilter::AllFolders);
     let sort_by = RwSignal::new(SortBy::UpdatedDesc);
     let query = RwSignal::new(String::new());
     let name_dialog = RwSignal::new(Option::<NameDialogState>::None);
@@ -148,7 +149,7 @@ pub fn LatexProjectsHub(
         let _ = delete_node_in_workspace(workspace, user, &prompt.id);
         if prompt.is_folder {
             if matches!(filter.get_untracked(), HubFilter::Folder(ref fid) if fid == &prompt.id) {
-                filter.set(HubFilter::All);
+                filter.set(HubFilter::AllFolders);
             }
         }
         delete_prompt.set(None);
@@ -180,6 +181,10 @@ pub fn LatexProjectsHub(
                 <div class="hub-rail-group">
                     {move || {
                         let tree = workspace.get().tree;
+                        let folder_count = tree
+                            .iter()
+                            .filter(|n| matches!(n, LatexRootNode::Folder(_)))
+                            .count();
                         let total_projects: usize = tree
                             .iter()
                             .map(|n| match n {
@@ -193,6 +198,17 @@ pub fn LatexProjectsHub(
                             .count();
                         let curr = filter.get();
                         view! {
+                            <button
+                                type="button"
+                                class=if curr == HubFilter::AllFolders { "hub-rail-item active" } else { "hub-rail-item" }
+                                on:click=move |_| filter.set(HubFilter::AllFolders)
+                            >
+                                <span class="hub-rail-item-label">
+                                    <Icon kind=IconKind::FolderOpen size=15 />
+                                    <span>"All folders"</span>
+                                </span>
+                                <span class="hub-rail-count">{folder_count}</span>
+                            </button>
                             <button
                                 type="button"
                                 class=if curr == HubFilter::All { "hub-rail-item active" } else { "hub-rail-item" }
@@ -323,6 +339,7 @@ pub fn LatexProjectsHub(
                     <div class="hub-header-title">
                         <h1>
                             {move || match filter.get() {
+                                HubFilter::AllFolders => "All folders".to_string(),
                                 HubFilter::All => "All projects".to_string(),
                                 HubFilter::Unfiled => "Unfiled projects".to_string(),
                                 HubFilter::Folder(fid) => workspace
@@ -439,6 +456,171 @@ pub fn LatexProjectsHub(
                         let active_filter = filter.get();
                         let q = query.get().trim().to_lowercase();
 
+                        if active_filter == HubFilter::AllFolders {
+                            let mut folders: Vec<LatexFolderNode> = ws
+                                .tree
+                                .iter()
+                                .filter_map(|n| match n {
+                                    LatexRootNode::Folder(f) => Some(f.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+
+                            if !q.is_empty() {
+                                folders.retain(|f| {
+                                    f.name.to_lowercase().contains(&q)
+                                        || f.projects
+                                            .iter()
+                                            .any(|p| p.name.to_lowercase().contains(&q))
+                                });
+                            }
+
+                            match sort_by.get() {
+                                SortBy::UpdatedDesc => folders.sort_by(|a, b| {
+                                    let a_ts = a.projects.iter().map(|p| p.updated_at).max().unwrap_or(0);
+                                    let b_ts = b.projects.iter().map(|p| p.updated_at).max().unwrap_or(0);
+                                    b_ts.cmp(&a_ts)
+                                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                                }),
+                                SortBy::NameAsc => folders
+                                    .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                            }
+
+                            if folders.is_empty() {
+                                let (heading, subtitle) = if !q.is_empty() {
+                                    ("No matching folders", "Try a different search term or create a new folder.")
+                                } else {
+                                    ("No folders yet", "Create a folder to organize your LaTeX projects.")
+                                };
+                                return view! {
+                                    <div class="projects-empty">
+                                        <Icon kind=IconKind::Folder size=30 />
+                                        <h2>{heading}</h2>
+                                        <p>{subtitle}</p>
+                                        {q.is_empty().then(|| view! {
+                                            <button
+                                                type="button"
+                                                class="btn primary btn-sm"
+                                                on:click=move |_| {
+                                                    open_name_dialog(NameDialogMode::NewFolder, None, "folder");
+                                                }
+                                            >
+                                                <Icon kind=IconKind::FolderPlus size=14 />
+                                                <span>"New folder"</span>
+                                            </button>
+                                        })}
+                                    </div>
+                                }.into_any();
+                            }
+
+                            return view! {
+                                <div class="hub-folders-grid" role="list" aria-label="Folders list">
+                                    {folders.into_iter().map(|folder| {
+                                        let fid_open = folder.id.clone();
+                                        let fid_ren = folder.id.clone();
+                                        let fname_ren = folder.name.clone();
+                                        let fid_del = folder.id.clone();
+                                        let fname_del = folder.name.clone();
+                                        let pcount = folder.projects.len();
+                                        let latest_ts = folder.projects.iter().map(|p| p.updated_at).max();
+                                        let updated_label = latest_ts
+                                            .map(|ts| relative_time_label(ts, now))
+                                            .unwrap_or_else(|| "Empty".to_string());
+                                        let mut preview_projects = folder.projects.clone();
+                                        preview_projects.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                                        let extra_count = preview_projects.len().saturating_sub(3);
+                                        preview_projects.truncate(3);
+
+                                        view! {
+                                            <div
+                                                class="hub-folder-card"
+                                                role="listitem"
+                                                on:click=move |_| filter.set(HubFilter::Folder(fid_open.clone()))
+                                            >
+                                                <div class="hub-folder-card-head">
+                                                    <span class="hub-folder-card-title">
+                                                        <Icon kind=IconKind::Folder size=17 />
+                                                        <span>{folder.name}</span>
+                                                    </span>
+                                                    <div class="hub-folder-card-actions" on:click=move |ev| ev.stop_propagation()>
+                                                        <button
+                                                            type="button"
+                                                            class="hub-icon-btn"
+                                                            title="Rename folder"
+                                                            aria-label="Rename folder"
+                                                            on:click=move |_| {
+                                                                open_name_dialog(NameDialogMode::Rename, Some(fid_ren.clone()), &fname_ren);
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::Pencil size=13 />
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="hub-icon-btn danger"
+                                                            title="Delete folder"
+                                                            aria-label="Delete folder"
+                                                            on:click=move |_| {
+                                                                let extra = if pcount > 0 {
+                                                                    format!("This deletes the folder and all {pcount} project{} inside it.", if pcount == 1 { "" } else { "s" })
+                                                                } else {
+                                                                    "This empty folder will be permanently deleted.".to_string()
+                                                                };
+                                                                delete_prompt.set(Some(DeletePromptState {
+                                                                    is_folder: true,
+                                                                    id: fid_del.clone(),
+                                                                    label: fname_del.clone(),
+                                                                    extra,
+                                                                }));
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::Trash2 size=13 />
+                                                        </button>
+                                                    </div>
+                                                </div>
+
+                                                <div class="hub-folder-card-projects">
+                                                    {if preview_projects.is_empty() {
+                                                        view! {
+                                                            <span class="hub-folder-card-empty">"No projects in this folder yet"</span>
+                                                        }.into_any()
+                                                    } else {
+                                                        view! {
+                                                            {preview_projects.into_iter().map(|proj| {
+                                                                let pid = proj.id.clone();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class="hub-folder-project-chip"
+                                                                        on:click=move |ev| {
+                                                                            ev.stop_propagation();
+                                                                            on_open_project.run(pid.clone());
+                                                                        }
+                                                                    >
+                                                                        <Icon kind=IconKind::FileCode2 size=13 />
+                                                                        <span>{proj.name}</span>
+                                                                    </button>
+                                                                }
+                                                            }).collect_view()}
+                                                            {(extra_count > 0).then(|| view! {
+                                                                <span class="hub-folder-card-more">
+                                                                    {format!("+{extra_count} more project{}", if extra_count == 1 { "" } else { "s" })}
+                                                                </span>
+                                                            })}
+                                                        }.into_any()
+                                                    }}
+                                                </div>
+
+                                                <div class="hub-folder-card-foot">
+                                                    <span>{format!("{pcount} project{}", if pcount == 1 { "" } else { "s" })}</span>
+                                                    <span>{updated_label}</span>
+                                                </div>
+                                            </div>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            }.into_any();
+                        }
+
                         let mut rows: Vec<ProjectRow> = Vec::new();
                         for node in &ws.tree {
                             match node {
@@ -468,7 +650,7 @@ pub fn LatexProjectsHub(
                         }
 
                         rows.retain(|r| match &active_filter {
-                            HubFilter::All => true,
+                            HubFilter::AllFolders | HubFilter::All => true,
                             HubFilter::Unfiled => r.folder_id.is_none(),
                             HubFilter::Folder(fid) => r.folder_id.as_deref() == Some(fid.as_str()),
                         });
