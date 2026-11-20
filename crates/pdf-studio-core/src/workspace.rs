@@ -20,6 +20,8 @@ pub struct LatexProjectNode {
     pub id: String,
     pub name: String,
     pub files: Vec<LatexFileNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_file_id: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -64,6 +66,8 @@ pub struct ManifestFileNode {
 pub struct ManifestProjectNode {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_file_id: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
     pub files: Vec<ManifestFileNode>,
@@ -108,16 +112,23 @@ fn strip_forbidden_chars(input: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+const ALLOWED_COMPANION_EXTS: &[&str] = &[".tex", ".bib", ".sty", ".cls", ".bst", ".txt"];
+
 pub fn sanitize_file_name(input: &str) -> String {
-    let base = strip_forbidden_chars(input);
-    if base.is_empty() {
+    let normalized = input.replace('\\', "/");
+    let mut segments: Vec<String> = normalized
+        .split('/')
+        .map(strip_forbidden_chars)
+        .filter(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        .collect();
+    let Some(last) = segments.last_mut() else {
         return String::new();
+    };
+    let lower = last.to_ascii_lowercase();
+    if !ALLOWED_COMPANION_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+        last.push_str(".tex");
     }
-    if base.to_ascii_lowercase().ends_with(".tex") {
-        base
-    } else {
-        format!("{base}.tex")
-    }
+    segments.join("/")
 }
 
 pub fn sanitize_folder_name(input: &str) -> String {
@@ -166,6 +177,7 @@ pub fn strip_file_contents(tree: &[LatexRootNode]) -> Vec<ManifestRootNode> {
     let map_proj = |p: &LatexProjectNode| ManifestProjectNode {
         id: p.id.clone(),
         name: p.name.clone(),
+        main_file_id: p.main_file_id.clone(),
         created_at: p.created_at,
         updated_at: p.updated_at,
         files: p
@@ -238,11 +250,21 @@ pub fn merge_workspaces(
                     if p.updated_at >= existing.updated_at {
                         existing.name = p.name.clone();
                         existing.updated_at = p.updated_at;
+                        if p.main_file_id.is_some() {
+                            existing.main_file_id = p.main_file_id.clone();
+                        }
                     }
+                    existing.main_file_id = existing
+                        .main_file_id
+                        .clone()
+                        .filter(|mid| merged_files.iter().any(|f| f.id == *mid));
                     existing.files = merged_files;
                 } else {
                     let mut clean = p.clone();
                     clean.files.retain(|f| !is_deleted(&f.id, f.updated_at));
+                    clean.main_file_id = clean
+                        .main_file_id
+                        .filter(|mid| clean.files.iter().any(|f| f.id == *mid));
                     map.insert(p.id.clone(), clean);
                 }
             }
@@ -511,6 +533,7 @@ pub fn fresh_workspace_with_seed(
             content,
             updated_at: now_ms,
         }],
+        main_file_id: Some(file_id.clone()),
         created_at: now_ms,
         updated_at: now_ms,
     };
@@ -550,11 +573,12 @@ pub fn add_project(
         id: proj_id,
         name,
         files: vec![LatexFileNode {
-            id: file_id,
+            id: file_id.clone(),
             name: "main.tex".to_string(),
             content: DEFAULT_BLANK_LATEX.to_string(),
             updated_at: now_ms,
         }],
+        main_file_id: Some(file_id),
         created_at: now_ms,
         updated_at: now_ms,
     };
@@ -755,6 +779,9 @@ pub fn remove_tree_node(
                     }
                 });
                 if p2.files.len() != before {
+                    if p2.main_file_id.as_deref() == Some(target_id) {
+                        p2.main_file_id = None;
+                    }
                     p2.updated_at = now_ms;
                 }
                 next.push(LatexRootNode::Project(p2));
@@ -789,6 +816,9 @@ pub fn remove_tree_node(
                         }
                     });
                     if p.files.len() != before_f {
+                        if p.main_file_id.as_deref() == Some(target_id) {
+                            p.main_file_id = None;
+                        }
                         p.updated_at = now_ms;
                         touched = true;
                     }
@@ -897,6 +927,65 @@ pub fn move_file(
         .collect()
 }
 
+pub fn resolve_main_file_id(project: &LatexProjectNode) -> Option<String> {
+    if let Some(ref mid) = project.main_file_id {
+        if project.files.iter().any(|f| f.id == *mid) {
+            return Some(mid.clone());
+        }
+    }
+    if let Some(f) = project
+        .files
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case("main.tex"))
+    {
+        return Some(f.id.clone());
+    }
+    if let Some(f) = project
+        .files
+        .iter()
+        .find(|f| f.name.to_ascii_lowercase().ends_with(".tex"))
+    {
+        return Some(f.id.clone());
+    }
+    project.files.first().map(|f| f.id.clone())
+}
+
+pub fn set_project_main_file(
+    tree: &[LatexRootNode],
+    project_id: &str,
+    file_id: &str,
+    now_ms: u64,
+) -> Vec<LatexRootNode> {
+    tree.iter()
+        .map(|node| match node {
+            LatexRootNode::Project(p) if p.id == project_id => {
+                let mut p2 = p.clone();
+                if p2.files.iter().any(|f| f.id == file_id) {
+                    p2.main_file_id = Some(file_id.to_string());
+                    p2.updated_at = now_ms;
+                }
+                LatexRootNode::Project(p2)
+            }
+            LatexRootNode::Folder(folder) => {
+                let mut f2 = folder.clone();
+                let mut touched = false;
+                for p in &mut f2.projects {
+                    if p.id == project_id && p.files.iter().any(|f| f.id == file_id) {
+                        p.main_file_id = Some(file_id.to_string());
+                        p.updated_at = now_ms;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    f2.updated_at = Some(now_ms);
+                }
+                LatexRootNode::Folder(f2)
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
 pub fn rebuild_tree_from_manifest(
     manifest_tree: &[ManifestRootNode],
     contents: &HashMap<String, String>,
@@ -904,6 +993,7 @@ pub fn rebuild_tree_from_manifest(
     let map_proj = |p: &ManifestProjectNode| LatexProjectNode {
         id: p.id.clone(),
         name: p.name.clone(),
+        main_file_id: p.main_file_id.clone(),
         created_at: p.created_at,
         updated_at: p.updated_at,
         files: p

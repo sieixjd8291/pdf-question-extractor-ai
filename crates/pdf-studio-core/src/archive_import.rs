@@ -547,6 +547,7 @@ where
                 id: proj_id.clone(),
                 name: proj_name,
                 files: proj_files,
+                main_file_id: main_file_id.clone(),
                 created_at: now_ms,
                 updated_at: now_ms,
             }));
@@ -615,6 +616,7 @@ where
                     id: pid,
                     name: sanitize_folder_name(&group_name),
                     files: p_files,
+                    main_file_id: None,
                     created_at: now_ms,
                     updated_at: now_ms,
                 });

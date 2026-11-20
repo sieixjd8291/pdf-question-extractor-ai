@@ -2,6 +2,7 @@ pub mod auth_modal;
 pub mod dashboard;
 pub mod header;
 pub mod import_modal;
+pub mod latex_projects_hub;
 pub mod modal;
 pub mod offline_banner;
 pub mod settings_modal;

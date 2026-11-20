@@ -6,6 +6,7 @@ pub mod storage;
 pub mod supabase;
 pub mod theme;
 pub mod tools;
+pub mod workspace_actions;
 
 /// Re-exported pure-Rust WASM engines linked across all studio tools.
 pub mod engines {
