@@ -1304,7 +1304,7 @@ fn LaTeXProjectEditor(
 ) -> impl IntoView {
     let toast = use_toast();
     let auth = use_auth();
-    let _online = use_online_status();
+    let online = use_online_status();
 
     let side_open = RwSignal::new(true);
     let mobile_pane = RwSignal::new("editor"); // "files" | "editor" | "preview"

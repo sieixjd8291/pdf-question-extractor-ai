@@ -9,7 +9,7 @@ use crate::components::modal::Modal;
 use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
-    auto_orient_image_bytes, close_pdf_document, detect_rgba_orientation_angle, download_bytes,
+    close_pdf_document, detect_rgba_orientation_angle, download_bytes,
     encode_data_url, normalize_exif_image_bytes, open_pdf_document,
     render_pdf_page_jpeg_bytes_capped,
 };
@@ -1946,7 +1946,7 @@ pub fn CamScanner(
         let high_q = base_jpeg_quality(&st) >= 92;
         let pdf_import_scale = if high_q { 2.0 } else { 1.6 };
         let pdf_max_edge = if high_q { 2000u32 } else { 1600u32 };
-        let pdf_jpeg_q = if high_q { 0.88 } else { 0.84 };
+        let pdf_jpeg_q: f64 = if high_q { 0.88 } else { 0.84 };
 
         if pages.get_untracked().is_empty() {
             if let Some(first) = files.first() {
