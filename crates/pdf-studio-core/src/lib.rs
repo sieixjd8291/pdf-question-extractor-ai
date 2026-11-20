@@ -22,6 +22,9 @@ mod extra_tests {
     #[test]
     fn workspace_merge_respects_tombstones_and_lww() {
         assert_eq!(sanitize_file_name("main"), "main.tex");
+        assert_eq!(sanitize_file_name("sections/ch1"), "sections/ch1.tex");
+        assert_eq!(sanitize_file_name("../refs.bib"), "refs.bib");
+        assert_eq!(sanitize_file_name("styles\\macros.sty"), "styles/macros.sty");
         assert_eq!(unique_name(&["notes.tex"], "notes.tex"), "notes-2.tex");
         assert_eq!(
             normalize_supabase_url("https://xyz.supabase.co/rest/v1/"),
@@ -33,6 +36,7 @@ mod extra_tests {
             tree: vec![LatexRootNode::Project(LatexProjectNode {
                 id: "p1".into(),
                 name: "Thesis".into(),
+                main_file_id: Some("f_keep".into()),
                 created_at: 10,
                 updated_at: 50,
                 files: vec![
@@ -57,6 +61,7 @@ mod extra_tests {
             tree: vec![LatexRootNode::Project(LatexProjectNode {
                 id: "p1".into(),
                 name: "Thesis".into(),
+                main_file_id: None,
                 created_at: 10,
                 updated_at: 30,
                 files: vec![LatexFileNode {
@@ -76,6 +81,7 @@ mod extra_tests {
             LatexRootNode::Project(p) => {
                 assert_eq!(p.files.len(), 1);
                 assert_eq!(p.files[0].content, "local_v2");
+                assert_eq!(resolve_main_file_id(p).as_deref(), Some("f_keep"));
             }
             _ => panic!("expected project"),
         }

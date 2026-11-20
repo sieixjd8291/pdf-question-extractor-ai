@@ -306,6 +306,7 @@ fn migrate_v1_workspace(raw: &str) -> Option<LatexWorkspaceState> {
             id: old.id.unwrap_or_else(|| next_uid("proj")),
             name: old.name,
             files,
+            main_file_id: None,
             created_at: old.created_at.unwrap_or(now),
             updated_at: now,
         }));
