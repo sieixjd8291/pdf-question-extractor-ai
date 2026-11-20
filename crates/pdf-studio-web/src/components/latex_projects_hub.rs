@@ -889,6 +889,7 @@ pub fn LatexProjectsHub(
                 folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                 let pid_root = md.project_id.clone();
                 let is_root = md.current_folder_id.is_none();
+                let has_folders = !folders.is_empty();
 
                 view! {
                     <div
@@ -906,10 +907,27 @@ pub fn LatexProjectsHub(
                             aria-labelledby="hub-move-title"
                             on:click=move |ev| ev.stop_propagation()
                         >
-                            <h2 id="hub-move-title">{format!("Move “{}”", md.project_name)}</h2>
-                            <div class="hub-move-list">
+                            <header class="hub-move-head">
+                                <div class="hub-move-head-copy">
+                                    <h2 id="hub-move-title">{format!("Move “{}”", md.project_name)}</h2>
+                                    <p class="hub-move-sub">"Choose a destination folder for this project."</p>
+                                </div>
                                 <button
                                     type="button"
+                                    class="hub-icon-btn hub-move-close"
+                                    title="Close"
+                                    aria-label="Close"
+                                    on:click=move |_| move_dialog.set(None)
+                                >
+                                    <span aria-hidden="true">"×"</span>
+                                </button>
+                            </header>
+
+                            <div class="hub-move-list" role="listbox" aria-label="Destination folders">
+                                <button
+                                    type="button"
+                                    role="option"
+                                    aria-selected=if is_root { "true" } else { "false" }
                                     class=if is_root { "hub-move-option active" } else { "hub-move-option" }
                                     on:click=move |_| {
                                         move_project_in_workspace(workspace, auth.user.get_untracked(), &pid_root, None);
@@ -917,19 +935,36 @@ pub fn LatexProjectsHub(
                                         toast.success("Moved project to Unfiled.");
                                     }
                                 >
-                                    <Icon kind=IconKind::Layers size=15 />
-                                    <span>"Unfiled (Root)"</span>
-                                    {is_root.then(|| view! { <Icon kind=IconKind::Check size=14 /> })}
+                                    <span class="hub-move-opt-icon">
+                                        <Icon kind=IconKind::Layers size=15 />
+                                    </span>
+                                    <span class="hub-move-opt-name">"Unfiled (Root)"</span>
+                                    <span class="hub-move-opt-right">
+                                        {is_root.then(|| view! {
+                                            <span class="hub-move-current-pill">
+                                                <Icon kind=IconKind::Check size=13 />
+                                                <span>"Current"</span>
+                                            </span>
+                                        })}
+                                    </span>
                                 </button>
+
+                                {has_folders.then(|| view! {
+                                    <div class="hub-move-section-label">"Folders"</div>
+                                })}
+
                                 {folders.into_iter().map(|f| {
                                     let is_curr = md.current_folder_id.as_deref() == Some(f.id.as_str());
                                     let pid_f = md.project_id.clone();
                                     let fid = f.id.clone();
                                     let fname = f.name.clone();
                                     let fname_toast = f.name.clone();
+                                    let pcount = f.projects.len();
                                     view! {
                                         <button
                                             type="button"
+                                            role="option"
+                                            aria-selected=if is_curr { "true" } else { "false" }
                                             class=if is_curr { "hub-move-option active" } else { "hub-move-option" }
                                             on:click=move |_| {
                                                 move_project_in_workspace(workspace, auth.user.get_untracked(), &pid_f, Some(&fid));
@@ -937,15 +972,33 @@ pub fn LatexProjectsHub(
                                                 toast.success(format!("Moved project to “{fname_toast}”."));
                                             }
                                         >
-                                            <Icon kind=IconKind::Folder size=15 />
-                                            <span>{fname}</span>
-                                            {is_curr.then(|| view! { <Icon kind=IconKind::Check size=14 /> })}
+                                            <span class="hub-move-opt-icon">
+                                                <Icon kind=if is_curr { IconKind::FolderOpen } else { IconKind::Folder } size=15 />
+                                            </span>
+                                            <span class="hub-move-opt-name">{fname}</span>
+                                            <span class="hub-move-opt-right">
+                                                {if is_curr {
+                                                    view! {
+                                                        <span class="hub-move-current-pill">
+                                                            <Icon kind=IconKind::Check size=13 />
+                                                            <span>"Current"</span>
+                                                        </span>
+                                                    }.into_any()
+                                                } else {
+                                                    view! {
+                                                        <span class="hub-move-opt-count">
+                                                            {format!("{pcount}")}
+                                                        </span>
+                                                    }.into_any()
+                                                }}
+                                            </span>
                                         </button>
                                     }
                                 }).collect_view()}
                             </div>
-                            <footer>
-                                <button type="button" class="btn quiet" on:click=move |_| move_dialog.set(None)>"Close"</button>
+
+                            <footer class="hub-move-foot">
+                                <button type="button" class="btn quiet btn-sm" on:click=move |_| move_dialog.set(None)>"Cancel"</button>
                             </footer>
                         </div>
                     </div>
