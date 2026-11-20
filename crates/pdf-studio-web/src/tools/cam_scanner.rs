@@ -685,20 +685,6 @@ fn render_scan_page_from_decoded(
 
 /// Runs the complete Pure-Rust CamScanner pipeline on `page`:
 /// decode -> rotate -> perspective warp -> filter/adjustments -> stain eraser.
-/// Returns `(final_rgba, pre_erase_rgba, width, height)`.
-/// Note: in `crop_mode` (`show_raw == true`), the raw un-warped rotated capture is shown
-/// without perspective warp or eraser strokes so corners can be positioned accurately.
-fn render_scan_page_rgba(
-    page: &ScanPageItem,
-    show_raw: bool,
-    max_edge: u32,
-) -> Result<(Vec<u8>, Vec<u8>, u32, u32), String> {
-    let (src_rgba, sw, sh) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, max_edge)?;
-    Ok(render_scan_page_from_decoded(
-        page, &src_rgba, sw, sh, show_raw,
-    ))
-}
-
 /// Low-memory export/thumbnail variant: consumes owned `src_rgba` without extra full-frame clones
 /// when uncropped and skips cloning `pre_erase` when no eraser strokes exist.
 fn render_scan_page_rgba_export(
@@ -794,15 +780,6 @@ fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     enc.write_image(rgba, w, h, ColorType::Rgba8.into())
         .map_err(|e| format!("PNG encode failed: {e}"))?;
     Ok(out)
-}
-
-fn make_thumbnail_data_url(jpeg_bytes: &[u8], max_edge: u32) -> String {
-    if let Ok((rgba, w, h)) = decode_rotated_rgba(jpeg_bytes, 0, max_edge) {
-        if let Ok(jpg) = encode_rgba_jpeg(&rgba, w, h, 80) {
-            return encode_data_url("image/jpeg", &jpg);
-        }
-    }
-    encode_data_url("image/jpeg", jpeg_bytes)
 }
 
 fn detect_crop_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<ScanQuad> {
