@@ -20,11 +20,9 @@ use std::time::{Duration, Instant};
 
 pub const LATEX_REPAIR_MODELS: &[&str] = &[
     "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
 ];
 
 pub const GATEWAY_REPAIR_MODELS: &[&str] = &[
@@ -32,7 +30,7 @@ pub const GATEWAY_REPAIR_MODELS: &[&str] = &[
     "openai/gpt-5.4-mini",
     "anthropic/claude-haiku-4.5",
     "google/gemini-3.5-flash-lite",
-    "google/gemini-3.5-flash",
+    "google/gemini-2.5-flash-lite",
 ];
 
 pub fn repair_model_labels() -> Vec<&'static str> {
@@ -271,6 +269,7 @@ async fn call_direct_gemini_repair(
             max_output_tokens: Some(8000),
             temperature: Some(0.0),
             timeout_ms: Some(timeout.as_millis() as u64),
+            thinking_level: Some("medium"),
         },
     )
     .await?;
@@ -312,35 +311,49 @@ pub struct PlannedAttempt {
 pub fn repair_attempts(request_key: Option<&str>) -> Vec<PlannedAttempt> {
     let mut attempts = Vec::new();
     let disable_gw = std::env::var("LATEX_REPAIR_DISABLE_GATEWAY").ok().as_deref() == Some("1");
-    if !disable_gw {
-        for &model in GATEWAY_REPAIR_MODELS {
-            attempts.push(PlannedAttempt {
-                label: model,
-                cooldown_key: format!("gateway:{model}"),
-                is_gateway: true,
-                direct_api_key: None,
-            });
-        }
-    }
+    let pasted_key = request_key.map(str::trim).filter(|s| !s.is_empty());
     let env_gemini = std::env::var("GEMINI_API_KEY").ok();
     let env_google = std::env::var("GOOGLE_GENERATIVE_AI_API_KEY").ok();
-    let direct_key = request_key
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let direct_key = pasted_key
         .or_else(|| env_gemini.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .or_else(|| env_google.as_deref().map(str::trim).filter(|s| !s.is_empty()));
 
-    if let Some(key) = direct_key {
+    let push_direct = |out: &mut Vec<PlannedAttempt>, key: &str| {
         let mut h = Sha256::new();
         h.update(key.as_bytes());
         let key_hash = hex::encode(h.finalize());
         for &model in LATEX_REPAIR_MODELS {
-            attempts.push(PlannedAttempt {
+            out.push(PlannedAttempt {
                 label: model,
                 cooldown_key: format!("{key_hash}:{model}"),
                 is_gateway: false,
                 direct_api_key: Some(key.to_string()),
             });
+        }
+    };
+
+    let push_gateway = |out: &mut Vec<PlannedAttempt>| {
+        if !disable_gw {
+            for &model in GATEWAY_REPAIR_MODELS {
+                out.push(PlannedAttempt {
+                    label: model,
+                    cooldown_key: format!("gateway:{model}"),
+                    is_gateway: true,
+                    direct_api_key: None,
+                });
+            }
+        }
+    };
+
+    // When the user explicitly pasted a Gemini API key in Settings, run their direct Gemini
+    // flash-lite models first so requests aren't blocked by Gateway token/quota issues.
+    if let Some(key) = pasted_key {
+        push_direct(&mut attempts, key);
+        push_gateway(&mut attempts);
+    } else {
+        push_gateway(&mut attempts);
+        if let Some(key) = direct_key {
+            push_direct(&mut attempts, key);
         }
     }
     attempts
@@ -946,12 +959,17 @@ mod tests {
     #[tokio::test]
     async fn provider_chain_tries_non_google_first_and_recovers_from_quota_and_auth() {
         reset_repair_cooldowns();
-        let planned: Vec<&str> = repair_attempts(Some("test-key"))
+        let planned_with_key: Vec<&str> = repair_attempts(Some("test-key"))
             .into_iter()
             .map(|a| a.label)
             .collect();
-        assert_eq!(&planned[..3], &GATEWAY_REPAIR_MODELS[..3]);
-        assert!(planned[..3]
+        assert_eq!(&planned_with_key[..LATEX_REPAIR_MODELS.len()], LATEX_REPAIR_MODELS);
+        let planned_default: Vec<&str> = repair_attempts(None)
+            .into_iter()
+            .map(|a| a.label)
+            .collect();
+        assert_eq!(&planned_default[..3], &GATEWAY_REPAIR_MODELS[..3]);
+        assert!(planned_default[..3]
             .iter()
             .all(|m| !m.starts_with("google/") && !m.starts_with("gemini-")));
 

@@ -600,6 +600,34 @@ fn decode_rotated_rgba(
     Ok((rgba.into_raw(), rw, rh))
 }
 
+fn has_color_adjustments(page: &ScanPageItem) -> bool {
+    page.filter != ScanFilterId::Original
+        || page.adj.brightness.abs() >= 1e-4
+        || page.adj.contrast.abs() >= 1e-4
+        || page.adj.sharpen.abs() >= 1e-4
+        || page.adj.saturation.abs() >= 1e-4
+}
+
+fn export_target_max_edge(page: &ScanPageItem, comp: Option<CompressionSettings>) -> u32 {
+    let Some(c) = comp else {
+        return 0;
+    };
+    let src_long = page.width.max(page.height);
+    let mut target = if c.scale < 0.999 && src_long > 0 {
+        ((src_long as f32) * c.scale).round().max(64.0) as u32
+    } else {
+        0
+    };
+    if c.max_edge > 0 {
+        target = if target == 0 {
+            c.max_edge
+        } else {
+            target.min(c.max_edge)
+        };
+    }
+    target
+}
+
 fn render_scan_page_from_decoded_ex(
     page: &ScanPageItem,
     src_rgba: &[u8],
@@ -625,7 +653,9 @@ fn render_scan_page_from_decoded_ex(
         (src_rgba.to_vec(), sw, sh)
     };
 
-    enhance_rgba_pixels(&mut buf, w as usize, h as usize, page.filter, page.adj);
+    if has_color_adjustments(page) {
+        enhance_rgba_pixels(&mut buf, w as usize, h as usize, page.filter, page.adj);
+    }
     let pre_erase = if need_pre_erase || !page.eraser.is_empty() {
         buf.clone()
     } else {
@@ -669,14 +699,38 @@ fn render_scan_page_rgba(
     ))
 }
 
-/// Low-memory export/thumbnail variant that avoids cloning `pre_erase` when no eraser strokes exist.
+/// Low-memory export/thumbnail variant: consumes owned `src_rgba` without extra full-frame clones
+/// when uncropped and skips cloning `pre_erase` when no eraser strokes exist.
 fn render_scan_page_rgba_export(
     page: &ScanPageItem,
     max_edge: u32,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let (src_rgba, sw, sh) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, max_edge)?;
-    let (buf, _, w, h) =
-        render_scan_page_from_decoded_ex(page, &src_rgba, sw, sh, false, false);
+    let (mut buf, w, h) = if let Some(ref q) = page.quad {
+        if !same_quad(q, &FULL_IMAGE_QUAD) && is_sane_quad(q) {
+            let (warped, ww, wh) = warp_quad_rgba(&src_rgba, sw as usize, sh as usize, q, None);
+            drop(src_rgba);
+            (warped, ww as u32, wh as u32)
+        } else {
+            (src_rgba, sw, sh)
+        }
+    } else {
+        (src_rgba, sw, sh)
+    };
+
+    if has_color_adjustments(page) {
+        enhance_rgba_pixels(&mut buf, w as usize, h as usize, page.filter, page.adj);
+    }
+    if !page.eraser.is_empty() {
+        let pre_erase = buf.clone();
+        apply_erase_strokes_rgba(
+            &mut buf,
+            Some(&pre_erase),
+            w as usize,
+            h as usize,
+            &page.eraser,
+        );
+    }
     Ok((buf, w, h))
 }
 
@@ -1162,9 +1216,7 @@ fn CompressDialog(
         .iter()
         .filter_map(|&idx| {
             let p = pages.get(idx)?;
-            let (rgba, w, h) = render_scan_page_rgba(p, false, 1200)
-                .ok()
-                .map(|(buf, _, w, h)| (buf, w, h))?;
+            let (rgba, w, h) = render_scan_page_rgba_export(p, 1200).ok()?;
             let full_long = p.width.max(p.height).max(w.max(h));
             let sample_long = w.max(h).max(1);
             let weight = ((full_long as f32) / (sample_long as f32)).powi(2).max(1.0);
@@ -1665,33 +1717,37 @@ pub fn CamScanner(
             // PDF.js already renders upright RGB JPEG with no EXIF tag; decode ONCE for dims + thumb.
             let img = image::load_from_memory(&raw_bytes).ok()?;
             let (w, h) = (img.width(), img.height());
-            let analysis_edge = if auto_orient { 512 } else { 160 };
-            let small = img.resize(analysis_edge, analysis_edge, FilterType::Triangle);
-            let rotation = if auto_orient {
+            let (rotation, thumb_img) = if auto_orient {
+                let small = img.resize(512, 512, FilterType::Triangle);
+                drop(img);
                 let small_rgba = small.to_rgba8();
-                detect_rgba_orientation_angle(
+                let rot = detect_rgba_orientation_angle(
                     small_rgba.as_raw(),
                     small_rgba.width(),
                     small_rgba.height(),
                 )
-                .0
+                .0;
+                drop(small_rgba);
+                let oriented_small = match rot % 360 {
+                    90 => small.rotate90(),
+                    180 => small.rotate180(),
+                    270 => small.rotate270(),
+                    _ => small,
+                };
+                let thumb = oriented_small
+                    .resize(160, 160, FilterType::Nearest)
+                    .to_rgba8();
+                (rot, thumb)
             } else {
-                0
+                let thumb = img.resize(160, 160, FilterType::Nearest).to_rgba8();
+                drop(img);
+                (0u16, thumb)
             };
-            let oriented_small = match rotation % 360 {
-                90 => small.rotate90(),
-                180 => small.rotate180(),
-                270 => small.rotate270(),
-                _ => small,
-            };
-            let thumb_img = oriented_small
-                .resize(160, 160, FilterType::Triangle)
-                .to_rgba8();
             let thumb_url = encode_rgba_jpeg(
                 thumb_img.as_raw(),
                 thumb_img.width(),
                 thumb_img.height(),
-                78,
+                76,
             )
             .map(|b| encode_data_url("image/jpeg", &b))
             .unwrap_or_else(|_| encode_data_url("image/jpeg", &raw_bytes));
@@ -1752,7 +1808,7 @@ pub fn CamScanner(
         };
 
         let thumb_rgba = DynamicImage::ImageRgba8(analysis)
-            .resize(160, 160, FilterType::Triangle)
+            .resize(160, 160, FilterType::Nearest)
             .to_rgba8();
         let thumb_url = encode_rgba_jpeg(
             thumb_rgba.as_raw(),
@@ -1965,8 +2021,15 @@ pub fn CamScanner(
                                 .to_string();
                             let pct = 10 + (((zi + 1) * 85) / total_z) as u8;
                             if elower.ends_with(".pdf") {
-                                if let Ok(info) = open_pdf_document(&entry_bytes).await {
+                                let opened = open_pdf_document(&entry_bytes).await;
+                                drop(entry_bytes);
+                                if let Ok(info) = opened {
                                     let num = info.num_pages.max(1);
+                                    let (eff_edge, eff_q) = if num > 20 {
+                                        (pdf_max_edge.min(if high_q { 1600 } else { 1440 }), pdf_jpeg_q.min(0.82))
+                                    } else {
+                                        (pdf_max_edge, pdf_jpeg_q)
+                                    };
                                     for p in 1..=num {
                                         progress.set(Some(ProgressBubbleState {
                                             kind_import: true,
@@ -1981,8 +2044,8 @@ pub fn CamScanner(
                                                 info.handle,
                                                 p,
                                                 pdf_import_scale,
-                                                pdf_max_edge,
-                                                pdf_jpeg_q,
+                                                eff_edge,
+                                                eff_q,
                                             )
                                             .await
                                         {
@@ -1995,7 +2058,7 @@ pub fn CamScanner(
                                             ) {
                                                 pending_batch.push(item);
                                                 added_count += 1;
-                                                if pending_batch.len() >= 5 {
+                                                if added_count == 1 || pending_batch.len() >= 8 {
                                                     flush_batch(&mut pending_batch);
                                                 }
                                             }
@@ -2026,7 +2089,7 @@ pub fn CamScanner(
                                 ) {
                                     pending_batch.push(item);
                                     added_count += 1;
-                                    if pending_batch.len() >= 5 {
+                                    if added_count == 1 || pending_batch.len() >= 8 {
                                         flush_batch(&mut pending_batch);
                                     }
                                 }
@@ -2034,8 +2097,15 @@ pub fn CamScanner(
                         }
                     }
                 } else if is_pdf {
-                    if let Ok(info) = open_pdf_document(&bytes).await {
+                    let opened = open_pdf_document(&bytes).await;
+                    drop(bytes);
+                    if let Ok(info) = opened {
                         let num = info.num_pages.max(1);
+                        let (eff_edge, eff_q) = if num > 20 {
+                            (pdf_max_edge.min(if high_q { 1600 } else { 1440 }), pdf_jpeg_q.min(0.82))
+                        } else {
+                            (pdf_max_edge, pdf_jpeg_q)
+                        };
                         for p in 1..=num {
                             let pct = 10 + (((p as usize) * 84) / (num as usize).max(1)) as u8;
                             progress.set(Some(ProgressBubbleState {
@@ -2050,8 +2120,8 @@ pub fn CamScanner(
                                 info.handle,
                                 p,
                                 pdf_import_scale,
-                                pdf_max_edge,
-                                pdf_jpeg_q,
+                                eff_edge,
+                                eff_q,
                             )
                             .await
                             {
@@ -2065,7 +2135,7 @@ pub fn CamScanner(
                                 ) {
                                     pending_batch.push(item);
                                     added_count += 1;
-                                    if pending_batch.len() >= 5 {
+                                    if added_count == 1 || pending_batch.len() >= 8 {
                                         flush_batch(&mut pending_batch);
                                     }
                                 }
@@ -4341,10 +4411,11 @@ pub fn CamScanner(
                             continue;
                         }
 
-                        let (out_rgba, ow, oh) = match render_scan_page_rgba(p, false, 0) {
-                            Ok((rgba, _, w, h)) => {
-                                if let Some(c) = comp {
-                                    let sc = effective_scale(&c, w.max(h));
+                        let target_edge = export_target_max_edge(p, comp);
+                        let (out_rgba, ow, oh) = match render_scan_page_rgba_export(p, target_edge) {
+                            Ok((rgba, w, h)) => {
+                                if target_edge > 0 && w.max(h) > target_edge {
+                                    let sc = (target_edge as f32) / (w.max(h) as f32);
                                     resize_rgba_smooth(&rgba, w, h, sc)
                                 } else {
                                     (rgba, w, h)
@@ -4377,10 +4448,11 @@ pub fn CamScanner(
                             }
                         }
 
-                        let (out_rgba, ow, oh) = match render_scan_page_rgba(p, false, 0) {
-                            Ok((rgba, _, w, h)) => {
-                                if let Some(c) = comp {
-                                    let sc = effective_scale(&c, w.max(h));
+                        let target_edge = export_target_max_edge(p, comp);
+                        let (out_rgba, ow, oh) = match render_scan_page_rgba_export(p, target_edge) {
+                            Ok((rgba, w, h)) => {
+                                if target_edge > 0 && w.max(h) > target_edge {
+                                    let sc = (target_edge as f32) / (w.max(h) as f32);
                                     resize_rgba_smooth(&rgba, w, h, sc)
                                 } else {
                                     (rgba, w, h)
@@ -4596,9 +4668,42 @@ pub fn CamScanner(
             yield_browser_paint().await;
             let mut pdf_pages = Vec::with_capacity(snapshot.len());
             for p in &snapshot {
-                if let Ok((raw_rgba, _, rw, rh)) = render_scan_page_rgba(p, false, 0) {
-                    let (rgba, w, h) = if let Some(c) = comp {
-                        let sc = effective_scale(&c, rw.max(rh));
+                yield_browser_paint().await;
+                if comp.is_none() && is_untouched_original_page(p) {
+                    if let Some(info) = inspect_upright_jpeg_stream(&p.jpeg_bytes)
+                        .filter(|inf| inf.pdf_device_rgb_compatible)
+                    {
+                        let img_w_pt = ((info.width as f32) * 0.75).max(20.0);
+                        let img_h_pt = ((info.height as f32) * 0.75).max(20.0);
+                        let (page_w, page_h) = match page_size {
+                            ScanPageSize::Fit => (img_w_pt + margin_pt * 2.0, img_h_pt + margin_pt * 2.0),
+                            ScanPageSize::A4 | ScanPageSize::Letter => {
+                                let (bw, bh) = if page_size == ScanPageSize::A4 {
+                                    (595.28f32, 841.89f32)
+                                } else {
+                                    (612.0f32, 792.0f32)
+                                };
+                                if img_w_pt > img_h_pt { (bh, bw) } else { (bw, bh) }
+                            }
+                        };
+                        pdf_pages.push(
+                            PdfImagePage {
+                                width_pt: page_w,
+                                height_pt: page_h,
+                                pixel_width: info.width,
+                                pixel_height: info.height,
+                                jpeg_bytes: p.jpeg_bytes[..info.trimmed_len].to_vec(),
+                                draw_rect: None,
+                            }
+                            .with_fitted_placement(margin_pt),
+                        );
+                        continue;
+                    }
+                }
+                let target_edge = export_target_max_edge(p, comp);
+                if let Ok((raw_rgba, rw, rh)) = render_scan_page_rgba_export(p, target_edge) {
+                    let (rgba, w, h) = if target_edge > 0 && rw.max(rh) > target_edge {
+                        let sc = (target_edge as f32) / (rw.max(rh) as f32);
                         resize_rgba_smooth(&raw_rgba, rw, rh, sc)
                     } else {
                         (raw_rgba, rw, rh)
@@ -5060,9 +5165,9 @@ pub fn CamScanner(
                                     let sel_idx = page_list.iter().position(|x| x.id == sel_page.id).unwrap_or(0) + 1;
                                     let total_len = page_list.len();
                                     let flabel = filter_label(sel_page.filter);
-                                    let preview_url = render_scan_page_rgba(&sel_page, false, 840)
+                                    let preview_url = render_scan_page_rgba_export(&sel_page, 840)
                                         .ok()
-                                        .and_then(|(rgba, _, w, h)| encode_rgba_jpeg(&rgba, w, h, 86).ok())
+                                        .and_then(|(rgba, w, h)| encode_rgba_jpeg(&rgba, w, h, 86).ok())
                                         .map(|jpg| encode_data_url("image/jpeg", &jpg))
                                         .unwrap_or_else(|| sel_page.thumb_url.clone());
                                     view! {

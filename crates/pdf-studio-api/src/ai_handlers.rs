@@ -13,13 +13,19 @@ pub fn gemini_model_chain() -> Vec<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "gemini-2.5-flash-lite".to_string());
-    vec![
-        primary,
-        "gemini-2.0-flash".to_string(),
-        "gemini-flash-latest".to_string(),
-        "gemini-2.5-flash".to_string(),
-    ]
+        .unwrap_or_else(|| "gemini-3.5-flash-lite".to_string());
+    let mut chain = vec![primary];
+    for fallback in [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+    ] {
+        if !chain.iter().any(|m| m == fallback) {
+            chain.push(fallback.to_string());
+        }
+    }
+    chain
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +95,7 @@ pub struct GeminiCallConfig {
     pub max_output_tokens: Option<u32>,
     pub temperature: Option<f64>,
     pub timeout_ms: Option<u64>,
+    pub thinking_level: Option<&'static str>,
 }
 
 fn http_client() -> &'static Client {
@@ -99,6 +106,41 @@ fn http_client() -> &'static Client {
             .build()
             .expect("valid reqwest client")
     })
+}
+
+fn build_thinking_config(model: &str, thinking_level: Option<&str>) -> Option<Value> {
+    let lower = model.to_ascii_lowercase();
+    match thinking_level {
+        Some(level) => {
+            let norm = level.trim().to_ascii_lowercase();
+            if lower.contains("gemini-3") {
+                let lvl = match norm.as_str() {
+                    "high" => "HIGH",
+                    "low" => "LOW",
+                    "minimal" => "MINIMAL",
+                    _ => "MEDIUM",
+                };
+                Some(json!({ "thinkingLevel": lvl }))
+            } else if lower.contains("gemini-2.5") {
+                let budget = match norm.as_str() {
+                    "high" => 8192,
+                    "low" => 1024,
+                    "minimal" => 0,
+                    _ => 4096,
+                };
+                Some(json!({ "thinkingBudget": budget }))
+            } else {
+                None
+            }
+        }
+        None => {
+            if lower.contains("gemini-2.5") {
+                Some(json!({ "thinkingBudget": 0 }))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 pub async fn call_gemini(
@@ -120,15 +162,18 @@ pub async fn call_gemini(
     if let Some(temp) = config.temperature {
         gen_cfg.insert("temperature".to_string(), json!(temp));
     }
-    if model.to_ascii_lowercase().contains("gemini-2.5") {
-        gen_cfg.insert("thinkingConfig".to_string(), json!({ "thinkingBudget": 0 }));
-    }
+    let has_thinking_cfg = if let Some(tc) = build_thinking_config(model, config.thinking_level) {
+        gen_cfg.insert("thinkingConfig".to_string(), tc);
+        true
+    } else {
+        false
+    };
 
     let mut payload = json!({
         "contents": [{ "role": "user", "parts": parts }]
     });
     if !gen_cfg.is_empty() {
-        payload["generationConfig"] = Value::Object(gen_cfg);
+        payload["generationConfig"] = Value::Object(gen_cfg.clone());
     }
 
     let url = format!("{GEMINI_API_BASE}/models/{model}:generateContent");
@@ -144,8 +189,36 @@ pub async fn call_gemini(
         .await
         .map_err(|e| e.to_string())?;
 
-    let status = resp.status();
-    let data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    let mut status = resp.status();
+    let mut data: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+
+    if !status.is_success() && status.as_u16() == 400 && has_thinking_cfg {
+        let msg = data
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let lower_msg = msg.to_ascii_lowercase();
+        if lower_msg.contains("thinking") || lower_msg.contains("unknown name") {
+            gen_cfg.remove("thinkingConfig");
+            if gen_cfg.is_empty() {
+                payload.as_object_mut().map(|o| o.remove("generationConfig"));
+            } else {
+                payload["generationConfig"] = Value::Object(gen_cfg);
+            }
+            let retry_resp = http_client()
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("x-goog-api-key", api_key)
+                .timeout(timeout)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            status = retry_resp.status();
+            data = retry_resp.json().await.unwrap_or_else(|_| json!({}));
+        }
+    }
+
     if !status.is_success() {
         let msg = data
             .pointer("/error/message")
@@ -159,12 +232,24 @@ pub async fn call_gemini(
         .pointer("/candidates/0/content/parts")
         .and_then(Value::as_array)
         .map(|arr| {
-            arr.iter()
+            let answer = arr
+                .iter()
+                .filter(|p| !p.get("thought").and_then(Value::as_bool).unwrap_or(false))
                 .filter_map(|p| p.get("text").and_then(Value::as_str))
                 .collect::<Vec<_>>()
                 .join("")
                 .trim()
-                .to_string()
+                .to_string();
+            if !answer.is_empty() {
+                answer
+            } else {
+                arr.iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("")
+                    .trim()
+                    .to_string()
+            }
         })
         .unwrap_or_default();
 
@@ -657,6 +742,7 @@ pub async fn transcribe_handwriting_handler(
             temperature: Some(0.0),
             max_output_tokens: Some(4096),
             timeout_ms: Some(10_000),
+            ..Default::default()
         },
     )
     .await?;
