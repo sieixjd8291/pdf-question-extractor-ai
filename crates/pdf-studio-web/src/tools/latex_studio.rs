@@ -2241,9 +2241,12 @@ fn LaTeXProjectEditor(
                                 .as_deref()
                                 .and_then(|id| find_project_with_folder(&ws.tree, id))
                                 .and_then(|(f, _)| f.map(|fld| fld.name.clone()));
-                            folder_name.map(|fname| view! {
-                                <span class="latex-breadcrumb-sep" aria-hidden="true">"/"</span>
-                                <span class="latex-breadcrumb-folder" title=fname.clone()>{fname}</span>
+                            folder_name.map(|fname| {
+                                let fname_title = fname.clone();
+                                view! {
+                                    <span class="latex-breadcrumb-sep" aria-hidden="true">"/"</span>
+                                    <span class="latex-breadcrumb-folder" title=fname_title>{fname}</span>
+                                }
                             })
                         }}
                         <span class="latex-breadcrumb-sep" aria-hidden="true">"/"</span>
