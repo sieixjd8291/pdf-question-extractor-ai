@@ -175,18 +175,29 @@ pub async fn render_pdf_page_jpeg_bytes(
     page_number: u32,
     scale: f64,
 ) -> Result<Vec<u8>, String> {
+    render_pdf_page_jpeg_bytes_capped(handle, page_number, scale, 0, 0.95).await
+}
+
+pub async fn render_pdf_page_jpeg_bytes_capped(
+    handle: u32,
+    page_number: u32,
+    scale: f64,
+    max_edge: u32,
+    quality: f64,
+) -> Result<Vec<u8>, String> {
     let bridge = pdf_bridge()?;
     let func = js_sys::Reflect::get(&bridge, &JsValue::from_str("renderPagePngBytes"))
         .map_err(|_| "renderPagePngBytes missing")?
         .dyn_into::<js_sys::Function>()
         .map_err(|_| "renderPagePngBytes is not a function")?;
+    let args = js_sys::Array::new();
+    args.push(&JsValue::from_f64(handle as f64));
+    args.push(&JsValue::from_f64(page_number as f64));
+    args.push(&JsValue::from_f64(scale));
+    args.push(&JsValue::from_f64(max_edge as f64));
+    args.push(&JsValue::from_f64(quality));
     let promise_val = func
-        .call3(
-            &bridge,
-            &JsValue::from_f64(handle as f64),
-            &JsValue::from_f64(page_number as f64),
-            &JsValue::from_f64(scale),
-        )
+        .apply(&bridge, &args)
         .map_err(|e| format!("renderPagePngBytes call failed: {e:?}"))?;
     let promise: js_sys::Promise = promise_val
         .dyn_into()
