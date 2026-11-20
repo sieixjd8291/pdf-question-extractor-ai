@@ -8,10 +8,6 @@ description = "Vercel Official Rust Runtime Serverless Function crate for PDF St
 [lib]
 path = "src/lib.rs"
 
-[[bin]]
-name = "pdf-studio-vercel-fn"
-path = "api/rs_router.rs"
-
 [dependencies]
 pdf-studio-api = { path = "../pdf-studio-api" }
 tokio.workspace = true

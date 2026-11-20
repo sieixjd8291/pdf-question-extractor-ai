@@ -6,5 +6,5 @@ description = "Assignment Maker core: handwriting layout, mistake simulation, pa
 license = "MIT"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 path = "src/lib.rs"
