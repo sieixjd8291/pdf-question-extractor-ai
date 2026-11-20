@@ -397,7 +397,16 @@ async fn compile_remote_texlive(tex: &str, files: &[LatexContextFile], compiler:
         }
         usable_files.push(f.clone());
     }
-    let (content_type, body) = build_texlive_multipart(tex, &usable_files, compiler);
+    let (mut content_type, mut body) = build_texlive_multipart(tex, &usable_files, compiler);
+    if body.len() > 1_000_000 {
+        let referenced_only: Vec<LatexContextFile> = usable_files
+            .into_iter()
+            .filter(|f| is_file_referenced(tex, &f.name))
+            .collect();
+        let (ct, b) = build_texlive_multipart(tex, &referenced_only, compiler);
+        content_type = ct;
+        body = b;
+    }
     if body.len() > 1_000_000 {
         return failure(424, "PROJECT_SIZE", "This project exceeds the public backup compiler's 1 MB form limit. Use a dedicated compiler for larger projects.", "");
     }

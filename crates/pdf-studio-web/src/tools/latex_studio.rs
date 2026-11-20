@@ -75,12 +75,29 @@ fn collect_project_context_files(
         .iter()
         .filter(|f| f.id != exclude_file_id)
         .filter_map(|f| {
-            let trimmed = f.name.trim();
-            if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            let normalized = f.name.trim().replace('\\', "/");
+            if normalized.is_empty() || normalized.chars().any(char::is_control) {
+                return None;
+            }
+            let mut segments = Vec::new();
+            for seg in normalized.split('/') {
+                if seg.is_empty() || seg == "." {
+                    continue;
+                }
+                if seg == ".." {
+                    return None;
+                }
+                segments.push(seg);
+            }
+            if segments.is_empty() {
+                return None;
+            }
+            let clean_name = segments.join("/");
+            if !seen.insert(clean_name.clone()) {
                 return None;
             }
             Some(LatexContextFile {
-                name: trimmed.to_string(),
+                name: clean_name,
                 content: f.content.clone(),
             })
         })
