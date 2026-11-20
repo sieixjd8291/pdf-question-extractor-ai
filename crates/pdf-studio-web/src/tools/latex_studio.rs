@@ -1590,9 +1590,21 @@ fn LaTeXProjectEditor(
 
     let compile_target_location = Signal::derive(move || {
         let (proj, active_file) = active_location.get()?;
-        let target = resolve_main_file_id(&proj)
-            .and_then(|mid| proj.files.iter().find(|f| f.id == mid).cloned())
-            .unwrap_or(active_file);
+        let pinned_main = proj
+            .main_file_id
+            .as_deref()
+            .and_then(|mid| proj.files.iter().find(|f| f.id == mid).cloned());
+        let active_is_standalone = active_file.name.to_ascii_lowercase().ends_with(".tex")
+            && active_file.content.contains("\\documentclass");
+        let target = if let Some(main) = pinned_main {
+            main
+        } else if active_is_standalone {
+            active_file
+        } else {
+            resolve_main_file_id(&proj)
+                .and_then(|mid| proj.files.iter().find(|f| f.id == mid).cloned())
+                .unwrap_or(active_file)
+        };
         Some((proj, target))
     });
 
@@ -1886,16 +1898,45 @@ fn LaTeXProjectEditor(
         }
     };
 
-    // Compile on initial mount if Auto mode is already enabled
-    Effect::new(move |ran: Option<bool>| {
-        if ran.unwrap_or(false) {
-            return true;
-        }
-        if auto_compile.get_untracked() && compiled_pdf.get_untracked().is_none() {
-            run_compile_quiet();
-        }
-        true
-    });
+    // Auto-compile whenever a project is opened, the active/target file changes,
+    // or Auto mode is enabled while no PDF has been generated yet.
+    Effect::new(
+        move |prev: Option<(Option<String>, Option<String>, Option<String>, bool)>| {
+            let pid = opened_project_id.get();
+            let active_fid = workspace.with(|ws| ws.active_file_id.clone());
+            let target_fid = compile_target_file_id.get();
+            let auto_on = auto_compile.get();
+
+            let next = (pid.clone(), active_fid, target_fid.clone(), auto_on);
+            if pid.is_some() && target_fid.is_some() && auto_on {
+                let target_changed = prev
+                    .as_ref()
+                    .map(|(p_pid, _, p_target, _)| p_pid != &pid || p_target != &target_fid)
+                    .unwrap_or(true);
+                let selection_changed = prev.as_ref() != Some(&next);
+
+                if target_changed {
+                    cancel_auto_compile_timer();
+                    if compiling.get_untracked() {
+                        compile_seq.update(|s| *s = s.wrapping_add(1));
+                        let _ = compile_abort_ctrl.try_update_value(|slot| {
+                            if let Some(c) = slot.take() {
+                                c.abort();
+                            }
+                        });
+                        compiling.set(false);
+                    }
+                    last_compiled_sig.set(None);
+                    compile_error.set(None);
+                    run_compile_quiet();
+                } else if selection_changed && compiled_pdf.get_untracked().is_none() {
+                    cancel_auto_compile_timer();
+                    run_compile_quiet();
+                }
+            }
+            next
+        },
+    );
 
     let open_name_prompt = move |mode: NameMode, target_id: Option<String>, initial: &str| {
         name_input.set(initial.to_string());
@@ -1978,6 +2019,12 @@ fn LaTeXProjectEditor(
             }
             mobile_pane.set("editor");
             if next_ws.active_file_id.as_deref() == Some(file_id.as_str()) {
+                if auto_compile.get_untracked()
+                    && compiled_pdf.get_untracked().is_none()
+                    && !compiling.get_untracked()
+                {
+                    run_compile_quiet();
+                }
                 return;
             }
             next_ws.active_file_id = Some(file_id);
@@ -1998,11 +2045,12 @@ fn LaTeXProjectEditor(
     });
     let on_set_main = Callback::new(move |fid: String| {
         if let Some(pid) = opened_project_id.get_untracked() {
+            let prev_target = compile_target_file_id.get_untracked();
             set_main_file_in_project(workspace, auth.user.get_untracked(), &pid, &fid);
             last_compiled_sig.set(None);
             compile_error.set(None);
             toast.success("Updated main compile file.");
-            if auto_compile.get_untracked() {
+            if auto_compile.get_untracked() && prev_target.as_deref() == Some(fid.as_str()) {
                 run_compile_quiet();
             }
         }
