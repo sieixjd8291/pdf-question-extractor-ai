@@ -14,9 +14,9 @@ Restructure LaTeX Studio file management cleanly:
 - [x] Task 2: Shared Workspace Actions (`crates/pdf-studio-web/src/workspace_actions.rs`)
   - [x] Create `workspace_actions.rs` centralizing `commit_workspace` (local vs cloud save + revision bump), folder/project/file CRUD helpers, and project `.zip` export
   - [x] Export `pub mod workspace_actions;` in `crates/pdf-studio-web/src/lib.rs` (and `main.rs` if binary crate declares modules)
-- [ ] Task 3: Clean Tool-Launcher Dashboard (`crates/pdf-studio-web/src/components/dashboard.rs` & `app.rs`)
-  - [ ] Remove embedded projects/folders browser, dialogs, and search from `Dashboard` so it renders only the 5 tool launcher cards cleanly
-  - [ ] Ensure clicking LaTeX Studio enters `AppMode::LatexStudio` with `opened_project_id = None`
+- [x] Task 3: Clean Tool-Launcher Dashboard (`crates/pdf-studio-web/src/components/dashboard.rs` & `app.rs`)
+  - [x] Remove embedded projects/folders browser, dialogs, and search from `Dashboard` so it renders only the 5 tool launcher cards cleanly
+  - [x] Ensure clicking LaTeX Studio enters `AppMode::LatexStudio` with `opened_project_id = None`
 - [ ] Task 4: Dedicated Projects Hub (`crates/pdf-studio-web/src/components/latex_projects_hub.rs` & `components/mod.rs`)
   - [ ] Build `LatexProjectsHub` with left folder rail, search/sort toolbar, project table, Move-to-Folder modal, Rename/Delete/Import modals, and `Import local` cloud merge
 - [ ] Task 5: Scoped LaTeX Studio Editor & Styles (`crates/pdf-studio-web/src/tools/latex_studio.rs` & `crates/pdf-studio-web/styles/`)
@@ -25,7 +25,7 @@ Restructure LaTeX Studio file management cleanly:
   - [ ] Add clean CSS styles for Projects Hub rail/table and scoped file tree
 
 ## Changes & Verification
-- Modified `crates/pdf-studio-core/src/workspace.rs`: added `main_file_id` to `LatexProjectNode`/`ManifestProjectNode`, preserved across `strip_file_contents`, `rebuild_tree_from_manifest`, `merge_workspaces`, `fresh_workspace_with_seed`, `add_project`, `remove_tree_node`; added `resolve_main_file_id` & `set_project_main_file`; updated `sanitize_file_name` for relative paths & companion extensions (`.tex`/`.bib`/`.sty`/`.cls`/`.bst`/`.txt`).
-- Updated struct literals in `crates/pdf-studio-core/src/archive_import.rs`, `crates/pdf-studio-core/src/lib.rs` (+ assertions), and `crates/pdf-studio-web/src/storage.rs`.
-- Added `crates/pdf-studio-web/src/workspace_actions.rs` (`find_project_with_folder`, `commit_workspace`, folder/project/file CRUD, `duplicate_file_in_project`, `set_main_file_in_project`, `export_project_zip`) and exported it in `crates/pdf-studio-web/src/lib.rs`.
-- Verification: `cargo` unavailable in sandbox (`CARGO_MISSING`); `git diff --check` passed (exit 0). Local/CI `cargo check -p pdf-studio-core -p pdf-studio-web` still required.
+- Task 1: Updated `crates/pdf-studio-core/src/workspace.rs` (`main_file_id`, `resolve_main_file_id`, `set_project_main_file`, relative-path + companion-ext `sanitize_file_name`) and struct literals in `archive_import.rs`, `lib.rs`, `storage.rs`.
+- Task 2: Added `crates/pdf-studio-web/src/workspace_actions.rs` and exported in `lib.rs`.
+- Task 3: Simplified `crates/pdf-studio-web/src/components/dashboard.rs` to a pure 5-card tool launcher; removed unused `handle_open_project` and extra `<Dashboard />` props in `crates/pdf-studio-web/src/app.rs` (`request_mode_change` sets `opened_project_id = None`).
+- Verification: pending `git diff --check` (`cargo` unavailable in sandbox).

@@ -230,15 +230,6 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    let handle_open_project = Callback::new(move |project_id: String| {
-        if is_processing.get() {
-            return;
-        }
-        perform_reset();
-        opened_project_id.set(Some(project_id));
-        app_mode.set(AppMode::LatexStudio);
-    });
-
     let handle_file_upload = Callback::new(move |file: web_sys::File| {
         if is_processing.get_untracked() {
             return;
@@ -509,8 +500,6 @@ pub fn App() -> impl IntoView {
                     if mode == AppMode::Dashboard {
                         view! {
                             <Dashboard
-                                workspace=workspace
-                                on_open_project=handle_open_project
                                 on_change_mode=request_mode_change
                             />
                         }.into_any()
