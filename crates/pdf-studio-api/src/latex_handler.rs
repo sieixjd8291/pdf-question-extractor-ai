@@ -127,10 +127,34 @@ pub fn has_definitive_local_syntax_error(log: &str) -> bool {
 fn needs_unicode_engine(log: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)requires either XeTeX or LuaTeX|fontspec error|Package fontspec Error|cannot be used with pdfTeX|Unicode character .* not set up for use with LaTeX|Invalid UTF-8 byte")
+        Regex::new(r"(?i)requires either XeTeX or LuaTeX|fontspec error|Package fontspec Error|cannot be used with pdfTeX|Unicode character .* not set up for use with LaTeX|Package (?:inputenc|utf8x) Error:|Command \\[^\s]+ unavailable in encoding|Invalid UTF-8 byte|Text line contains an invalid character")
             .unwrap()
     });
     re.is_match(log)
+}
+
+fn sanitize_tex_source(tex: &str) -> String {
+    let stripped = tex.strip_prefix('\u{FEFF}').unwrap_or(tex);
+    if stripped.contains('\r') {
+        stripped.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        stripped.to_owned()
+    }
+}
+
+fn is_file_referenced(tex: &str, name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if tex.contains(trimmed) {
+        return true;
+    }
+    let stem = trimmed
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(trimmed);
+    !stem.is_empty() && tex.contains(stem)
 }
 
 fn is_remote_env_or_package_error(log: &str) -> bool {
@@ -357,11 +381,23 @@ async fn read_compile_response(request: reqwest::RequestBuilder, compiler: &str,
 }
 
 async fn compile_remote_texlive(tex: &str, files: &[LatexContextFile], compiler: &str) -> CompileOutcome {
-    // The public CGI accepts flat filenames only and reserves document.tex. Never silently omit a dependency.
-    if files.iter().any(|f| f.name == "document.tex" || f.name.starts_with('.') || f.name.contains(['/', '\\', ' ', '\t', '\n', '\r'])) {
-        return failure(424, "PROJECT_LAYOUT", "The backup compiler cannot accept this project's filenames. Use a dedicated compiler for nested paths, spaces or a sibling named document.tex.", "");
+    // The public CGI accepts flat filenames only and reserves document.tex.
+    // Only reject disallowed sibling names when the active document actually references them;
+    // unreferenced workspace siblings are omitted so valid standalone .tex files still compile.
+    let mut usable_files: Vec<LatexContextFile> = Vec::with_capacity(files.len());
+    for f in files {
+        let disallowed = f.name == "document.tex"
+            || f.name.starts_with('.')
+            || f.name.contains(['/', '\\', ' ', '\t', '\n', '\r']);
+        if disallowed {
+            if is_file_referenced(tex, &f.name) {
+                return failure(424, "PROJECT_LAYOUT", "The backup compiler cannot accept this project's filenames. Use a dedicated compiler for nested paths, spaces or a sibling named document.tex.", "");
+            }
+            continue;
+        }
+        usable_files.push(f.clone());
     }
-    let (content_type, body) = build_texlive_multipart(tex, files, compiler);
+    let (content_type, body) = build_texlive_multipart(tex, &usable_files, compiler);
     if body.len() > 1_000_000 {
         return failure(424, "PROJECT_SIZE", "This project exceeds the public backup compiler's 1 MB form limit. Use a dedicated compiler for larger projects.", "");
     }
@@ -419,7 +455,7 @@ pub fn compile_remote<'a>(
                         }
                     };
                     let log = outcome.json.as_ref().and_then(|v| v["log"].as_str()).unwrap_or("");
-                    if outcome.status_code == 424 && !tried_fallback && selected == "pdflatex" && declared_engine(tex).is_none() && needs_unicode_engine(log) {
+                    if matches!(outcome.status_code, 422 | 424) && !tried_fallback && selected == "pdflatex" && declared_engine(tex).is_none() && needs_unicode_engine(log) {
                         selected = "xelatex";
                         continue;
                     }
@@ -428,9 +464,10 @@ pub fn compile_remote<'a>(
                 if provider == Provider::YtoTech {
                     if result.status_code >= 500 { mark_ytotech_unhealthy(); } else { clear_ytotech_cooldown(); }
                 }
-                if dedicated.is_some() || matches!(result.status_code, 200 | 204 | 422) { return result; }
+                if dedicated.is_some() || matches!(result.status_code, 200 | 204) { return result; }
                 if let Some(first) = previous.take() {
-                    // A concrete project/engine limitation is more useful than a gateway error.
+                    // Prefer a concrete TeX diagnostic or project/engine limitation over a backup gateway/layout error.
+                    if first.status_code == 422 && result.status_code != 422 { return first; }
                     if first.status_code == 424 && result.status_code != 424 { return first; }
                     if let (Some(first_error), Some(last)) = (first.json.as_ref().and_then(|v| v["error"].as_str()), result.json.as_mut()) {
                         let last_error = last["error"].as_str().unwrap_or("");
@@ -484,6 +521,16 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
     if !valid_context_paths(files) {
         return failure(400, "INVALID_FILES", "Project files must have distinct relative paths within the project.", "");
     }
+    let clean_tex = sanitize_tex_source(tex);
+    let tex = clean_tex.as_str();
+    let clean_files: Vec<LatexContextFile> = files
+        .iter()
+        .map(|f| LatexContextFile {
+            name: f.name.clone(),
+            content: sanitize_tex_source(&f.content),
+        })
+        .collect();
+    let files = clean_files.as_slice();
     if tex.trim().is_empty() {
         return no_pages();
     }
@@ -508,6 +555,7 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
 
             let mut output = String::new();
             let mut finished = false;
+            let mut timed_out_any = false;
 
             static RERUN_RE: OnceLock<Regex> = OnceLock::new();
             let rerun_re = RERUN_RE.get_or_init(|| {
@@ -519,16 +567,17 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
                 let args: &[&str] = if engine == "tectonic" {
                     &["--untrusted", "--keep-logs", "main.tex"]
                 } else {
-                    &["-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "-file-line-error", "main.tex"]
+                    &["-no-shell-escape", "-interaction=nonstopmode", "-file-line-error", "main.tex"]
                 };
                 let (code, run_out, timed_out) = run_process(engine, args, root, COMPILE_TIMEOUT).await;
+                timed_out_any |= timed_out;
                 finished = code == 0 && !timed_out;
-                let needs_rerun = engine != "tectonic" && rerun_re.is_match(&run_out);
+                let needs_rerun = engine != "tectonic" && !timed_out && rerun_re.is_match(&run_out);
                 output.push_str(&run_out);
-                if !finished || !needs_rerun { break; }
+                if timed_out || !needs_rerun { break; }
             }
 
-            if finished {
+            if !timed_out_any && (finished || !has_definitive_local_syntax_error(&output)) {
                 if let Ok(pdf) = tokio::fs::read(root.join("main.pdf")).await {
                     if pdf.starts_with(b"%PDF-") {
                         return CompileOutcome {

@@ -65,12 +65,19 @@ fn collect_project_context_files(
     proj: &LatexProjectNode,
     exclude_file_id: &str,
 ) -> Vec<LatexContextFile> {
+    let mut seen = HashSet::new();
     proj.files
         .iter()
         .filter(|f| f.id != exclude_file_id)
-        .map(|f| LatexContextFile {
-            name: f.name.clone(),
-            content: f.content.clone(),
+        .filter_map(|f| {
+            let trimmed = f.name.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+                return None;
+            }
+            Some(LatexContextFile {
+                name: trimmed.to_string(),
+                content: f.content.clone(),
+            })
         })
         .collect()
 }
@@ -2517,13 +2524,65 @@ pub fn LaTeXStudio(
                             })}
                         </div>
 
-                        <div class="latex-side-tools" style="display: flex; align-items: center; justify-content: space-between;">
-                            <span class="latex-file-count">
+                        <div class="latex-side-tools" style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                            <div style="display: flex; align-items: center; gap: 4px; min-width: 0;">
                                 {move || {
-                                    let (pc, fc) = count_tree_stats(&sidebar_tree.get());
-                                    format!("{pc} project(s) · {fc} file(s)")
+                                    let tree = sidebar_tree.get();
+                                    let mut all_ids: Vec<String> = Vec::new();
+                                    for node in &tree {
+                                        match node {
+                                            LatexRootNode::Folder(f) => {
+                                                all_ids.push(f.id.clone());
+                                                for p in &f.projects {
+                                                    all_ids.push(p.id.clone());
+                                                }
+                                            }
+                                            LatexRootNode::Project(p) => {
+                                                all_ids.push(p.id.clone());
+                                            }
+                                        }
+                                    }
+                                    let has_nodes = !all_ids.is_empty();
+                                    let any_expanded = expanded_ids
+                                        .with(|set| all_ids.iter().any(|id| set.contains(id)));
+                                    let label = if any_expanded {
+                                        "Collapse all folders and projects"
+                                    } else {
+                                        "Expand all folders and projects"
+                                    };
+                                    let all_ids_click = all_ids.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="btn quiet btn-sm"
+                                            style="padding: 2px 4px; height: 22px; min-width: 22px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;"
+                                            title=label
+                                            aria-label=label
+                                            aria-expanded=move || any_expanded.to_string()
+                                            disabled=move || !has_nodes
+                                            on:click=move |_| {
+                                                if any_expanded {
+                                                    expanded_ids.set(HashSet::new());
+                                                } else {
+                                                    expanded_ids.set(all_ids_click.iter().cloned().collect());
+                                                }
+                                            }
+                                        >
+                                            <Icon
+                                                kind=IconKind::ChevronRight
+                                                size=13
+                                                class=if any_expanded { "latex-chevron open" } else { "latex-chevron" }
+                                            />
+                                        </button>
+                                    }
                                 }}
-                            </span>
+                                <span class="latex-file-count">
+                                    {move || {
+                                        let (pc, fc) = count_tree_stats(&sidebar_tree.get());
+                                        format!("{pc} project(s) · {fc} file(s)")
+                                    }}
+                                </span>
+                            </div>
                             <span style="font-size: 11px; display: flex; align-items: center; gap: 4px; color: var(--secondary);">
                                 {move || if auth.user.get().is_some() {
                                     let status = cloud_status.get();

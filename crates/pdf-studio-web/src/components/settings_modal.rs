@@ -166,8 +166,8 @@ pub fn SettingsModal(
                                             <Icon kind=IconKind::KeyRound size=12 />
                                             " "{move || if !saved_key.get().is_empty() { "API key saved" } else { "No API key" }}
                                         </span>
-                                        <span class="chip">"1. gemini-2.5-flash"</span>
-                                        <span class="chip">"2. gemini-2.5-pro"</span>
+                                        <span class="chip">"1. gemini-3.5-flash-lite"</span>
+                                        <span class="chip">"2. gemini-2.5-flash-lite"</span>
                                         <span class="chip">"3. Multi-provider AI fallback"</span>
                                     </div>
                                     <div style="display:flex;gap:8px;flex-wrap:wrap;">
