@@ -507,7 +507,7 @@ pub fn App() -> impl IntoView {
                         view! {
                             <LaTeXStudio
                                 workspace=workspace
-                                initial_project_id=Signal::derive(move || opened_project_id.get())
+                                opened_project_id=opened_project_id
                                 auto_repair=Signal::derive(move || settings.get().latex_auto_repair.unwrap_or(true))
                             />
                         }.into_any()

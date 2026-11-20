@@ -2766,6 +2766,555 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .projects-empty h2 { margin: 0; font-size: 16px; color: var(--ink); }
 .projects-empty p { margin: 0 0 10px; max-width: 380px; line-height: 1.5; }
 
+/* ==========================================================================
+   LaTeX Studio — Projects Hub (2-Column Rail + Project Table)
+   ========================================================================== */
+.hub-page {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.hub-rail {
+  width: 228px;
+  flex: 0 0 228px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 10px;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+}
+
+.hub-rail-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hub-rail-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t), color var(--t), border-color var(--t);
+}
+.hub-rail-item:hover { background: var(--muted); }
+.hub-rail-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.hub-rail-item-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hub-rail-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--secondary);
+  background: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 7px;
+  line-height: 18px;
+}
+.hub-rail-item.active .hub-rail-count,
+.hub-rail-folder.active .hub-rail-count {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.hub-rail-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px 2px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--secondary);
+}
+
+.hub-rail-folders {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hub-rail-empty {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.hub-rail-folder {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--r-sm);
+  transition: background var(--t);
+}
+.hub-rail-folder:hover { background: var(--muted); }
+.hub-rail-folder.active { background: var(--accent-soft); }
+
+.hub-rail-folder-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.hub-rail-folder.active .hub-rail-folder-btn {
+  color: var(--accent);
+  font-weight: 600;
+}
+.hub-rail-folder-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-rail-folder-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+  opacity: 0;
+  transition: opacity var(--t);
+}
+.hub-rail-folder:hover .hub-rail-folder-actions,
+.hub-rail-folder:focus-within .hub-rail-folder-actions {
+  opacity: 1;
+}
+
+.hub-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+  transition: background var(--t), color var(--t);
+}
+.hub-icon-btn:hover { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-xs); }
+.hub-icon-btn.danger:hover { color: var(--danger); background: var(--danger-soft); }
+
+.hub-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: clamp(14px, 2.2vw, 24px);
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.hub-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.hub-header-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.hub-header-title h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.015em;
+}
+.hub-storage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--secondary);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
+.hub-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hub-search {
+  position: relative;
+  flex: 1 1 220px;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+}
+.hub-search svg {
+  position: absolute;
+  left: 10px;
+  color: var(--secondary);
+  pointer-events: none;
+}
+.hub-search input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px 0 32px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+.hub-search input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.hub-sort-select {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.hub-table-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.hub-table {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  overflow-y: auto;
+}
+
+.hub-table-head,
+.hub-table-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 2.2fr) minmax(110px, 1fr) 82px 120px 132px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+}
+
+.hub-table-head {
+  min-height: 36px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--secondary);
+  background: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+.hub-col-actions { text-align: right; }
+
+.hub-table-row {
+  min-height: 48px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+  transition: background var(--t);
+}
+.hub-table-row:last-child { border-bottom: none; }
+.hub-table-row:hover { background: var(--muted); }
+.hub-table-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.hub-cell-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.hub-cell-name svg { flex-shrink: 0; color: var(--accent); }
+.hub-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-cell-folder { min-width: 0; }
+.hub-folder-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--muted);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hub-folder-badge.unfiled {
+  color: var(--secondary);
+  background: transparent;
+  border-style: dashed;
+}
+
+.hub-cell-meta {
+  font-size: 12.5px;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.hub-cell-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.hub-move-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.hub-move-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.hub-move-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--t), border-color var(--t);
+}
+.hub-move-option:hover { background: var(--muted); }
+.hub-move-option.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* ==========================================================================
+   LaTeX Studio — Scoped Editor Breadcrumb, Project Switcher & Virtual Tree
+   ========================================================================== */
+.latex-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.latex-breadcrumb-back {
+  padding-inline: 7px;
+  gap: 4px;
+}
+.latex-breadcrumb-sep {
+  color: var(--line-strong);
+  font-size: 12px;
+  user-select: none;
+}
+.latex-breadcrumb-folder {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.latex-switcher-wrap {
+  position: relative;
+}
+.latex-switcher-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--t), border-color var(--t);
+}
+.latex-switcher-btn:hover { background: var(--muted); border-color: var(--line-strong); }
+.latex-switcher-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.latex-switcher-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 65;
+  min-width: 220px;
+  max-width: 300px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.latex-switcher-group-title {
+  padding: 3px 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--secondary);
+}
+.latex-switcher-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.latex-switcher-item:hover { background: var(--muted); }
+.latex-switcher-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.latex-switcher-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.latex-main-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.latex-entry-pill {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+
+.latex-tree-row.vdir {
+  font-weight: 600;
+  color: var(--ink);
+}
+.latex-tree-row.vdir.open .latex-chevron {
+  transform: rotate(90deg);
+}
+
+@media (max-width: 820px) {
+  .hub-page { flex-direction: column; overflow-y: auto; }
+  .hub-rail {
+    width: 100%;
+    flex: 0 0 auto;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+    padding: 10px 12px;
+  }
+  .hub-rail-folder-actions { opacity: 1; }
+  .hub-table-head,
+  .hub-table-row {
+    grid-template-columns: minmax(140px, 1fr) 96px 120px;
+  }
+  .hub-table-head > :nth-child(2),
+  .hub-table-row > :nth-child(2),
+  .hub-table-head > :nth-child(3),
+  .hub-table-row > :nth-child(3) {
+    display: none;
+  }
+  .latex-breadcrumb-folder { display: none; }
+}
+
 /* --------------------------------------------------------------------------
    Mobile optimisation (<= 820px): one tight scroll, thumb-sized targets.
    -------------------------------------------------------------------------- */
