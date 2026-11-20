@@ -2,7 +2,6 @@
 
 use leptos::prelude::*;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
     FileText,
@@ -46,7 +45,6 @@ pub enum IconKind {
     LogIn,
     UserPlus,
     Mail,
-    Lock,
     LockKeyhole,
     ShieldCheck,
     Clock,
@@ -107,8 +105,6 @@ pub enum IconKind {
     SeparatorHorizontal,
     Lightbulb,
     Move,
-    LockOpen,
-    Share2,
     WandSparkles,
     Merge,
     Droplet,
@@ -223,9 +219,6 @@ pub fn Icon(
         }
         IconKind::Mail => {
             r#"<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>"#
-        }
-        IconKind::Lock => {
-            r#"<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>"#
         }
         IconKind::LockKeyhole => {
             r#"<circle cx="12" cy="16" r="1"/><rect x="3" y="10" width="18" height="12" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/>"#
@@ -396,12 +389,6 @@ pub fn Icon(
         }
         IconKind::Move => {
             r#"<path d="M12 2v20"/><path d="m15 19-3 3-3-3"/><path d="m19 9 3 3-3 3"/><path d="M2 12h20"/><path d="m5 9-3 3 3 3"/><path d="m9 5 3-3 3 3"/>"#
-        }
-        IconKind::LockOpen => {
-            r#"<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>"#
-        }
-        IconKind::Share2 => {
-            r#"<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" x2="15.42" y1="13.51" y2="17.49"/><line x1="15.41" x2="8.59" y1="6.51" y2="10.49"/>"#
         }
         IconKind::WandSparkles => {
             r#"<path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/>"#
