@@ -3,6 +3,7 @@
 
 use crate::components::auth_modal::{AuthModal, AuthMode};
 use crate::components::import_modal::{read_browser_files, ImportWorkspaceModal};
+use crate::components::latex_projects_hub::LatexProjectsHub;
 use crate::components::modal::ConfirmDialog;
 use crate::components::offline_banner::use_online_status;
 use crate::components::toast::use_toast;
@@ -20,6 +21,10 @@ use crate::supabase::{
     bump_workspace_revision, enqueue_cloud_save, record_and_sync_activity, use_auth,
     write_cloud_cache,
 };
+use crate::workspace_actions::{
+    duplicate_file_in_project, export_project_zip, find_project_with_folder,
+    set_main_file_in_project,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use leptos::prelude::*;
@@ -33,14 +38,14 @@ use pdf_studio_core::latex_repair::{
 };
 use pdf_studio_core::types::{ActivityEntry, ActivityStatus, ToolMode};
 use pdf_studio_core::workspace::{
-    add_file, add_folder, add_project, count_tree_stats, find_file_location, find_project,
-    first_file_id, move_file, move_project, remove_tree_node, rename_tree_node,
-    sanitize_file_name, sanitize_folder_name, unique_name, update_file_content, LatexFileNode,
-    LatexFolderNode, LatexProjectNode, LatexRootNode, LatexWorkspaceState, DEFAULT_BLANK_LATEX,
+    add_file, find_file_location, find_project, first_file_id, move_file, remove_tree_node,
+    rename_tree_node, resolve_main_file_id, sanitize_file_name, sanitize_folder_name, unique_name,
+    update_file_content, LatexFileNode, LatexProjectNode, LatexRootNode, LatexWorkspaceState,
+    DEFAULT_BLANK_LATEX,
 };
 use pdf_studio_export::zip_writer::ZipBuilder;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
@@ -909,14 +914,333 @@ fn LaTeXRepairAssistant(
 }
 
 /* --------------------------------------------------------------------------
-   Main Overleaf-style `LaTeXStudio` Component
+   Virtual Subfolder Tree Builder for Scoped Single-Project Explorer
+   -------------------------------------------------------------------------- */
+
+#[derive(Debug, Clone)]
+struct VirtualDir {
+    name: String,
+    path: String,
+    dirs: Vec<VirtualDir>,
+    files: Vec<LatexFileNode>,
+}
+
+fn build_virtual_tree(files: &[LatexFileNode]) -> VirtualDir {
+    #[derive(Default)]
+    struct Builder {
+        dirs: BTreeMap<String, Builder>,
+        files: Vec<LatexFileNode>,
+    }
+
+    impl Builder {
+        fn insert(&mut self, parts: &[&str], file: LatexFileNode) {
+            if parts.len() <= 1 {
+                self.files.push(file);
+            } else {
+                self.dirs
+                    .entry(parts[0].to_string())
+                    .or_default()
+                    .insert(&parts[1..], file);
+            }
+        }
+
+        fn into_dir(self, name: String, path: String) -> VirtualDir {
+            let dirs = self
+                .dirs
+                .into_iter()
+                .map(|(seg, sub)| {
+                    let sub_path = if path.is_empty() {
+                        seg.clone()
+                    } else {
+                        format!("{path}/{seg}")
+                    };
+                    sub.into_dir(seg, sub_path)
+                })
+                .collect();
+            let mut files = self.files;
+            files.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            VirtualDir {
+                name,
+                path,
+                dirs,
+                files,
+            }
+        }
+    }
+
+    let mut root = Builder::default();
+    for file in files {
+        let trimmed = file.name.trim_matches('/');
+        let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        root.insert(&parts, file.clone());
+    }
+    root.into_dir(String::new(), String::new())
+}
+
+fn collect_virtual_dir_paths(dir: &VirtualDir, out: &mut Vec<String>) {
+    if !dir.path.is_empty() {
+        out.push(dir.path.clone());
+    }
+    for sub in &dir.dirs {
+        collect_virtual_dir_paths(sub, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_virtual_dir(
+    dir: VirtualDir,
+    depth: usize,
+    main_file_id: Option<String>,
+    workspace: RwSignal<LatexWorkspaceState>,
+    collapsed_dirs: RwSignal<HashSet<String>>,
+    selected_file_ids: RwSignal<HashSet<String>>,
+    on_open_file: Callback<String>,
+    on_new_file_in_dir: Callback<String>,
+    on_set_main: Callback<String>,
+    on_duplicate: Callback<String>,
+    on_move_file: Callback<String>,
+    on_rename_file: Callback<(String, String)>,
+    on_delete_file: Callback<(String, String)>,
+) -> AnyView {
+    let dir_views: Vec<AnyView> = dir
+        .dirs
+        .into_iter()
+        .map(|sub| {
+            let sub_path = sub.path.clone();
+            let sub_path_cls = sub.path.clone();
+            let sub_path_toggle = sub.path.clone();
+            let sub_path_toggle_key = sub.path.clone();
+            let sub_path_new = sub.path.clone();
+            let sub_path_body = sub.path.clone();
+            let sub_name = sub.name.clone();
+            let sub_for_children = sub.clone();
+            let main_for_children = main_file_id.clone();
+            view! {
+                <div>
+                    <div
+                        class=move || {
+                            if !collapsed_dirs.get().contains(&sub_path_cls) {
+                                "latex-tree-row vdir open"
+                            } else {
+                                "latex-tree-row vdir"
+                            }
+                        }
+                        style=format!("padding-left: {}px;", 8 + depth * 14)
+                        role="button"
+                        tabindex="0"
+                        title=sub_path
+                        on:click=move |_| {
+                            collapsed_dirs.update(|set| {
+                                if !set.remove(&sub_path_toggle) {
+                                    set.insert(sub_path_toggle.clone());
+                                }
+                            });
+                        }
+                        on:keydown=move |ev: web_sys::KeyboardEvent| {
+                            if ev.is_composing() || ev.key_code() == 229 { return; }
+                            if ev.key() == "Enter" || ev.key() == " " {
+                                ev.prevent_default();
+                                collapsed_dirs.update(|set| {
+                                    if !set.remove(&sub_path_toggle_key) {
+                                        set.insert(sub_path_toggle_key.clone());
+                                    }
+                                });
+                            }
+                        }
+                    >
+                        <Icon kind=IconKind::ChevronRight size=13 class="latex-chevron" />
+                        <Icon kind=IconKind::Folder size=14 class="latex-tree-icon" />
+                        <span class="latex-tree-name">{sub_name}</span>
+                        <span class="latex-tree-actions">
+                            <button
+                                type="button"
+                                class="latex-tree-action"
+                                title="New file in this subfolder"
+                                on:click=move |ev| {
+                                    ev.stop_propagation();
+                                    on_new_file_in_dir.run(format!("{sub_path_new}/untitled.tex"));
+                                }
+                            >
+                                <Icon kind=IconKind::Plus size=12 />
+                            </button>
+                        </span>
+                    </div>
+                    {move || {
+                        (!collapsed_dirs.get().contains(&sub_path_body)).then(|| {
+                            render_virtual_dir(
+                                sub_for_children.clone(),
+                                depth + 1,
+                                main_for_children.clone(),
+                                workspace,
+                                collapsed_dirs,
+                                selected_file_ids,
+                                on_open_file,
+                                on_new_file_in_dir,
+                                on_set_main,
+                                on_duplicate,
+                                on_move_file,
+                                on_rename_file,
+                                on_delete_file,
+                            )
+                        })
+                    }}
+                </div>
+            }
+            .into_any()
+        })
+        .collect();
+
+    let file_views: Vec<AnyView> = dir
+        .files
+        .into_iter()
+        .map(|file| {
+            let fid = file.id.clone();
+            let fid_open = file.id.clone();
+            let fid_open_key = file.id.clone();
+            let fid_check = file.id.clone();
+            let fid_check_toggle = file.id.clone();
+            let fid_main = file.id.clone();
+            let fid_dup = file.id.clone();
+            let fid_move = file.id.clone();
+            let fid_ren = file.id.clone();
+            let fid_del = file.id.clone();
+            let full_name = file.name.clone();
+            let fname_ren = file.name.clone();
+            let fname_del = file.name.clone();
+            let display_name = file
+                .name
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file.name)
+                .to_string();
+            let is_main = main_file_id.as_deref() == Some(file.id.as_str());
+            let is_tex = file.name.to_ascii_lowercase().ends_with(".tex");
+
+            view! {
+                <div
+                    class=move || {
+                        if workspace.get().active_file_id.as_deref() == Some(fid.as_str()) {
+                            "latex-tree-row file active"
+                        } else {
+                            "latex-tree-row file"
+                        }
+                    }
+                    style=format!("padding-left: {}px;", 8 + depth * 14)
+                    role="button"
+                    tabindex="0"
+                    title=full_name
+                    on:click=move |_| on_open_file.run(fid_open.clone())
+                    on:keydown=move |ev: web_sys::KeyboardEvent| {
+                        if ev.is_composing() || ev.key_code() == 229 { return; }
+                        if ev.key() == "Enter" || ev.key() == " " {
+                            ev.prevent_default();
+                            on_open_file.run(fid_open_key.clone());
+                        }
+                    }
+                >
+                    <input
+                        type="checkbox"
+                        class="latex-tree-check"
+                        checked=move || selected_file_ids.get().contains(&fid_check)
+                        on:click=move |ev| ev.stop_propagation()
+                        on:change=move |_| {
+                            selected_file_ids.update(|set| {
+                                if !set.remove(&fid_check_toggle) {
+                                    set.insert(fid_check_toggle.clone());
+                                }
+                            });
+                        }
+                    />
+                    <Icon kind=IconKind::FileCode2 size=14 class="latex-tree-icon" />
+                    <span class="latex-tree-name">{display_name}</span>
+                    {is_main.then(|| view! {
+                        <span class="latex-main-badge" title="Compile entry file">"Main"</span>
+                    })}
+                    <span class="latex-tree-actions">
+                        {(!is_main && is_tex).then(|| {
+                            let id_m = fid_main.clone();
+                            view! {
+                                <button
+                                    type="button"
+                                    class="latex-tree-action"
+                                    title="Set as Main compile file"
+                                    on:click=move |ev| {
+                                        ev.stop_propagation();
+                                        on_set_main.run(id_m.clone());
+                                    }
+                                >
+                                    <Icon kind=IconKind::CheckCircle2 size=12 />
+                                </button>
+                            }
+                        })}
+                        <button
+                            type="button"
+                            class="latex-tree-action"
+                            title="Duplicate file"
+                            on:click=move |ev| {
+                                ev.stop_propagation();
+                                on_duplicate.run(fid_dup.clone());
+                            }
+                        >
+                            <Icon kind=IconKind::Copy size=12 />
+                        </button>
+                        <button
+                            type="button"
+                            class="latex-tree-action"
+                            title="Move file to another project"
+                            on:click=move |ev| {
+                                ev.stop_propagation();
+                                on_move_file.run(fid_move.clone());
+                            }
+                        >
+                            <Icon kind=IconKind::FolderInput size=12 />
+                        </button>
+                        <button
+                            type="button"
+                            class="latex-tree-action"
+                            title="Rename file"
+                            on:click=move |ev| {
+                                ev.stop_propagation();
+                                on_rename_file.run((fid_ren.clone(), fname_ren.clone()));
+                            }
+                        >
+                            <Icon kind=IconKind::Pencil size=12 />
+                        </button>
+                        <button
+                            type="button"
+                            class="latex-tree-action"
+                            title="Delete file"
+                            on:click=move |ev| {
+                                ev.stop_propagation();
+                                on_delete_file.run((fid_del.clone(), fname_del.clone()));
+                            }
+                        >
+                            <Icon kind=IconKind::Trash2 size=12 />
+                        </button>
+                    </span>
+                </div>
+            }
+            .into_any()
+        })
+        .collect();
+
+    view! {
+        <>
+            {dir_views}
+            {file_views}
+        </>
+    }
+    .into_any()
+}
+
+/* --------------------------------------------------------------------------
+   Main 2-Mode `LaTeXStudio` Component (Projects Hub <-> Scoped Project IDE)
    -------------------------------------------------------------------------- */
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NameMode {
-    NewProject,
-    NewFolder,
     NewFile,
+    NewSubfolder,
     RenameNode,
 }
 
@@ -928,7 +1252,7 @@ struct NamePrompt {
 
 #[derive(Debug, Clone)]
 struct DeletePrompt {
-    kind: &'static str, // "folder" | "project" | "file" | "selection"
+    kind: &'static str, // "file" | "selection"
     id: String,
     label: String,
     extra: String,
@@ -937,66 +1261,56 @@ struct DeletePrompt {
 #[component]
 pub fn LaTeXStudio(
     workspace: RwSignal<LatexWorkspaceState>,
-    initial_project_id: Signal<Option<String>>,
+    opened_project_id: RwSignal<Option<String>>,
+    auto_repair: Signal<bool>,
+) -> impl IntoView {
+    let active_project_exists = Memo::new(move |_| {
+        opened_project_id
+            .get()
+            .is_some_and(|pid| find_project(&workspace.get().tree, &pid).is_some())
+    });
+
+    Effect::new(move |_| {
+        if opened_project_id.get().is_some() && !active_project_exists.get() {
+            opened_project_id.set(None);
+        }
+    });
+
+    view! {
+        {move || if active_project_exists.get() {
+            view! {
+                <LaTeXProjectEditor
+                    workspace=workspace
+                    opened_project_id=opened_project_id
+                    auto_repair=auto_repair
+                />
+            }.into_any()
+        } else {
+            view! {
+                <LatexProjectsHub
+                    workspace=workspace
+                    on_open_project=Callback::new(move |pid| opened_project_id.set(Some(pid)))
+                />
+            }.into_any()
+        }}
+    }
+}
+
+#[component]
+fn LaTeXProjectEditor(
+    workspace: RwSignal<LatexWorkspaceState>,
+    opened_project_id: RwSignal<Option<String>>,
     auto_repair: Signal<bool>,
 ) -> impl IntoView {
     let toast = use_toast();
     let auth = use_auth();
-    let online = use_online_status();
-
-    // Ensure opened project has at least one active file
-    Effect::new(move |_| {
-        if let Some(pid) = initial_project_id.get() {
-            let mut created_ws = None;
-            workspace.update(|ws| {
-                if let Some(proj) = find_project(&ws.tree, &pid) {
-                    if let Some(first) = proj.files.first() {
-                        ws.active_file_id = Some(first.id.clone());
-                    } else {
-                        let (next_tree, file) = add_file(
-                            &ws.tree,
-                            &pid,
-                            next_uid("file"),
-                            "main.tex".to_string(),
-                            Some(DEFAULT_BLANK_LATEX.to_string()),
-                            now_ms(),
-                        );
-                        ws.tree = next_tree;
-                        ws.active_file_id = Some(file.id);
-                        created_ws = Some(ws.clone());
-                    }
-                }
-            });
-            if let Some(ws_snap) = created_ws {
-                if let Some(u) = auth.user.get_untracked() {
-                    enqueue_cloud_save(u.uid, u.email, ws_snap, HashSet::new(), |_| {});
-                } else {
-                    save_local_workspace(&ws_snap);
-                }
-            }
-        }
-    });
+    let _online = use_online_status();
 
     let side_open = RwSignal::new(true);
     let mobile_pane = RwSignal::new("editor"); // "files" | "editor" | "preview"
-    let expanded_ids = RwSignal::new({
-        let mut set = HashSet::new();
-        for node in &workspace.get_untracked().tree {
-            match node {
-                LatexRootNode::Project(p) => {
-                    set.insert(p.id.clone());
-                }
-                LatexRootNode::Folder(f) => {
-                    set.insert(f.id.clone());
-                    for p in &f.projects {
-                        set.insert(p.id.clone());
-                    }
-                }
-            }
-        }
-        set
-    });
+    let collapsed_dirs = RwSignal::new(HashSet::<String>::new());
     let selected_file_ids = RwSignal::new(HashSet::<String>::new());
+    let project_switcher_open = RwSignal::new(false);
 
     let auto_compile = RwSignal::new(get_latex_autocompile());
     let auto_compile_gen = RwSignal::new(0u64);
@@ -1091,7 +1405,6 @@ pub fn LaTeXStudio(
     let assistant_open = RwSignal::new(false);
     let cloud_status = RwSignal::new("local"); // "synced" | "syncing" | "error" | "local"
 
-    let create_menu_open = RwSignal::new(false);
     let account_menu_open = RwSignal::new(false);
     let import_modal_open = RwSignal::new(false);
     let dropped_import_payload = RwSignal::new(Option::<(Vec<ExtractedCodeFile>, String)>::None);
@@ -1127,9 +1440,62 @@ pub fn LaTeXStudio(
     let confirm_clear = RwSignal::new(false);
     let name_prompt = RwSignal::new(Option::<NamePrompt>::None);
     let name_input = RwSignal::new(String::new());
-    let move_dialog = RwSignal::new(Option::<(&'static str, String)>::None); // ("file"|"project", id)
+    let move_dialog = RwSignal::new(Option::<String>::None); // file_id
     let move_target_sel = RwSignal::new(String::new());
     let delete_prompt = RwSignal::new(Option::<DeletePrompt>::None);
+
+    // Ensure opened project has an active file and reset project-local state on project switch
+    Effect::new(move |prev_pid: Option<Option<String>>| {
+        let pid_opt = opened_project_id.get();
+        let switched = prev_pid.as_ref() != Some(&pid_opt);
+        if let Some(ref pid) = pid_opt {
+            if switched {
+                project_switcher_open.set(false);
+                selected_file_ids.set(HashSet::new());
+                collapsed_dirs.set(HashSet::new());
+                compile_error.set(None);
+                last_compiled_sig.set(None);
+                if let Some(old) = compiled_pdf.get_untracked() {
+                    revoke_blob_url(&old.url);
+                }
+                compiled_pdf.set(None);
+            }
+            let mut created_ws = None;
+            workspace.update(|ws| {
+                if let Some(proj) = find_project(&ws.tree, pid) {
+                    let active_in_proj = ws
+                        .active_file_id
+                        .as_deref()
+                        .is_some_and(|fid| proj.files.iter().any(|f| f.id == fid));
+                    if !active_in_proj {
+                        if let Some(entry_id) = resolve_main_file_id(proj) {
+                            ws.active_file_id = Some(entry_id);
+                        } else {
+                            let (next_tree, file) = add_file(
+                                &ws.tree,
+                                pid,
+                                next_uid("file"),
+                                "main.tex".to_string(),
+                                Some(DEFAULT_BLANK_LATEX.to_string()),
+                                now_ms(),
+                            );
+                            ws.tree = next_tree;
+                            ws.active_file_id = Some(file.id);
+                            created_ws = Some(ws.clone());
+                        }
+                    }
+                }
+            });
+            if let Some(ws_snap) = created_ws {
+                if let Some(u) = auth.user.get_untracked() {
+                    enqueue_cloud_save(u.uid, u.email, ws_snap, HashSet::new(), |_| {});
+                } else {
+                    save_local_workspace(&ws_snap);
+                }
+            }
+        }
+        pid_opt
+    });
 
     let save_ws_cache_only = move |ws: &LatexWorkspaceState| {
         if let Some(u) = auth.user.get_untracked() {
@@ -1142,9 +1508,19 @@ pub fn LaTeXStudio(
 
     let persist_ws = move |mut next_ws: LatexWorkspaceState, deleted: HashSet<String>| {
         cancel_cloud_save_timer();
+        let scoped_pid = opened_project_id.get_untracked();
         next_ws.active_file_id = next_ws
             .active_file_id
-            .filter(|id| find_file_location(&next_ws.tree, id).is_some())
+            .filter(|id| {
+                find_file_location(&next_ws.tree, id)
+                    .is_some_and(|(p, _)| scoped_pid.as_deref().map_or(true, |sp| p.id == sp))
+            })
+            .or_else(|| {
+                scoped_pid
+                    .as_deref()
+                    .and_then(|sp| find_project(&next_ws.tree, sp))
+                    .and_then(resolve_main_file_id)
+            })
             .or_else(|| first_file_id(&next_ws.tree));
         workspace.set(next_ws.clone());
         if let Some(u) = auth.user.get_untracked() {
@@ -1191,53 +1567,46 @@ pub fn LaTeXStudio(
         }
     };
 
+    let active_project = Signal::derive(move || {
+        let pid = opened_project_id.get()?;
+        find_project(&workspace.get().tree, &pid).cloned()
+    });
+
     let active_location = Signal::derive(move || {
         let ws = workspace.get();
-        let fid = ws.active_file_id.as_deref()?;
-        let (proj, file) = find_file_location(&ws.tree, fid)?;
-        if let Some(scoped_id) = initial_project_id.get() {
-            if proj.id != scoped_id {
-                return None;
-            }
-        }
+        let pid = opened_project_id.get()?;
+        let proj = find_project(&ws.tree, &pid)?;
+        let file = ws
+            .active_file_id
+            .as_deref()
+            .and_then(|fid| proj.files.iter().find(|f| f.id == fid))
+            .or_else(|| {
+                resolve_main_file_id(proj)
+                    .and_then(|mid| proj.files.iter().find(|f| f.id == mid))
+            })
+            .or_else(|| proj.files.first())?;
         Some((proj.clone(), file.clone()))
     });
 
-    let active_file_id = Memo::new(move |_| active_location.get().map(|(_, file)| file.id));
-
-    let sidebar_tree = Signal::derive(move || {
-        let ws = workspace.get();
-        if let Some(scoped_id) = initial_project_id.get() {
-            if let Some(p) = find_project(&ws.tree, &scoped_id) {
-                return vec![LatexRootNode::Project(p.clone())];
-            }
-        }
-        ws.tree
+    let compile_target_location = Signal::derive(move || {
+        let (proj, active_file) = active_location.get()?;
+        let target = resolve_main_file_id(&proj)
+            .and_then(|mid| proj.files.iter().find(|f| f.id == mid).cloned())
+            .unwrap_or(active_file);
+        Some((proj, target))
     });
 
+    let compile_target_file_id =
+        Memo::new(move |_| compile_target_location.get().map(|(_, file)| file.id));
+
     let flat_sidebar_files = Signal::derive(move || {
-        let mut out: Vec<(String, String, String)> = Vec::new(); // (id, path, content)
-        for node in sidebar_tree.get() {
-            match node {
-                LatexRootNode::Project(p) => {
-                    for f in p.files {
-                        out.push((f.id, format!("{}/{}", p.name, f.name), f.content));
-                    }
-                }
-                LatexRootNode::Folder(folder) => {
-                    for p in folder.projects {
-                        for f in p.files {
-                            out.push((
-                                f.id,
-                                format!("{}/{}/{}", folder.name, p.name, f.name),
-                                f.content,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        out
+        let Some(proj) = active_project.get() else {
+            return Vec::new();
+        };
+        proj.files
+            .into_iter()
+            .map(|f| (f.id, f.name, f.content))
+            .collect::<Vec<(String, String, String)>>()
     });
 
     // Automatically trigger repair session when a fatal TeX error arrives and `auto_repair` is enabled
@@ -1251,7 +1620,7 @@ pub fn LaTeXStudio(
         if !auto_repair.get() || repairing.get_untracked() || compiling.get_untracked() {
             return;
         }
-        let src_now = active_location
+        let src_now = compile_target_location
             .get_untracked()
             .map(|(_, f)| f.content)
             .unwrap_or_default();
@@ -1277,7 +1646,7 @@ pub fn LaTeXStudio(
         compile_seq: RwSignal<u64>,
         last_compiled_sig: RwSignal<Option<String>>,
         compile_abort_ctrl: StoredValue<Option<web_sys::AbortController>, LocalStorage>,
-        active_location: Signal<Option<(LatexProjectNode, LatexFileNode)>>,
+        compile_target_location: Signal<Option<(LatexProjectNode, LatexFileNode)>>,
         compiled_pdf: RwSignal<Option<CompiledPdfData>>,
         compile_error: RwSignal<Option<CompileDiagnostic>>,
         show_log: RwSignal<bool>,
@@ -1296,7 +1665,7 @@ pub fn LaTeXStudio(
             if quiet { pending_auto_compile.set(true); }
             return;
         }
-        let Some((proj, file)) = active_location.get_untracked() else {
+        let Some((proj, file)) = compile_target_location.get_untracked() else {
             if !quiet {
                 toast.error("Create or select a .tex file first.");
             }
@@ -1305,15 +1674,7 @@ pub fn LaTeXStudio(
         let tex = file.content.clone();
         let fname = file.name.clone();
         let fid = file.id.clone();
-        let ctx_files: Vec<LatexContextFile> = proj
-            .files
-            .into_iter()
-            .filter(|f| f.id != fid)
-            .map(|f| LatexContextFile {
-                name: f.name,
-                content: f.content,
-            })
-            .collect();
+        let ctx_files = collect_project_context_files(&proj, &fid);
 
         let sig = compute_compile_signature(&fid, &tex, &ctx_files);
         if quiet
@@ -1362,7 +1723,7 @@ pub fn LaTeXStudio(
                 return;
             }
             compile_abort_ctrl.set_value(None);
-            let current_input = active_location.with_untracked(|loc| {
+            let current_input = compile_target_location.with_untracked(|loc| {
                 loc.as_ref().is_some_and(|(proj, file)| {
                     file.id == fid && file.content == tex && collect_project_context_files(proj, &fid) == ctx_files
                 })
@@ -1436,7 +1797,7 @@ pub fn LaTeXStudio(
                         compile_seq,
                         last_compiled_sig,
                         compile_abort_ctrl,
-                        active_location,
+                        compile_target_location,
                         compiled_pdf,
                         compile_error,
                         show_log,
@@ -1460,7 +1821,7 @@ pub fn LaTeXStudio(
             compile_seq,
             last_compiled_sig,
             compile_abort_ctrl,
-            active_location,
+            compile_target_location,
             compiled_pdf,
             compile_error,
             show_log,
@@ -1480,7 +1841,7 @@ pub fn LaTeXStudio(
             compile_seq,
             last_compiled_sig,
             compile_abort_ctrl,
-            active_location,
+            compile_target_location,
             compiled_pdf,
             compile_error,
             show_log,
@@ -1553,62 +1914,9 @@ pub fn LaTeXStudio(
         let now = now_ms();
 
         match prompt.mode {
-            NameMode::NewProject => {
-                let (p_count, _) = count_tree_stats(&ws.tree);
-                let clean = sanitize_folder_name(&raw);
-                let desired = if clean.is_empty() {
-                    format!("Project {}", p_count + 1)
-                } else {
-                    clean
-                };
-                let (next_tree, proj) = add_project(
-                    &ws.tree,
-                    prompt.target_id.as_deref(),
-                    next_uid("proj"),
-                    next_uid("file"),
-                    desired.clone(),
-                    now,
-                );
-                let active_id = proj.files.first().map(|f| f.id.clone());
-                if let Some(ref fid) = prompt.target_id {
-                    expanded_ids.update(|s| {
-                        s.insert(fid.clone());
-                    });
-                }
-                expanded_ids.update(|s| {
-                    s.insert(proj.id.clone());
-                });
-                persist_ws(
-                    LatexWorkspaceState {
-                        tree: next_tree,
-                        active_file_id: active_id,
-                    },
-                    HashSet::new(),
-                );
-                toast.success(format!("Project “{desired}” created."));
-            }
-            NameMode::NewFolder => {
-                let clean = sanitize_folder_name(&raw);
-                let desired = if clean.is_empty() {
-                    "folder".to_string()
-                } else {
-                    clean
-                };
-                let (next_tree, folder) = add_folder(&ws.tree, next_uid("fld"), desired.clone(), now);
-                expanded_ids.update(|s| {
-                    s.insert(folder.id);
-                });
-                persist_ws(
-                    LatexWorkspaceState {
-                        tree: next_tree,
-                        active_file_id: ws.active_file_id,
-                    },
-                    HashSet::new(),
-                );
-                toast.success(format!("Folder “{desired}” created."));
-            }
-            NameMode::NewFile => {
-                if let Some(pid) = prompt.target_id {
+            NameMode::NewFile | NameMode::NewSubfolder => {
+                let target_pid = prompt.target_id.or_else(|| opened_project_id.get_untracked());
+                if let Some(pid) = target_pid {
                     if let Some(proj) = find_project(&ws.tree, &pid) {
                         let existing: Vec<&str> =
                             proj.files.iter().map(|f| f.name.as_str()).collect();
@@ -1625,9 +1933,6 @@ pub fn LaTeXStudio(
                             None,
                             now,
                         );
-                        expanded_ids.update(|s| {
-                            s.insert(pid);
-                        });
                         persist_ws(
                             LatexWorkspaceState {
                                 tree: next_tree,
@@ -1675,7 +1980,6 @@ pub fn LaTeXStudio(
             if next_ws.active_file_id.as_deref() == Some(file_id.as_str()) {
                 return;
             }
-            cancel_auto_compile_timer();
             next_ws.active_file_id = Some(file_id);
             if cloud_save_timer.get_untracked().is_some() {
                 persist_ws(next_ws, HashSet::new());
@@ -1683,367 +1987,88 @@ pub fn LaTeXStudio(
                 save_ws_cache_only(&next_ws);
                 workspace.set(next_ws);
             }
-            compile_error.set(None);
-            if auto_compile.get_untracked() {
-                run_compile_quiet();
-            }
         });
     };
 
-    let render_file_row = move |file: LatexFileNode, depth: usize| {
-        let fid = file.id.clone();
-        let fid_open = file.id.clone();
-        let fid_check = file.id.clone();
-        let fid_move = file.id.clone();
-        let fid_ren = file.id.clone();
-        let fid_del = file.id.clone();
-        let fname = file.name.clone();
-        let fname_ren = file.name.clone();
-        let fname_del = file.name.clone();
-
-        let fid_open_key = file.id.clone();
-
-        view! {
-            <div
-                class=move || {
-                    if workspace.get().active_file_id.as_deref() == Some(fid.as_str()) {
-                        "latex-tree-row file active"
-                    } else {
-                        "latex-tree-row file"
-                    }
-                }
-                style=format!("padding-left: {}px;", 8 + depth * 16)
-                role="button"
-                tabindex="0"
-                on:click=move |_| open_file(fid_open.clone())
-                on:keydown=move |ev: web_sys::KeyboardEvent| {
-                    if ev.is_composing() || ev.key_code() == 229 { return; }
-                    if ev.key() == "Enter" || ev.key() == " " {
-                        ev.prevent_default();
-                        open_file(fid_open_key.clone());
-                    }
-                }
-            >
-                <Icon kind=IconKind::GripVertical size=12 class="latex-tree-grip" />
-                <input
-                    type="checkbox"
-                    class="latex-tree-check"
-                    checked=move || selected_file_ids.get().contains(&fid_check)
-                    on:click=move |ev| ev.stop_propagation()
-                    on:change={
-                        let id = file.id.clone();
-                        move |_| {
-                            selected_file_ids.update(|set| {
-                                if !set.remove(&id) {
-                                    set.insert(id.clone());
-                                }
-                            });
-                        }
-                    }
-                />
-                <Icon kind=IconKind::FileCode2 size=14 class="latex-tree-icon" />
-                <span class="latex-tree-name">{fname}</span>
-                <span class="latex-tree-actions">
-                    <button
-                        type="button"
-                        class="latex-tree-action"
-                        title="Move file to another project"
-                        on:click=move |ev| {
-                            ev.stop_propagation();
-                            move_target_sel.set(String::new());
-                            move_dialog.set(Some(("file", fid_move.clone())));
-                        }
-                    >
-                        <Icon kind=IconKind::FolderInput size=12 />
-                    </button>
-                    <button
-                        type="button"
-                        class="latex-tree-action"
-                        title="Rename file"
-                        on:click=move |ev| {
-                            ev.stop_propagation();
-                            open_name_prompt(NameMode::RenameNode, Some(fid_ren.clone()), &fname_ren);
-                        }
-                    >
-                        <Icon kind=IconKind::Pencil size=12 />
-                    </button>
-                    <button
-                        type="button"
-                        class="latex-tree-action"
-                        title="Delete file"
-                        on:click=move |ev| {
-                            ev.stop_propagation();
-                            delete_prompt.set(Some(DeletePrompt {
-                                kind: "file",
-                                id: fid_del.clone(),
-                                label: fname_del.clone(),
-                                extra: "This cannot be undone.".to_string(),
-                            }));
-                        }
-                    >
-                        <Icon kind=IconKind::Trash2 size=12 />
-                    </button>
-                </span>
-            </div>
+    let on_open_file = Callback::new(move |fid: String| open_file(fid));
+    let on_new_file_in_dir = Callback::new(move |initial: String| {
+        if let Some(pid) = opened_project_id.get_untracked() {
+            open_name_prompt(NameMode::NewFile, Some(pid), &initial);
         }
-    };
-
-    let render_project_block = move |proj: LatexProjectNode, depth: usize| {
-        let pid = proj.id.clone();
-        let pid_toggle = proj.id.clone();
-        let pid_newf = proj.id.clone();
-        let pid_move = proj.id.clone();
-        let pid_ren = proj.id.clone();
-        let pid_del = proj.id.clone();
-        let pname = proj.name.clone();
-        let pname_ren = proj.name.clone();
-        let pname_del = proj.name.clone();
-        let fcount = proj.files.len();
-        let files = proj.files.clone();
-
-        view! {
-            <div>
-                <div
-                    class=move || {
-                        if expanded_ids.get().contains(&pid) {
-                            "latex-tree-row project open"
-                        } else {
-                            "latex-tree-row project"
-                        }
-                    }
-                    style=format!("padding-left: {}px;", 8 + depth * 16)
-                    role="button"
-                    tabindex="0"
-                    on:click=move |_| {
-                        expanded_ids.update(|set| {
-                            if !set.remove(&pid_toggle) {
-                                set.insert(pid_toggle.clone());
-                            }
-                        });
-                    }
-                >
-                    <Icon
-                        kind=IconKind::ChevronRight
-                        size=13
-                        class=if expanded_ids.get().contains(&proj.id) { "latex-chevron open" } else { "latex-chevron" }
-                    />
-                    <Icon kind=IconKind::BookOpen size=14 class="latex-tree-icon" />
-                    <span class="latex-tree-name">{pname}</span>
-                    <span class="latex-tree-count">{fcount}</span>
-                    <span class="latex-tree-actions">
-                        <button
-                            type="button"
-                            class="latex-tree-action"
-                            title="New file in this project"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                open_name_prompt(NameMode::NewFile, Some(pid_newf.clone()), "untitled.tex");
-                            }
-                        >
-                            <Icon kind=IconKind::Plus size=13 />
-                        </button>
-                        <button
-                            type="button"
-                            class="latex-tree-action"
-                            title="Move project"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                move_target_sel.set(String::new());
-                                move_dialog.set(Some(("project", pid_move.clone())));
-                            }
-                        >
-                            <Icon kind=IconKind::FolderInput size=13 />
-                        </button>
-                        <button
-                            type="button"
-                            class="latex-tree-action"
-                            title="Rename project"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                open_name_prompt(NameMode::RenameNode, Some(pid_ren.clone()), &pname_ren);
-                            }
-                        >
-                            <Icon kind=IconKind::Pencil size=12 />
-                        </button>
-                        <button
-                            type="button"
-                            class="latex-tree-action"
-                            title="Delete project"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                delete_prompt.set(Some(DeletePrompt {
-                                    kind: "project",
-                                    id: pid_del.clone(),
-                                    label: pname_del.clone(),
-                                    extra: format!("{fcount} file(s) inside will be removed too."),
-                                }));
-                            }
-                        >
-                            <Icon kind=IconKind::Trash2 size=12 />
-                        </button>
-                    </span>
-                </div>
-                {
-                    let pid_chk = proj.id.clone();
-                    move || expanded_ids.get().contains(&pid_chk).then(|| {
-                        if files.is_empty() {
-                            view! {
-                                <p class="latex-tree-empty" style=format!("padding-left: {}px;", 24 + depth * 16)>
-                                    "No files yet — use the + on this project."
-                                </p>
-                            }.into_any()
-                        } else {
-                            files.clone().into_iter().map(|f| render_file_row(f, depth + 1)).collect_view().into_any()
-                        }
-                    })
-                }
-            </div>
+    });
+    let on_set_main = Callback::new(move |fid: String| {
+        if let Some(pid) = opened_project_id.get_untracked() {
+            set_main_file_in_project(workspace, auth.user.get_untracked(), &pid, &fid);
+            last_compiled_sig.set(None);
+            compile_error.set(None);
+            toast.success("Updated main compile file.");
+            if auto_compile.get_untracked() {
+                run_compile_quiet();
+            }
         }
-    };
-
-    let render_folder_block = move |folder: LatexFolderNode| {
-        let fl_id = folder.id.clone();
-        let fl_toggle = folder.id.clone();
-        let fl_newp = folder.id.clone();
-        let fl_ren = folder.id.clone();
-        let fl_del = folder.id.clone();
-        let fl_name = folder.name.clone();
-        let fl_name_ren = folder.name.clone();
-        let fl_name_del = folder.name.clone();
-        let pcount = folder.projects.len();
-        let projs = folder.projects.clone();
-
-        view! {
-            <div>
-                <div
-                    class=move || {
-                        if expanded_ids.get().contains(&fl_id) {
-                            "latex-tree-row folder open"
-                        } else {
-                            "latex-tree-row folder"
-                        }
-                    }
-                    style="padding-left: 8px;"
-                    role="button"
-                    tabindex="0"
-                    on:click=move |_| {
-                        expanded_ids.update(|set| {
-                            if !set.remove(&fl_toggle) {
-                                set.insert(fl_toggle.clone());
-                            }
-                        });
-                    }
-                >
-                    <Icon
-                        kind=IconKind::ChevronRight
-                        size=13
-                        class=if expanded_ids.get().contains(&folder.id) { "latex-chevron open" } else { "latex-chevron" }
-                    />
-                    <Icon kind=IconKind::Folder size=14 class="latex-tree-icon" />
-                    <span class="latex-tree-name">{fl_name}</span>
-                    <span class="latex-tree-count">{pcount}</span>
-                    <span class="latex-tree-actions">
-                        <button
-                            type="button"
-                            class="latex-tree-action"
-                            title="New project in this folder"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                open_name_prompt(
-                                    NameMode::NewProject,
-                                    Some(fl_newp.clone()),
-                                    &format!("Project {}", pcount + 1),
-                                );
-                            }
-                        >
-                            <Icon kind=IconKind::Plus size=13 />
-                        </button>
-                        <button
-                            type="button"
-                            class="latex-tree-action"
-                            title="Rename folder"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                open_name_prompt(NameMode::RenameNode, Some(fl_ren.clone()), &fl_name_ren);
-                            }
-                        >
-                            <Icon kind=IconKind::Pencil size=12 />
-                        </button>
-                        <button
-                            type="button"
-                            class="latex-tree-action"
-                            title="Delete folder"
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                                delete_prompt.set(Some(DeletePrompt {
-                                    kind: "folder",
-                                    id: fl_del.clone(),
-                                    label: fl_name_del.clone(),
-                                    extra: format!("{pcount} project(s) inside will be removed too."),
-                                }));
-                            }
-                        >
-                            <Icon kind=IconKind::Trash2 size=12 />
-                        </button>
-                    </span>
-                </div>
-                {
-                    let fid_chk = folder.id.clone();
-                    move || expanded_ids.get().contains(&fid_chk).then(|| {
-                        projs.clone().into_iter().map(|p| render_project_block(p, 1)).collect_view()
-                    })
-                }
-            </div>
+    });
+    let on_duplicate = Callback::new(move |fid: String| {
+        if let Some(pid) = opened_project_id.get_untracked() {
+            if let Some(f) = duplicate_file_in_project(workspace, auth.user.get_untracked(), &pid, &fid) {
+                toast.success(format!("Duplicated as {}.", f.name));
+            }
         }
-    };
+    });
+    let on_move_file = Callback::new(move |fid: String| {
+        move_target_sel.set(String::new());
+        move_dialog.set(Some(fid));
+    });
+    let on_rename_file = Callback::new(move |(fid, fname): (String, String)| {
+        open_name_prompt(NameMode::RenameNode, Some(fid), &fname);
+    });
+    let on_delete_file = Callback::new(move |(fid, fname): (String, String)| {
+        delete_prompt.set(Some(DeletePrompt {
+            kind: "file",
+            id: fid,
+            label: fname,
+            extra: "This cannot be undone.".to_string(),
+        }));
+    });
 
     let pdf_bytes_sig = Signal::derive(move || compiled_pdf.get().map(|c| c.bytes));
-    let active_fname_sig = Signal::derive(move || {
-        active_location
-            .get()
-            .map(|(_, f)| f.name)
-            .unwrap_or_else(|| "main.tex".to_string())
-    });
     let active_source_sig = Signal::derive(move || {
         active_location
             .get()
             .map(|(_, f)| f.content)
             .unwrap_or_default()
     });
-    let active_ctx_files_sig = Signal::derive(move || {
-        active_location
+    let compile_target_fname_sig = Signal::derive(move || {
+        compile_target_location
             .get()
-            .map(|(p, f)| {
-                p.files
-                    .into_iter()
-                    .filter(|x| x.id != f.id)
-                    .map(|x| LatexContextFile {
-                        name: x.name,
-                        content: x.content,
-                    })
-                    .collect::<Vec<_>>()
-            })
+            .map(|(_, f)| f.name)
+            .unwrap_or_else(|| "main.tex".to_string())
+    });
+    let compile_target_source_sig = Signal::derive(move || {
+        compile_target_location
+            .get()
+            .map(|(_, f)| f.content)
+            .unwrap_or_default()
+    });
+    let compile_target_ctx_files_sig = Signal::derive(move || {
+        compile_target_location
+            .get()
+            .map(|(p, f)| collect_project_context_files(&p, &f.id))
             .unwrap_or_default()
     });
 
     let export_all_sources_zip = move |_| {
-        let files = flat_sidebar_files.get_untracked();
-        if files.is_empty() {
-            toast.info("No workspace files to export yet.");
+        let Some(proj) = active_project.get_untracked() else {
+            toast.info("No project open to export.");
+            return;
+        };
+        if proj.files.is_empty() {
+            toast.info("This project has no files to export yet.");
             return;
         }
-        let mut zip = ZipBuilder::new();
-        let count = files.len();
-        for (_, path, content) in files {
-            zip.add_file(&path, content.into_bytes());
+        match export_project_zip(&proj) {
+            Ok(fname) => toast.success(format!("Exported {fname}.")),
+            Err(e) => toast.error(e),
         }
-        let bytes = zip.finish();
-        let stem = active_location
-            .get_untracked()
-            .map(|(p, _)| sanitize_export_stem(&p.name))
-            .unwrap_or_else(|| "latex-workspace".to_string());
-        let _ = download_bytes(&bytes, "application/zip", &format!("{stem}-workspace.zip"));
-        toast.success(format!("Exported {count} workspace file(s) as ZIP."));
     };
 
     let export_selected_pdfs_zip = move |_| {
@@ -2195,6 +2220,115 @@ pub fn LaTeXStudio(
                         <span class="latex-file-caption">"Sidebar"</span>
                     </button>
 
+                    {/* Projects Breadcrumb & Switcher */}
+                    <nav class="latex-breadcrumb" aria-label="Project navigation">
+                        <button
+                            type="button"
+                            class="btn quiet btn-sm latex-breadcrumb-back"
+                            title="Back to Projects Hub"
+                            on:click=move |_| {
+                                project_switcher_open.set(false);
+                                opened_project_id.set(None);
+                            }
+                        >
+                            <Icon kind=IconKind::ArrowLeft size=14 />
+                            <span>"Projects"</span>
+                        </button>
+                        {move || {
+                            let ws = workspace.get();
+                            let pid = opened_project_id.get();
+                            let folder_name = pid
+                                .as_deref()
+                                .and_then(|id| find_project_with_folder(&ws.tree, id))
+                                .and_then(|(f, _)| f.map(|fld| fld.name.clone()));
+                            folder_name.map(|fname| view! {
+                                <span class="latex-breadcrumb-sep" aria-hidden="true">"/"</span>
+                                <span class="latex-breadcrumb-folder" title=fname.clone()>{fname}</span>
+                            })
+                        }}
+                        <span class="latex-breadcrumb-sep" aria-hidden="true">"/"</span>
+                        <div class="latex-switcher-wrap">
+                            <button
+                                type="button"
+                                class="latex-switcher-btn"
+                                aria-expanded=move || project_switcher_open.get().to_string()
+                                title="Switch project"
+                                on:click=move |_| project_switcher_open.update(|v| *v = !*v)
+                            >
+                                <span class="latex-switcher-label">
+                                    {move || active_project.get().map(|p| p.name).unwrap_or_else(|| "Project".to_string())}
+                                </span>
+                                <Icon kind=IconKind::ChevronDown size=12 />
+                            </button>
+                            {move || project_switcher_open.get().then(|| {
+                                let tree = workspace.get().tree;
+                                let current_pid = opened_project_id.get();
+                                let mut unfiled: Vec<(String, String)> = Vec::new();
+                                let mut folders: Vec<(String, Vec<(String, String)>)> = Vec::new();
+                                for node in &tree {
+                                    match node {
+                                        LatexRootNode::Project(p) => unfiled.push((p.id.clone(), p.name.clone())),
+                                        LatexRootNode::Folder(f) => {
+                                            let items = f.projects.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+                                            folders.push((f.name.clone(), items));
+                                        }
+                                    }
+                                }
+                                view! {
+                                    <div class="latex-switcher-menu" role="menu">
+                                        {(!unfiled.is_empty()).then(|| view! {
+                                            <div class="latex-switcher-group">
+                                                <div class="latex-switcher-group-title">"Unfiled"</div>
+                                                {unfiled.into_iter().map(|(pid, pname)| {
+                                                    let is_curr = current_pid.as_deref() == Some(pid.as_str());
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            role="menuitem"
+                                                            class=if is_curr { "latex-switcher-item active" } else { "latex-switcher-item" }
+                                                            on:click=move |_| {
+                                                                project_switcher_open.set(false);
+                                                                opened_project_id.set(Some(pid.clone()));
+                                                            }
+                                                        >
+                                                            <Icon kind=IconKind::BookOpen size=13 />
+                                                            <span>{pname}</span>
+                                                        </button>
+                                                    }
+                                                }).collect_view()}
+                                            </div>
+                                        })}
+                                        {folders.into_iter().filter(|(_, items)| !items.is_empty()).map(|(fname, items)| {
+                                            let curr_p = current_pid.clone();
+                                            view! {
+                                                <div class="latex-switcher-group">
+                                                    <div class="latex-switcher-group-title">{fname}</div>
+                                                    {items.into_iter().map(|(pid, pname)| {
+                                                        let is_curr = curr_p.as_deref() == Some(pid.as_str());
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                role="menuitem"
+                                                                class=if is_curr { "latex-switcher-item active" } else { "latex-switcher-item" }
+                                                                on:click=move |_| {
+                                                                    project_switcher_open.set(false);
+                                                                    opened_project_id.set(Some(pid.clone()));
+                                                                }
+                                                            >
+                                                                <Icon kind=IconKind::BookOpen size=13 />
+                                                                <span>{pname}</span>
+                                                            </button>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                }
+                            })}
+                        </div>
+                    </nav>
+
                     <button
                         type="button"
                         class="latex-doc"
@@ -2206,7 +2340,7 @@ pub fn LaTeXStudio(
                             }
                         }
                     >
-                        <Icon kind=IconKind::Pencil size=15 />
+                        <Icon kind=IconKind::Pencil size=14 />
                         <span class="latex-filename-caption">
                             {move || active_location.get().map(|(_, f)| f.name).unwrap_or_else(|| "No file open".to_string())}
                         </span>
@@ -2453,105 +2587,79 @@ pub fn LaTeXStudio(
                 }
             >
                 {move || (side_open.get() || mobile_pane.get() == "files").then(|| view! {
-                    <aside class="latex-side" aria-label="Projects and files">
+                    <aside class="latex-side" aria-label="Project files">
                         <div class="latex-side-head">
-                            <span class="latex-side-title">
-                                {move || {
-                                    initial_project_id
-                                        .get()
-                                        .and_then(|pid| find_project(&workspace.get().tree, &pid).map(|p| p.name.clone()))
-                                        .unwrap_or_else(|| "Workspace".to_string())
-                                }}
-                            </span>
+                            <span class="latex-side-title">"Files"</span>
                             <button
                                 type="button"
                                 class="latex-tree-action"
-                                title="Import archive (.zip / .tar) or folder"
+                                title="New file in this project"
+                                on:click=move |_| {
+                                    if let Some(pid) = opened_project_id.get_untracked() {
+                                        open_name_prompt(NameMode::NewFile, Some(pid), "untitled.tex");
+                                    }
+                                }
+                            >
+                                <Icon kind=IconKind::Plus size=14 />
+                            </button>
+                            <button
+                                type="button"
+                                class="latex-tree-action"
+                                title="New subfolder (e.g. sections/intro.tex)"
+                                on:click=move |_| {
+                                    if let Some(pid) = opened_project_id.get_untracked() {
+                                        open_name_prompt(NameMode::NewSubfolder, Some(pid), "sections/intro.tex");
+                                    }
+                                }
+                            >
+                                <Icon kind=IconKind::FolderPlus size=14 />
+                            </button>
+                            <button
+                                type="button"
+                                class="latex-tree-action"
+                                title="Import files or archive into project"
                                 on:click=move |_| {
                                     dropped_import_payload.set(None);
                                     import_modal_open.set(true);
                                 }
                             >
-                                <Icon kind=IconKind::FolderArchive size=14 />
+                                <Icon kind=IconKind::Upload size=14 />
                             </button>
                             <button
                                 type="button"
                                 class="latex-tree-action"
-                                title="Export workspace sources as ZIP"
+                                title="Export project as .zip"
                                 on:click=export_all_sources_zip
                             >
                                 <Icon kind=IconKind::Download size=14 />
                             </button>
-                            {move || initial_project_id.get().is_none().then(|| view! {
-                                <div class="latex-create-wrap">
-                                    <button
-                                        type="button"
-                                        class="latex-tree-action"
-                                        title="Create project or folder"
-                                        on:click=move |_| create_menu_open.update(|v| *v = !*v)
-                                    >
-                                        <Icon kind=IconKind::Plus size=14 />
-                                        <Icon kind=IconKind::ChevronDown size=10 class="latex-create-caret" />
-                                    </button>
-                                    {move || create_menu_open.get().then(|| view! {
-                                        <div class="latex-create-menu" role="menu">
-                                            <button
-                                                type="button"
-                                                role="menuitem"
-                                                on:click=move |_| {
-                                                    create_menu_open.set(false);
-                                                    let (pc, _) = count_tree_stats(&workspace.get_untracked().tree);
-                                                    open_name_prompt(NameMode::NewProject, None, &format!("Project {}", pc + 1));
-                                                }
-                                            >
-                                                <Icon kind=IconKind::BookOpen size=14 />
-                                                <span>"New project"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                role="menuitem"
-                                                on:click=move |_| {
-                                                    create_menu_open.set(false);
-                                                    open_name_prompt(NameMode::NewFolder, None, "folder");
-                                                }
-                                            >
-                                                <Icon kind=IconKind::FolderPlus size=14 />
-                                                <span>"New folder"</span>
-                                            </button>
-                                        </div>
-                                    })}
-                                </div>
-                            })}
                         </div>
 
                         <div class="latex-side-tools" style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
                             <div style="display: flex; align-items: center; gap: 4px; min-width: 0;">
                                 {move || {
-                                    let tree = sidebar_tree.get();
-                                    let mut all_ids: Vec<String> = Vec::new();
-                                    for node in &tree {
-                                        match node {
-                                            LatexRootNode::Folder(f) => {
-                                                all_ids.push(f.id.clone());
-                                                for p in &f.projects {
-                                                    all_ids.push(p.id.clone());
-                                                }
-                                            }
-                                            LatexRootNode::Project(p) => {
-                                                all_ids.push(p.id.clone());
-                                            }
-                                        }
-                                    }
-                                    let has_nodes = !all_ids.is_empty();
-                                    let any_expanded = expanded_ids
-                                        .with(|set| all_ids.iter().any(|id| set.contains(id)));
+                                    let proj = active_project.get();
+                                    let vtree = proj
+                                        .as_ref()
+                                        .map(|p| build_virtual_tree(&p.files))
+                                        .unwrap_or(VirtualDir {
+                                            name: String::new(),
+                                            path: String::new(),
+                                            dirs: Vec::new(),
+                                            files: Vec::new(),
+                                        });
+                                    let mut all_dirs = Vec::new();
+                                    collect_virtual_dir_paths(&vtree, &mut all_dirs);
+                                    let has_dirs = !all_dirs.is_empty();
+                                    let any_expanded = collapsed_dirs
+                                        .with(|set| all_dirs.iter().any(|d| !set.contains(d)));
                                     let label = if any_expanded {
-                                        "Collapse all folders and projects"
+                                        "Collapse all subfolders"
                                     } else {
-                                        "Expand all folders and projects"
+                                        "Expand all subfolders"
                                     };
-                                    let all_ids_click = all_ids.clone();
-                                    view! {
+                                    let all_dirs_click = all_dirs.clone();
+                                    has_dirs.then(|| view! {
                                         <button
                                             type="button"
                                             class="btn quiet btn-sm"
@@ -2559,12 +2667,11 @@ pub fn LaTeXStudio(
                                             title=label
                                             aria-label=label
                                             aria-expanded=move || any_expanded.to_string()
-                                            disabled=move || !has_nodes
                                             on:click=move |_| {
                                                 if any_expanded {
-                                                    expanded_ids.set(HashSet::new());
+                                                    collapsed_dirs.set(all_dirs_click.iter().cloned().collect());
                                                 } else {
-                                                    expanded_ids.set(all_ids_click.iter().cloned().collect());
+                                                    collapsed_dirs.set(HashSet::new());
                                                 }
                                             }
                                         >
@@ -2574,12 +2681,12 @@ pub fn LaTeXStudio(
                                                 class=if any_expanded { "latex-chevron open" } else { "latex-chevron" }
                                             />
                                         </button>
-                                    }
+                                    })
                                 }}
                                 <span class="latex-file-count">
                                     {move || {
-                                        let (pc, fc) = count_tree_stats(&sidebar_tree.get());
-                                        format!("{pc} project(s) · {fc} file(s)")
+                                        let fc = active_project.get().map(|p| p.files.len()).unwrap_or(0);
+                                        format!("{fc} file{}", if fc == 1 { "" } else { "s" })
                                     }}
                                 </span>
                             </div>
@@ -2613,20 +2720,39 @@ pub fn LaTeXStudio(
                             </span>
                         </div>
 
-                        <div class="latex-tree" role="tree" aria-label="Projects and files">
+                        <div class="latex-tree" role="tree" aria-label="Project files">
                             {move || {
-                                let nodes = sidebar_tree.get();
-                                if nodes.is_empty() {
+                                let Some(proj) = active_project.get() else {
+                                    return view! {
+                                        <div class="latex-tree-empty" style="padding: 16px 10px; text-align: center;">
+                                            <p>"Select a project to view its files."</p>
+                                        </div>
+                                    }.into_any();
+                                };
+                                if proj.files.is_empty() {
                                     view! {
                                         <div class="latex-tree-empty" style="padding: 16px 10px; text-align: center;">
-                                            <p>"Nothing here yet — create a project to start writing."</p>
+                                            <p>"No files yet — click + above to create main.tex."</p>
                                         </div>
                                     }.into_any()
                                 } else {
-                                    nodes.into_iter().map(|node| match node {
-                                        LatexRootNode::Folder(f) => render_folder_block(f).into_any(),
-                                        LatexRootNode::Project(p) => render_project_block(p, 0).into_any(),
-                                    }).collect_view().into_any()
+                                    let vtree = build_virtual_tree(&proj.files);
+                                    let main_id = resolve_main_file_id(&proj);
+                                    render_virtual_dir(
+                                        vtree,
+                                        0,
+                                        main_id,
+                                        workspace,
+                                        collapsed_dirs,
+                                        selected_file_ids,
+                                        on_open_file,
+                                        on_new_file_in_dir,
+                                        on_set_main,
+                                        on_duplicate,
+                                        on_move_file,
+                                        on_rename_file,
+                                        on_delete_file,
+                                    )
                                 }
                             }}
                         </div>
@@ -2747,7 +2873,21 @@ pub fn LaTeXStudio(
                 {/* Source Editor Pane */}
                 <section class="latex-pane latex-editor-pane" aria-label="LaTeX source editor">
                     <div class="latex-pane-head">
-                        <span>"Source"</span>
+                        <div style="display: inline-flex; align-items: center; gap: 8px; min-width: 0;">
+                            <span>"Source"</span>
+                            {move || {
+                                let active_id = active_location.get().map(|(_, f)| f.id);
+                                let target = compile_target_location.get().map(|(_, f)| (f.id, f.name));
+                                match (active_id, target) {
+                                    (Some(aid), Some((tid, tname))) if aid != tid => Some(view! {
+                                        <span class="latex-entry-pill" title="Compile always targets the project Main file">
+                                            {format!("Compiles {tname}")}
+                                        </span>
+                                    }),
+                                    _ => None,
+                                }
+                            }}
+                        </div>
                         <span class="latex-source-meta">
                             {move || if active_location.get().is_some() {
                                 let lines = active_source_sig.get().split('\n').count();
@@ -2864,12 +3004,12 @@ pub fn LaTeXStudio(
                         />
                     </div>
 
-                    {move || (assistant_open.get() && active_file_id.get().is_some()).then(|| view! {
+                    {move || (assistant_open.get() && compile_target_file_id.get().is_some()).then(|| view! {
                         <LaTeXRepairAssistant
-                            active_file_id=active_file_id
-                            file_name=active_fname_sig
-                            source=active_source_sig
-                            context_files=active_ctx_files_sig
+                            active_file_id=compile_target_file_id
+                            file_name=compile_target_fname_sig
+                            source=compile_target_source_sig
+                            context_files=compile_target_ctx_files_sig
                             diagnostic=compile_error
                             compiling=compiling
                             repairing=repairing
@@ -2877,7 +3017,10 @@ pub fn LaTeXStudio(
                             auto_run_id=auto_run_id
                             on_apply_repair=Callback::new(move |res: LatexAutoRepairResult| {
                                 let ws_curr = workspace.get_untracked();
-                                if let Some(ref fid) = ws_curr.active_file_id {
+                                let target_fid = compile_target_file_id
+                                    .get_untracked()
+                                    .or_else(|| ws_curr.active_file_id.clone());
+                                if let Some(ref fid) = target_fid {
                                     let next_tree = update_file_content(&ws_curr.tree, fid, res.source.clone(), now_ms());
                                     persist_ws(
                                         LatexWorkspaceState {
@@ -2904,7 +3047,7 @@ pub fn LaTeXStudio(
                                                 }));
                                                 compile_error.set(None);
                                                 pending_auto_compile.set(false);
-                                                if let Some((proj, file)) = active_location.get_untracked() {
+                                                if let Some((proj, file)) = compile_target_location.get_untracked() {
                                                     let ctx = collect_project_context_files(&proj, &file.id);
                                                     last_compiled_sig.set(Some(compute_compile_signature(
                                                         &file.id,
@@ -3000,8 +3143,11 @@ pub fn LaTeXStudio(
                                 disabled=move || compiled_pdf.get().is_none() || compiling.get()
                                 on:click=move |_| {
                                     if let Some(cp) = compiled_pdf.get_untracked() {
-                                        let fname = active_fname_sig
-                                            .get_untracked()
+                                        let base = compile_target_fname_sig.get_untracked();
+                                        let fname = base
+                                            .rsplit('/')
+                                            .next()
+                                            .unwrap_or(&base)
                                             .trim_end_matches(".tex")
                                             .to_string()
                                             + ".pdf";
@@ -3222,10 +3368,17 @@ pub fn LaTeXStudio(
             {/* Name Prompt Dialog */}
             {move || name_prompt.get().map(|np| {
                 let (title, label, confirm_lbl) = match np.mode {
-                    NameMode::NewProject => ("New project", "Project name", "Create"),
-                    NameMode::NewFolder => ("New folder", "Folder name", "Create"),
-                    NameMode::NewFile => ("New LaTeX file", "File name (.tex added automatically)", "Create"),
-                    NameMode::RenameNode => ("Rename", "New name", "Rename"),
+                    NameMode::NewFile => (
+                        "New file",
+                        "File path (.tex default; .bib, .sty, .cls, .bst, .txt supported)",
+                        "Create",
+                    ),
+                    NameMode::NewSubfolder => (
+                        "New subfolder",
+                        "Folder & initial file path (e.g. sections/intro.tex)",
+                        "Create",
+                    ),
+                    NameMode::RenameNode => ("Rename", "New name or relative path", "Rename"),
                 };
                 view! {
                     <div
@@ -3246,6 +3399,7 @@ pub fn LaTeXStudio(
                                     prop:value=move || name_input.get()
                                     on:input=move |ev| name_input.set(event_target_value(&ev))
                                     on:keydown=move |ev| {
+                                        if ev.is_composing() || ev.key_code() == 229 { return; }
                                         if ev.key() == "Enter" {
                                             ev.prevent_default();
                                             submit_name_prompt();
@@ -3271,36 +3425,22 @@ pub fn LaTeXStudio(
                 }
             })}
 
-            {/* Move Node Dialog */}
-            {move || move_dialog.get().map(|(kind, item_id)| {
+            {/* Move File Dialog */}
+            {move || move_dialog.get().map(|item_id| {
                 let ws = workspace.get();
-                let mut targets: Vec<(String, String)> = Vec::new(); // (id_or_root, label)
-                if kind == "file" {
-                    for node in &ws.tree {
-                        match node {
-                            LatexRootNode::Folder(f) => {
-                                for p in &f.projects {
-                                    if !p.files.iter().any(|x| x.id == item_id) {
-                                        targets.push((p.id.clone(), format!("{} / {}", f.name, p.name)));
-                                    }
-                                }
-                            }
-                            LatexRootNode::Project(p) => {
+                let mut targets: Vec<(String, String)> = Vec::new();
+                for node in &ws.tree {
+                    match node {
+                        LatexRootNode::Folder(f) => {
+                            for p in &f.projects {
                                 if !p.files.iter().any(|x| x.id == item_id) {
-                                    targets.push((p.id.clone(), p.name.clone()));
+                                    targets.push((p.id.clone(), format!("{} / {}", f.name, p.name)));
                                 }
                             }
                         }
-                    }
-                } else {
-                    let at_root = ws.tree.iter().any(|n| matches!(n, LatexRootNode::Project(p) if p.id == item_id));
-                    if !at_root {
-                        targets.push(("__root__".to_string(), "Workspace root".to_string()));
-                    }
-                    for node in &ws.tree {
-                        if let LatexRootNode::Folder(f) = node {
-                            if !f.projects.iter().any(|p| p.id == item_id) {
-                                targets.push((f.id.clone(), f.name.clone()));
+                        LatexRootNode::Project(p) => {
+                            if !p.files.iter().any(|x| x.id == item_id) {
+                                targets.push((p.id.clone(), p.name.clone()));
                             }
                         }
                     }
@@ -3324,13 +3464,13 @@ pub fn LaTeXStudio(
                         }
                     >
                         <div class="modal-panel sm latex-name-dialog" role="dialog" aria-modal="true">
-                            <h2>{if kind == "file" { "Move file" } else { "Move project" }}</h2>
+                            <h2>"Move file"</h2>
                             {if empty {
-                                view! { <p style="margin: 0; font-size: 13.5px; color: var(--secondary);">"No other destination available yet."</p> }.into_any()
+                                view! { <p style="margin: 0; font-size: 13.5px; color: var(--secondary);">"No other project available yet."</p> }.into_any()
                             } else {
                                 view! {
                                     <label>
-                                        "Move to"
+                                        "Move to project"
                                         <select
                                             prop:value=move || move_target_sel.get()
                                             on:change=move |ev| move_target_sel.set(event_target_value(&ev))
@@ -3353,12 +3493,7 @@ pub fn LaTeXStudio(
                                     on:click=move |_| {
                                         let dst = move_target_sel.get_untracked();
                                         let ws_curr = workspace.get_untracked();
-                                        let next_tree = if kind == "file" {
-                                            move_file(&ws_curr.tree, &item_id_apply, &dst, now_ms())
-                                        } else {
-                                            let folder_opt = if dst == "__root__" { None } else { Some(dst.as_str()) };
-                                            move_project(&ws_curr.tree, &item_id_apply, folder_opt, now_ms())
-                                        };
+                                        let next_tree = move_file(&ws_curr.tree, &item_id_apply, &dst, now_ms());
                                         persist_ws(
                                             LatexWorkspaceState {
                                                 tree: next_tree,
@@ -3367,7 +3502,7 @@ pub fn LaTeXStudio(
                                             HashSet::new(),
                                         );
                                         move_dialog.set(None);
-                                        toast.success("Moved.");
+                                        toast.success("Moved file.");
                                     }
                                 >
                                     "Move"
@@ -3472,10 +3607,8 @@ pub fn LaTeXStudio(
                         next_uid,
                     );
                     if imported_count > 0 {
-                        if let Some(ref pid) = target_proj_id {
-                            expanded_ids.update(|s| {
-                                s.insert(pid.clone());
-                            });
+                        if let Some(pid) = target_proj_id {
+                            opened_project_id.set(Some(pid));
                         }
                         persist_ws(
                             LatexWorkspaceState {
@@ -3485,7 +3618,7 @@ pub fn LaTeXStudio(
                             HashSet::new(),
                         );
                         toast.success(format!(
-                            "Imported {imported_count} file(s) into workspace."
+                            "Imported {imported_count} file(s) into project."
                         ));
                     }
                 })
