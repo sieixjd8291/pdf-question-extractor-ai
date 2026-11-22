@@ -72,35 +72,40 @@ pub fn Header(
                 </nav>
                 <div class="header-actions">
                     <OfflineIndicator />
-                    {move || match auth.user.get() {
-                        Some(u) => {
-                            let email = u.email.unwrap_or_else(|| "Account".to_string());
-                            let initial = email.chars().next().unwrap_or('U').to_ascii_uppercase().to_string();
-                            view! {
+                    {move || {
+                        if app_mode.get() != AppMode::LatexStudio {
+                            return None;
+                        }
+                        Some(match auth.user.get() {
+                            Some(u) => {
+                                let email = u.email.unwrap_or_else(|| "Account".to_string());
+                                let initial = email.chars().next().unwrap_or('U').to_ascii_uppercase().to_string();
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="icon-button"
+                                        title=format!("Signed in as {email}")
+                                        aria-label="Open user profile"
+                                        on:click=move |_| on_open_profile.run(())
+                                        style="font-weight: 700; font-size: 12px; color: var(--accent);"
+                                    >
+                                        {initial}
+                                    </button>
+                                }.into_any()
+                            }
+                            None => view! {
                                 <button
                                     type="button"
-                                    class="icon-button"
-                                    title=format!("Signed in as {email}")
-                                    aria-label="Open user profile"
-                                    on:click=move |_| on_open_profile.run(())
-                                    style="font-weight: 700; font-size: 12px; color: var(--accent);"
+                                    class="btn quiet btn-sm"
+                                    disabled=move || is_processing.get()
+                                    on:click=move |_| on_open_auth.run(())
+                                    aria-label="Sign in to sync projects"
                                 >
-                                    {initial}
+                                    <Icon kind=IconKind::LogIn size=14 />
+                                    <span class="hide-sm">"Sign in"</span>
                                 </button>
                             }.into_any()
-                        }
-                        None => view! {
-                            <button
-                                type="button"
-                                class="btn quiet btn-sm"
-                                disabled=move || is_processing.get()
-                                on:click=move |_| on_open_auth.run(())
-                                aria-label="Sign in to sync projects"
-                            >
-                                <Icon kind=IconKind::LogIn size=14 />
-                                <span class="hide-sm">"Sign in"</span>
-                            </button>
-                        }.into_any()
+                        })
                     }}
                     <button
                         type="button"
