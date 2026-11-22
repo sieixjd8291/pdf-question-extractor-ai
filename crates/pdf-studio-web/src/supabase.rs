@@ -147,6 +147,13 @@ fn get_access_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn get_refresh_token() -> Option<String> {
+    storage_get(TOKEN_KEY)
+        .and_then(|raw| serde_json::from_str::<StoredTokens>(&raw).ok())
+        .and_then(|t| t.refresh_token)
+        .filter(|s| !s.is_empty())
+}
+
 fn save_tokens(access: &str, refresh: Option<&str>) {
     let tok = StoredTokens {
         access_token: access.to_string(),
@@ -191,11 +198,12 @@ fn is_supabase_configured(base_url: &str, anon_key: &str) -> bool {
         && anon_key != "public-anon-key-placeholder"
 }
 
-async fn supabase_json_request(
+async fn raw_supabase_json_request(
     method: &str,
     path_and_query: &str,
     body_json: Option<String>,
     extra_headers: &[(&str, &str)],
+    use_user_bearer: bool,
 ) -> Result<(u16, String), String> {
     let (base_url, anon_key) = resolve_supabase_config();
     if !is_supabase_configured(&base_url, &anon_key) {
@@ -224,7 +232,11 @@ async fn supabase_json_request(
 
     let headers = web_sys::Headers::new().map_err(|_| "Failed to allocate HTTP headers.")?;
     let _ = headers.set("apikey", &anon_key);
-    let bearer = get_access_token().unwrap_or_else(|| anon_key.clone());
+    let bearer = if use_user_bearer {
+        get_access_token().unwrap_or_else(|| anon_key.clone())
+    } else {
+        anon_key.clone()
+    };
     let _ = headers.set("Authorization", &format!("Bearer {bearer}"));
     if body_json.is_some() {
         let _ = headers.set("Content-Type", "application/json");
@@ -258,6 +270,64 @@ async fn supabase_json_request(
     Ok((status, text))
 }
 
+async fn refresh_supabase_session() -> Result<Option<AppUser>, String> {
+    let Some(rt) = get_refresh_token() else {
+        return Ok(None);
+    };
+    let body = serde_json::json!({ "refresh_token": rt }).to_string();
+    let (status, text) = raw_supabase_json_request(
+        "POST",
+        "/auth/v1/token?grant_type=refresh_token",
+        Some(body),
+        &[],
+        false,
+    )
+    .await?;
+    if status == 400 || status == 401 || status == 403 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        return Err(extract_supabase_err(&text));
+    }
+    let session: SupabaseSessionResponse =
+        serde_json::from_str(&text).map_err(|_| "Invalid refreshed session payload.".to_string())?;
+    let Some(acc) = session.access_token.as_deref().filter(|s| !s.is_empty()) else {
+        return Err("Missing access token in refresh response.".to_string());
+    };
+    let next_refresh = session.refresh_token.as_deref().unwrap_or(&rt);
+    save_tokens(acc, Some(next_refresh));
+    if let Some(u) = session.user.as_ref().and_then(app_user_from_payload) {
+        persist_user_session(Some(&u));
+        return Ok(Some(u));
+    }
+    Ok(storage_get(SESSION_KEY).and_then(|raw| serde_json::from_str::<AppUser>(&raw).ok()))
+}
+
+async fn supabase_json_request(
+    method: &str,
+    path_and_query: &str,
+    body_json: Option<String>,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, String), String> {
+    let (status, text) = raw_supabase_json_request(
+        method,
+        path_and_query,
+        body_json.clone(),
+        extra_headers,
+        true,
+    )
+    .await?;
+    if status == 401
+        && !path_and_query.starts_with("/auth/v1/")
+        && get_refresh_token().is_some()
+        && matches!(refresh_supabase_session().await, Ok(Some(_)))
+    {
+        return raw_supabase_json_request(method, path_and_query, body_json, extra_headers, true)
+            .await;
+    }
+    Ok((status, text))
+}
+
 fn extract_supabase_err(text: &str) -> String {
     if let Ok(parsed) = serde_json::from_str::<SupabaseErrorBody>(text) {
         if let Some(m) = parsed
@@ -283,7 +353,7 @@ pub struct AuthContext {
 
 pub fn provide_auth_context() -> AuthContext {
     adopt_url_hash_tokens_if_present();
-    let has_token = get_access_token().is_some();
+    let has_token = get_access_token().is_some() || get_refresh_token().is_some();
     let initial_user = if has_token {
         storage_get(SESSION_KEY).and_then(|raw| serde_json::from_str::<AppUser>(&raw).ok())
     } else {
@@ -320,6 +390,26 @@ pub fn provide_auth_context() -> AuthContext {
         } else {
             loading.set(false);
         }
+    }
+
+    // Periodically refresh the Supabase session in the background (every 45 min)
+    // so long-lived tabs stay signed in until explicit sign-out or cleared browser storage.
+    if let Some(win) = web_sys::window() {
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if get_refresh_token().is_some() && is_online() {
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Ok(Some(app_user)) = refresh_supabase_session().await {
+                        persist_user_session(Some(&app_user));
+                        user.set(Some(app_user));
+                    }
+                });
+            }
+        });
+        let _ = win.set_interval_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            45 * 60 * 1000,
+        );
+        cb.forget();
     }
 
     ctx
@@ -372,9 +462,12 @@ fn adopt_url_hash_tokens_if_present() {
 }
 
 async fn fetch_current_supabase_user() -> Result<Option<AppUser>, String> {
-    let (status, text) = supabase_json_request("GET", "/auth/v1/user", None, &[]).await?;
+    if get_access_token().is_none() {
+        return refresh_supabase_session().await;
+    }
+    let (status, text) = raw_supabase_json_request("GET", "/auth/v1/user", None, &[], true).await?;
     if status == 401 || status == 403 {
-        return Ok(None);
+        return refresh_supabase_session().await;
     }
     if !(200..300).contains(&status) {
         return Err(extract_supabase_err(&text));
