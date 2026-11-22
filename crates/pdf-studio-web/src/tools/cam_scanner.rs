@@ -798,7 +798,13 @@ fn detect_crop_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<ScanQuad> {
 
 fn confident_crop_from_rgba(rgba: &[u8], w: u32, h: u32) -> Option<ScanQuad> {
     let detection = detect_scanner_crop_rgba(rgba, w as usize, h as usize);
-    if !detection.confident || !pdf_studio_cv::warp::is_sane_auto_quad(&detection.full_quad) {
+    if !detection.confident
+        || !pdf_studio_cv::warp::is_sane_auto_quad_for_dims(
+            &detection.full_quad,
+            w as usize,
+            h as usize,
+        )
+    {
         return None;
     }
     Some(detection.full_quad)

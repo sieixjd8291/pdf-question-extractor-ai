@@ -1,5 +1,5 @@
 use crate::filters::box_blur_channel;
-use crate::warp::{is_sane_auto_quad, Pt2, ScanQuad, FULL_IMAGE_QUAD};
+use crate::warp::{is_sane_auto_quad_for_dims, Pt2, ScanQuad, FULL_IMAGE_QUAD};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -902,7 +902,7 @@ fn generate_segmentation_candidates(
     spread_only: &mut Vec<[Pt2; 4]>,
 ) -> Vec<[Pt2; 4]> {
     let mut out = Vec::new();
-    if f.paper_border_dist < 11.5 {
+    if f.paper_border_dist < 7.5 {
         return out;
     }
     let cw = f.w / 2;
@@ -915,12 +915,18 @@ fn generate_segmentation_candidates(
         .side_border_rgb
         .iter()
         .copied()
-        .filter(|&b| color_dist(b, f.paper_rgb) >= 22.0)
+        .filter(|&b| color_dist(b, f.paper_rgb) >= 14.0)
         .collect();
 
     let mut mask = vec![0u8; cw * ch];
     let scale = if scanner { 0.78 } else { 0.72 };
-    let min_d = if scanner { 22.0 } else { 18.0 };
+    let min_d = if f.paper_border_dist < 14.0 {
+        11.0
+    } else if scanner {
+        20.0
+    } else {
+        16.0
+    };
     let max_paper_d = (f.paper_border_dist * scale).clamp(min_d, 58.0);
     for cy in 0..ch {
         let sy = (cy * 2 + 1).min(f.h - 1);
@@ -1018,6 +1024,85 @@ fn generate_segmentation_candidates(
                 }
             }
         }
+    }
+    out
+}
+
+/// Candidate Generator C: Border-saliency foreground segmentation (handles dark/colored documents,
+/// unevenly lit pages, and cluttered desks where a single white `paper_rgb` assumption breaks).
+fn generate_border_saliency_candidates(
+    f: &EdgeField,
+    rng: &mut Mulberry32,
+    scanner: bool,
+) -> Vec<[Pt2; 4]> {
+    let mut out = Vec::new();
+    let cw = f.w / 2;
+    let ch = f.h / 2;
+    if cw < 20 || ch < 20 {
+        return out;
+    }
+
+    // Collect distinct outer-border background references (exclude borders that already look like paper).
+    let mut bg_refs: Vec<[f32; 3]> = f
+        .side_border_rgb
+        .iter()
+        .copied()
+        .filter(|&b| color_dist(b, f.paper_rgb) >= 10.0)
+        .collect();
+    if bg_refs.is_empty() {
+        bg_refs.extend_from_slice(&f.side_border_rgb);
+    }
+
+    // Compute per-cell distance from the nearest border color.
+    let mut dists = vec![0.0f32; cw * ch];
+    let mut sample_d = Vec::with_capacity((cw * ch) / 4 + 1);
+    for cy in 0..ch {
+        let sy = (cy * 2 + 1).min(f.h - 1);
+        for cx in 0..cw {
+            let sx = (cx * 2 + 1).min(f.w - 1);
+            let idx = sy * f.w + sx;
+            let rgb = [f.sm_r[idx], f.sm_g[idx], f.sm_b[idx]];
+            let min_bg = bg_refs
+                .iter()
+                .map(|&b| color_dist(rgb, b))
+                .fold(f32::INFINITY, f32::min);
+            dists[cy * cw + cx] = min_bg;
+            if (cx & 1) == 0 && (cy & 1) == 0 {
+                sample_d.push(min_bg);
+            }
+        }
+    }
+    if sample_d.len() < 16 {
+        return out;
+    }
+    sample_d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p25 = sample_d[sample_d.len() / 4];
+    let p75 = sample_d[(sample_d.len() * 3) / 4];
+    if p75 - p25 < 7.0 {
+        return out;
+    }
+    let thresh = (p25 + (p75 - p25) * 0.42).clamp(9.0, 42.0);
+
+    let mut mask = vec![0u8; cw * ch];
+    for i in 0..(cw * ch) {
+        if dists[i] >= thresh {
+            mask[i] = 1;
+        }
+    }
+
+    let closed = morph_erode_3x3(
+        &morph_erode_3x3(
+            &morph_dilate_3x3(&morph_dilate_3x3(&mask, cw, ch), cw, ch),
+            cw,
+            ch,
+        ),
+        cw,
+        ch,
+    );
+    let cleaned = morph_dilate_3x3(&morph_erode_3x3(&closed, cw, ch), cw, ch);
+    let contours = collect_component_contours(&cleaned, cw, ch, scanner, if scanner { 3 } else { 1 });
+    for (contour, _) in &contours {
+        append_contour_candidates(contour, rng, &mut out);
     }
     out
 }
@@ -1229,7 +1314,7 @@ fn extract_side_lines(
     // Partial-capture support: if a sheet edge extends cleanly off one side of the camera frame,
     // allow that exact frame edge as a fallback candidate line when that border matches paper color.
     let side_matches_paper =
-        color_dist(f.side_border_rgb[side], f.paper_rgb) < 18.0 && f.paper_border_dist >= 16.0;
+        color_dist(f.side_border_rgb[side], f.paper_rgb) < 28.0 && f.paper_border_dist >= 11.0;
     if (lines.is_empty() || pts.len() < 12) && side_matches_paper {
         let wf = (f.w - 1) as f32;
         let hf = (f.h - 1) as f32;
@@ -1424,6 +1509,7 @@ fn evaluate_quad_candidate(
     q: &[Pt2; 4],
     f: &EdgeField,
     scanner: bool,
+    relaxed: bool,
 ) -> Option<(ScanQuad, f32)> {
     let wf = f.w as f32;
     let hf = f.h as f32;
@@ -1457,7 +1543,7 @@ fn evaluate_quad_candidate(
             y: (q[3].y / hf).clamp(0.0, 1.0),
         },
     };
-    if !is_sane_auto_quad(&norm_quad) {
+    if !is_sane_auto_quad_for_dims(&norm_quad, f.w, f.h) {
         return None;
     }
 
@@ -1487,16 +1573,27 @@ fn evaluate_quad_candidate(
     let mut strength_sum = 0.0f32;
     let mut clutter_sum = 0.0f32;
     let samples = 36usize;
-    let min_grad = (f.grad_mag_ref * 0.28).max(12.0);
-    let strong_grad = (f.grad_mag_ref * 0.62).max(24.0);
+    let min_grad = if relaxed {
+        (f.grad_mag_ref * 0.20).max(8.0)
+    } else {
+        (f.grad_mag_ref * 0.28).max(12.0)
+    };
+    let strong_grad = if relaxed {
+        (f.grad_mag_ref * 0.48).max(16.0)
+    } else {
+        (f.grad_mag_ref * 0.62).max(24.0)
+    };
     let seam_min_grad = (f.grad_mag_ref * 0.24).max(10.0);
+    let min_step_c = if relaxed { 5.5 } else { 9.0 };
+    let strong_step_c = if relaxed { 4.0 } else { 6.5 };
 
     for e in 0..4 {
         let p1 = clamped_px[e];
         let p2 = clamped_px[(e + 1) % 4];
         if let Some(border_side) = edge_lies_on_frame_border(p1, p2, wf, hf) {
+            let max_border_diff = if relaxed { 46.0 } else { 36.0 };
             if f.paper_border_dist >= 20.0
-                && color_dist(f.side_border_rgb[border_side], f.paper_rgb) > 26.0
+                && color_dist(f.side_border_rgb[border_side], f.paper_rgb) > max_border_diff
             {
                 return None;
             }
@@ -1563,7 +1660,7 @@ fn evaluate_quad_candidate(
             let in_near_p = chroma_paper_dist(in_near_rgb, in_near_ny, f.paper_rgb);
             let eff_in_p = if scanner { in_p.min(in_near_p) } else { in_p };
 
-            if out_p < 18.0 && eff_in_p < 18.0 && step_c < 11.0 {
+            if out_p < 18.0 && eff_in_p < 18.0 && step_c < (if relaxed { 7.5 } else { 11.0 }) {
                 let cast_shadow = in_near_ny - out_near_ny >= 4.5;
                 let crease_dip = in_near_ny.min(out_near_ny) - best_center_ny >= 4.5;
                 if scanner
@@ -1580,8 +1677,10 @@ fn evaluate_quad_candidate(
                 continue;
             }
 
-            let dir_ok = f.paper_border_dist < 14.0 || eff_in_p <= out_p + 5.0;
-            if dir_ok && peak_g >= min_grad && (step_c >= 9.5 || (peak_g >= strong_grad && step_c >= 6.5))
+            let dir_ok = relaxed || f.paper_border_dist < 14.0 || eff_in_p <= out_p + 6.0;
+            if dir_ok
+                && peak_g >= min_grad
+                && (step_c >= min_step_c || (peak_g >= strong_grad && step_c >= strong_step_c))
             {
                 supported += 1;
                 let step_bonus = (step_c / 24.0).min(1.4);
@@ -1604,8 +1703,16 @@ fn evaluate_quad_candidate(
         let cov = (supported as f32) / (samples as f32);
         let slice_ratio = (slices_paper as f32) / (samples as f32);
         let clutter_ratio = (clutter_in as f32) / (samples as f32);
-        let min_cov = if scanner { 0.46 } else { 0.38 };
-        if cov < min_cov || slice_ratio > 0.40 || (scanner && clutter_ratio > 0.28) {
+        let min_cov = if relaxed {
+            0.28
+        } else if scanner {
+            0.44
+        } else {
+            0.36
+        };
+        let max_slice = if relaxed { 0.48 } else { 0.42 };
+        let max_clutter = if relaxed { 0.36 } else { 0.28 };
+        if cov < min_cov || slice_ratio > max_slice || (scanner && clutter_ratio > max_clutter) {
             return None;
         }
         cov_sum += cov;
@@ -1617,7 +1724,7 @@ fn evaluate_quad_candidate(
         return None;
     }
 
-    if scanner {
+    if scanner && !relaxed {
         let mut empty_corners = 0usize;
         for &(cu, cv) in &[(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
             let mut corner_paper = 0usize;
@@ -1627,7 +1734,7 @@ fn evaluate_quad_candidate(
                     let v = if cv < 0.5 { dv } else { 1.0 - dv };
                     let p = quad_sample(&norm_quad, u, v);
                     let (rgb, y) = f.sample_rgb_clamped(p.x * wf, p.y * hf);
-                    if chroma_paper_dist(rgb, y, f.paper_rgb) < 38.0 {
+                    if chroma_paper_dist(rgb, y, f.paper_rgb) < 42.0 {
                         corner_paper += 1;
                     }
                 }
@@ -1636,7 +1743,7 @@ fn evaluate_quad_candidate(
                 empty_corners += 1;
             }
         }
-        if empty_corners >= 2 || (empty_corners == 1 && clutter_sum / (interior_edges as f32) > 0.10) {
+        if empty_corners >= 3 || (empty_corners == 2 && clutter_sum / (interior_edges as f32) > 0.14) {
             return None;
         }
     }
@@ -1644,7 +1751,13 @@ fn evaluate_quad_candidate(
     let mean_cov = cov_sum / (interior_edges as f32);
     let mean_strength = strength_sum / (interior_edges as f32);
     let mean_clutter = clutter_sum / (interior_edges as f32);
-    let min_mean_cov = if scanner { 0.56 } else { 0.52 };
+    let min_mean_cov = if relaxed {
+        0.38
+    } else if scanner {
+        0.54
+    } else {
+        0.50
+    };
     if mean_cov < min_mean_cov {
         return None;
     }
@@ -1656,17 +1769,25 @@ fn evaluate_quad_candidate(
         + mean_strength * 0.35
         + ang_score * 0.14
         + area_ratio.sqrt() * area_weight
-        - if scanner { mean_clutter * 0.32 } else { 0.0 };
+        - if scanner { mean_clutter * 0.30 } else { 0.0 };
 
-    if total_score < 0.48 {
+    let min_total = if relaxed { 0.34 } else { 0.46 };
+    if total_score < min_total {
         return None;
     }
     Some((norm_quad, total_score))
 }
 
 /// Snaps each interior edge of a validated quad within `±3 px` normal / `±1.5°` tilt onto the
-/// sharpest macro-supported gradient ridge so corners align tightly with the physical sheet edge.
-fn refine_quad_to_ridges(q: &ScanQuad, f: &EdgeField, scanner: bool) -> Option<ScanQuad> {
+/// sharpest paper-consistent gradient ridge so corners align tightly with the physical sheet edge
+/// without drifting inward onto headers, table lines, or dark borders.
+fn refine_quad_to_ridges(
+    q: &ScanQuad,
+    f: &EdgeField,
+    scanner: bool,
+    relaxed: bool,
+    orig_score: f32,
+) -> Option<ScanQuad> {
     let wf = f.w as f32;
     let hf = f.h as f32;
     let pts = [
@@ -1736,14 +1857,25 @@ fn refine_quad_to_ridges(q: &ScanQuad, f: &EdgeField, scanner: bool) -> Option<S
                     let py = (sy.round() as isize).clamp(1, (f.h as isize) - 2) as usize;
                     let idx = py * f.w + px;
                     let g = (f.grad_x[idx] * nx + f.grad_y[idx] * ny).abs();
-                    let (out_rgb, _) = f.sample_macro_patch(sx, sy, nx, ny);
-                    let (in_rgb, _) = f.sample_macro_patch(sx, sy, -nx, -ny);
+                    let (out_rgb, out_ny) = f.sample_macro_patch(sx, sy, nx, ny);
+                    let (in_rgb, in_ny) = f.sample_macro_patch(sx, sy, -nx, -ny);
                     let (out_near, _) = f.sample_rgb_clamped(sx + nx * 2.5, sy + ny * 2.5);
                     let (in_near, _) = f.sample_rgb_clamped(sx - nx * 2.5, sy - ny * 2.5);
                     let step = color_dist(in_rgb, out_rgb).max(color_dist(in_near, out_near));
-                    resp += g.min(140.0) * (0.4 + 0.6 * (step / 20.0).min(1.5));
+                    let dir_weight = if f.paper_border_dist >= 14.0 {
+                        let out_p = chroma_paper_dist(out_rgb, out_ny, f.paper_rgb);
+                        let in_p = chroma_paper_dist(in_rgb, in_ny, f.paper_rgb);
+                        if in_p <= out_p + 8.0 {
+                            1.0
+                        } else {
+                            0.20
+                        }
+                    } else {
+                        1.0
+                    };
+                    resp += g.min(140.0) * (0.4 + 0.6 * (step / 20.0).min(1.5)) * dir_weight;
                 }
-                let penalty = 1.0 + 0.015 * off * off + 0.02 * deg * deg;
+                let penalty = 1.0 + 0.02 * off * off + 0.025 * deg * deg;
                 let score = resp / penalty;
                 if score > best_resp {
                     best_resp = score;
@@ -1767,8 +1899,138 @@ fn refine_quad_to_ridges(q: &ScanQuad, f: &EdgeField, scanner: bool) -> Option<S
         refined_lines[2],
         refined_lines[3],
     )?;
-    let (snapped, _) = evaluate_quad_candidate(&rq, f, scanner)?;
+    let (snapped, snapped_score) = evaluate_quad_candidate(&rq, f, scanner, relaxed)?;
+    if orig_score > 0.0 && snapped_score < orig_score * 0.94 {
+        return None;
+    }
     Some(snapped)
+}
+
+/// Gently regularizes a quad when 3 edges are well-aligned but 1 edge has a lopsided tilt
+/// relative to its opposite edge (common cause of uneven crops on low-contrast edges).
+fn regularize_lopsided_quad(
+    q: &ScanQuad,
+    f: &EdgeField,
+    scanner: bool,
+    relaxed: bool,
+) -> ScanQuad {
+    let wf = f.w as f32;
+    let hf = f.h as f32;
+    let pts = [
+        Pt2 { x: q.tl.x * wf, y: q.tl.y * hf },
+        Pt2 { x: q.tr.x * wf, y: q.tr.y * hf },
+        Pt2 { x: q.br.x * wf, y: q.br.y * hf },
+        Pt2 { x: q.bl.x * wf, y: q.bl.y * hf },
+    ];
+    let Some((_, base_score)) = evaluate_quad_candidate(&pts, f, scanner, relaxed) else {
+        return *q;
+    };
+
+    // Measure angular discrepancy between opposite edges: (top vs bottom) and (left vs right)
+    let edge_angle = |a: Pt2, b: Pt2| (b.y - a.y).atan2(b.x - a.x);
+    let ang_diff_deg = |a1: f32, a2: f32| {
+        let mut d = (a1 - a2).abs().to_degrees();
+        if d > 180.0 {
+            d = 360.0 - d;
+        }
+        if d > 90.0 {
+            d = 180.0 - d;
+        }
+        d
+    };
+    let h_diff = ang_diff_deg(edge_angle(pts[0], pts[1]), edge_angle(pts[3], pts[2]));
+    let v_diff = ang_diff_deg(edge_angle(pts[0], pts[3]), edge_angle(pts[1], pts[2]));
+    if h_diff < 3.5 && v_diff < 3.5 {
+        return *q;
+    }
+
+    let edge_grad_support = |a: Pt2, b: Pt2| -> f32 {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy).max(1.0);
+        let nx = -dy / len;
+        let ny = dx / len;
+        let mut acc = 0.0f32;
+        for s in 0..16 {
+            let t = 0.1 + 0.8 * (s as f32) / 15.0;
+            let px = ((a.x + dx * t).round() as isize).clamp(1, (f.w as isize) - 2) as usize;
+            let py = ((a.y + dy * t).round() as isize).clamp(1, (f.h as isize) - 2) as usize;
+            let idx = py * f.w + px;
+            acc += (f.grad_x[idx] * nx + f.grad_y[idx] * ny).abs();
+        }
+        acc / 16.0
+    };
+
+    let mut lines = [
+        match line_from_two_points(pts[0], pts[1]) {
+            Some(l) => l,
+            None => return *q,
+        },
+        match line_from_two_points(pts[1], pts[2]) {
+            Some(l) => l,
+            None => return *q,
+        },
+        match line_from_two_points(pts[2], pts[3]) {
+            Some(l) => l,
+            None => return *q,
+        },
+        match line_from_two_points(pts[3], pts[0]) {
+            Some(l) => l,
+            None => return *q,
+        },
+    ];
+
+    let mut modified = false;
+    // If top/bottom diverge strongly and one is noticeably weaker, align the weaker edge's slope
+    if (3.5..=14.0).contains(&h_diff) {
+        let s_top = edge_grad_support(pts[0], pts[1]);
+        let s_bot = edge_grad_support(pts[3], pts[2]);
+        let (weak_idx, strong_line, mid) = if s_top * 1.20 < s_bot {
+            (0usize, lines[2], Pt2 { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 })
+        } else if s_bot * 1.20 < s_top {
+            (2usize, lines[0], Pt2 { x: (pts[2].x + pts[3].x) * 0.5, y: (pts[2].y + pts[3].y) * 0.5 })
+        } else {
+            (99usize, lines[0], Pt2 { x: 0.0, y: 0.0 })
+        };
+        if weak_idx < 4 {
+            lines[weak_idx] = Line2D {
+                a: strong_line.a,
+                b: strong_line.b,
+                c: -(strong_line.a * mid.x + strong_line.b * mid.y),
+            };
+            modified = true;
+        }
+    }
+    if (3.5..=14.0).contains(&v_diff) {
+        let s_right = edge_grad_support(pts[1], pts[2]);
+        let s_left = edge_grad_support(pts[3], pts[0]);
+        let (weak_idx, strong_line, mid) = if s_right * 1.20 < s_left {
+            (1usize, lines[3], Pt2 { x: (pts[1].x + pts[2].x) * 0.5, y: (pts[1].y + pts[2].y) * 0.5 })
+        } else if s_left * 1.20 < s_right {
+            (3usize, lines[1], Pt2 { x: (pts[3].x + pts[0].x) * 0.5, y: (pts[3].y + pts[0].y) * 0.5 })
+        } else {
+            (99usize, lines[1], Pt2 { x: 0.0, y: 0.0 })
+        };
+        if weak_idx < 4 {
+            lines[weak_idx] = Line2D {
+                a: strong_line.a,
+                b: strong_line.b,
+                c: -(strong_line.a * mid.x + strong_line.b * mid.y),
+            };
+            modified = true;
+        }
+    }
+    if !modified {
+        return *q;
+    }
+    if let Some(cand) = quad_from_4_lines(lines[0], lines[1], lines[2], lines[3]) {
+        if let Some((reg_quad, reg_score)) = evaluate_quad_candidate(&cand, f, scanner, relaxed) {
+            if reg_score >= base_score * 0.96 {
+                return reg_quad;
+            }
+        }
+    }
+    *q
 }
 
 fn is_effectively_full_frame(q: &ScanQuad) -> bool {
@@ -1912,6 +2174,119 @@ fn gutter_fraction(q: &ScanQuad, field: &EdgeField) -> Option<f32> {
     best
 }
 
+/// Conservative 1D border-margin projection fallback when Sobel/RANSAC corners are too soft
+/// (e.g., low-contrast paper on light desk or blurred borders), while never cropping already-full-bleed pages.
+fn detect_border_margin_fallback(f: &EdgeField) -> Option<ScanQuad> {
+    if f.paper_border_dist < 10.0 || f.w < 32 || f.h < 32 {
+        return None;
+    }
+    let wf = f.w as f32;
+    let hf = f.h as f32;
+    let max_x_in = ((wf * 0.32).round() as usize).min(f.w / 3);
+    let max_y_in = ((hf * 0.32).round() as usize).min(f.h / 3);
+
+    let row_paper_frac = |y: usize, border_rgb: [f32; 3]| -> f32 {
+        let mut paper = 0usize;
+        let mut total = 0usize;
+        let x0 = f.w / 6;
+        let x1 = (f.w * 5) / 6;
+        for x in (x0..x1).step_by(3) {
+            let idx = y * f.w + x;
+            let rgb = [f.sm_r[idx], f.sm_g[idx], f.sm_b[idx]];
+            let dp = chroma_paper_dist(rgb, f.norm_y[idx], f.paper_rgb);
+            let db = color_dist(rgb, border_rgb);
+            if dp + 3.0 < db {
+                paper += 1;
+            }
+            total += 1;
+        }
+        (paper as f32) / (total.max(1) as f32)
+    };
+    let col_paper_frac = |x: usize, border_rgb: [f32; 3]| -> f32 {
+        let mut paper = 0usize;
+        let mut total = 0usize;
+        let y0 = f.h / 6;
+        let y1 = (f.h * 5) / 6;
+        for y in (y0..y1).step_by(3) {
+            let idx = y * f.w + x;
+            let rgb = [f.sm_r[idx], f.sm_g[idx], f.sm_b[idx]];
+            let dp = chroma_paper_dist(rgb, f.norm_y[idx], f.paper_rgb);
+            let db = color_dist(rgb, border_rgb);
+            if dp + 3.0 < db {
+                paper += 1;
+            }
+            total += 1;
+        }
+        (paper as f32) / (total.max(1) as f32)
+    };
+
+    let mut top = 0usize;
+    if color_dist(f.side_border_rgb[0], f.paper_rgb) >= 12.0 {
+        for y in 0..max_y_in {
+            if row_paper_frac(y, f.side_border_rgb[0]) >= 0.58 {
+                top = y;
+                break;
+            }
+        }
+    }
+    let mut bottom = f.h - 1;
+    if color_dist(f.side_border_rgb[2], f.paper_rgb) >= 12.0 {
+        for d in 0..max_y_in {
+            let y = f.h - 1 - d;
+            if row_paper_frac(y, f.side_border_rgb[2]) >= 0.58 {
+                bottom = y;
+                break;
+            }
+        }
+    }
+    let mut left = 0usize;
+    if color_dist(f.side_border_rgb[3], f.paper_rgb) >= 12.0 {
+        for x in 0..max_x_in {
+            if col_paper_frac(x, f.side_border_rgb[3]) >= 0.58 {
+                left = x;
+                break;
+            }
+        }
+    }
+    let mut right = f.w - 1;
+    if color_dist(f.side_border_rgb[1], f.paper_rgb) >= 12.0 {
+        for d in 0..max_x_in {
+            let x = f.w - 1 - d;
+            if col_paper_frac(x, f.side_border_rgb[1]) >= 0.58 {
+                right = x;
+                break;
+            }
+        }
+    }
+
+    let insets = [
+        (top as f32) / hf,
+        ((f.w - 1 - right) as f32) / wf,
+        ((f.h - 1 - bottom) as f32) / hf,
+        (left as f32) / wf,
+    ];
+    let distinct_sides = insets.iter().filter(|&&m| (0.025..=0.31).contains(&m)).count();
+    if distinct_sides < 2 {
+        return None;
+    }
+
+    let q = ScanQuad {
+        tl: Pt2 { x: (left as f32) / wf, y: (top as f32) / hf },
+        tr: Pt2 { x: (right as f32) / wf, y: (top as f32) / hf },
+        br: Pt2 { x: (right as f32) / wf, y: (bottom as f32) / hf },
+        bl: Pt2 { x: (left as f32) / wf, y: (bottom as f32) / hf },
+    };
+    if !is_sane_auto_quad_for_dims(&q, f.w, f.h) || is_effectively_full_frame(&q) {
+        return None;
+    }
+    let support = scanner_paper_support(&q, f);
+    let mean = support.iter().sum::<f32>() * 0.25;
+    if mean < 0.45 {
+        return None;
+    }
+    Some(q)
+}
+
 pub fn detect_scanner_crop_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocumentSpread {
     detect_document_quad(rgba, w, h, true)
 }
@@ -1940,46 +2315,62 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
 
     let mut spread_only = Vec::new();
     let mut candidates = generate_segmentation_candidates(&field, &mut rng, require_gutter, &mut spread_only);
+    candidates.extend(generate_border_saliency_candidates(&field, &mut rng, require_gutter));
     candidates.extend(generate_inward_ransac_candidates(&field, &mut rng, require_gutter));
 
-    let mut best: Option<(ScanQuad, f32, f32)> = None;
-    let mut best_spread: Option<(ScanQuad, f32, f32)> = None;
-    for (cand, paired) in candidates.iter().map(|q| (q, false)).chain(spread_only.iter().map(|q| (q, true))) {
-        let Some((quad, score)) = evaluate_quad_candidate(cand, &field, require_gutter) else {
-            continue;
-        };
-        let mut rank = score;
-        if require_gutter {
-            if is_effectively_full_frame(&quad) {
+    let evaluate_pass = |relaxed: bool| {
+        let mut best: Option<(ScanQuad, f32, f32)> = None;
+        let mut best_spread: Option<(ScanQuad, f32, f32)> = None;
+        for (cand, paired) in candidates.iter().map(|q| (q, false)).chain(spread_only.iter().map(|q| (q, true))) {
+            let Some((quad, score)) = evaluate_quad_candidate(cand, &field, require_gutter, relaxed) else {
                 continue;
-            }
-            let support = scanner_paper_support(&quad, &field);
-            let mean = support.iter().sum::<f32>() * 0.25;
-            let strong_quads = support.iter().filter(|&&frac| frac >= 0.32).count();
-            if mean < 0.42 || strong_quads < 3 {
-                continue;
-            }
-            let center = quad_sample(&quad, 0.5, 0.5);
-            let distance = (center.x - 0.5).hypot(center.y - 0.5);
-            rank += 0.20 * mean - 0.36 * distance;
-            if score >= 0.56 && best_spread.map(|(_, bs, _)| rank > bs).unwrap_or(true) {
-                if let Some(gutter) = gutter_fraction(&quad, &field) {
-                    best_spread = Some((quad, rank, gutter));
+            };
+            let mut rank = score;
+            if require_gutter {
+                if is_effectively_full_frame(&quad) {
+                    continue;
                 }
-            }
-            // Do not pick a multi-page spread as the single-page target when isolating 1 page
-            if !paired && gutter_fraction(&quad, &field).is_none() && best.map(|(_, _, br)| rank > br).unwrap_or(true) {
+                let support = scanner_paper_support(&quad, &field);
+                let mean = support.iter().sum::<f32>() * 0.25;
+                let strong_quads = support.iter().filter(|&&frac| frac >= 0.30).count();
+                let min_mean = if relaxed { 0.34 } else { 0.42 };
+                let min_quads = if relaxed { 2 } else { 3 };
+                if mean < min_mean || strong_quads < min_quads {
+                    continue;
+                }
+                let center = quad_sample(&quad, 0.5, 0.5);
+                let distance = (center.x - 0.5).hypot(center.y - 0.5);
+                rank += 0.20 * mean - 0.36 * distance;
+                if !relaxed && score >= 0.56 && best_spread.map(|(_, bs, _)| rank > bs).unwrap_or(true) {
+                    if let Some(gutter) = gutter_fraction(&quad, &field) {
+                        best_spread = Some((quad, rank, gutter));
+                    }
+                }
+                // Do not pick a multi-page spread as the single-page target when isolating 1 page
+                if !paired && gutter_fraction(&quad, &field).is_none() && best.map(|(_, _, br)| rank > br).unwrap_or(true) {
+                    best = Some((quad, score, rank));
+                }
+            } else if !paired && best.map(|(_, _, br)| rank > br).unwrap_or(true) {
                 best = Some((quad, score, rank));
             }
-        } else if !paired && best.map(|(_, _, br)| rank > br).unwrap_or(true) {
-            best = Some((quad, score, rank));
         }
+        (best, best_spread)
+    };
+
+    let (mut best, mut best_spread) = evaluate_pass(false);
+    let mut used_relaxed = false;
+    if best.is_none() && best_spread.is_none() {
+        let (rb, rbs) = evaluate_pass(true);
+        best = rb;
+        best_spread = rbs;
+        used_relaxed = true;
     }
 
-    let refined_single = best.map(|(quad, _, _)| {
-        refine_quad_to_ridges(&quad, &field, require_gutter)
+    let refined_single = best.map(|(quad, score, _)| {
+        let snapped = refine_quad_to_ridges(&quad, &field, require_gutter, used_relaxed, score)
             .filter(|rq| !require_gutter || !is_effectively_full_frame(rq))
-            .unwrap_or(quad)
+            .unwrap_or(quad);
+        regularize_lopsided_quad(&snapped, &field, require_gutter, used_relaxed)
     });
 
     let (selected, score, gutter) = match (best, best_spread) {
@@ -1989,11 +2380,24 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
             (quad, 0.0, Some(gutter))
         }
         (Some((quad, score, _)), _) => (quad, score, None),
-        _ => return fallback_spread,
+        _ => {
+            if let Some(fb_quad) = detect_border_margin_fallback(&field) {
+                return DetectedDocumentSpread {
+                    full_quad: fb_quad,
+                    is_two_page: false,
+                    side_a_quad: None,
+                    side_b_quad: None,
+                    single_quad: Some(fb_quad),
+                    confident: true,
+                };
+            }
+            return fallback_spread;
+        }
     };
-    let full_quad = refine_quad_to_ridges(&selected, &field, require_gutter)
+    let snapped = refine_quad_to_ridges(&selected, &field, require_gutter, used_relaxed, score)
         .filter(|quad| !require_gutter || !is_effectively_full_frame(quad))
         .unwrap_or(selected);
+    let full_quad = regularize_lopsided_quad(&snapped, &field, require_gutter, used_relaxed);
     if is_effectively_full_frame(&full_quad) {
         return fallback_spread;
     }
