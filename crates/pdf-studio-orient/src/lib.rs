@@ -1806,17 +1806,72 @@ fn analyze_dynamic_image_orientation(
         let dir180 = directional_score(&cand180);
         let dir_delta = dir180 - dir0;
         let ltr_agrees = cand0.ltr_margin < -0.04;
-        let strong_polarity = cand0.polarity < -0.22 && cand180.polarity > 0.18;
+        let strong_polarity = cand0.polarity < -0.20 && cand180.polarity > 0.16;
 
-        if cand0.bands >= 3
-            && cand0.polarity < -0.10
-            && dir_delta > 0.20
-            && (ltr_agrees || strong_polarity)
-        {
+        // Top-half vs bottom-half ink balance across the full frame (ignoring narrow border margin):
+        // upright notebook pages & spreads begin near the top, whereas upside-down pages tend to be
+        // bottom-heavy when partially filled or headed by titles/diagrams.
+        let top_origin_bias = {
+            let y_pad = (cv_h / 20).max(2);
+            let x_pad = (cv_w / 20).max(2);
+            let y0 = y_pad.min(cv_h);
+            let y1 = cv_h.saturating_sub(y_pad);
+            let x0 = x_pad.min(cv_w);
+            let x1 = cv_w.saturating_sub(x_pad);
+            if y1 > y0 + 8 && x1 > x0 + 8 {
+                let mid = (y0 + y1) / 2;
+                let mut top_ink = 0u64;
+                let mut bot_ink = 0u64;
+                for y in y0..mid {
+                    let row = y * cv_w;
+                    for x in x0..x1 {
+                        top_ink += clean_mask[row + x] as u64;
+                    }
+                }
+                for y in mid..y1 {
+                    let row = y * cv_w;
+                    for x in x0..x1 {
+                        bot_ink += clean_mask[row + x] as u64;
+                    }
+                }
+                let total = (top_ink + bot_ink) as f64;
+                if total >= 64.0 {
+                    (top_ink as f64 - bot_ink as f64) / total
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        };
+
+        let ascender_180 = cand0.bands >= 3
+            && cand0.polarity < -0.08
+            && dir_delta > 0.16
+            && (ltr_agrees || strong_polarity);
+        let strong_ltr_180 = cand0.bands >= 2
+            && cand0.ltr_margin < -0.16
+            && cand180.ltr_margin > 0.14
+            && cand0.polarity <= 0.04
+            && dir_delta > 0.10;
+        let layout_ltr_180 = cand0.bands >= 2
+            && cand0.ltr_margin < -0.07
+            && cand180.ltr_margin > 0.06
+            && top_origin_bias < -0.10
+            && cand0.polarity <= 0.05;
+
+        if ascender_180 || strong_ltr_180 || layout_ltr_180 {
             detected_rotation = RightAngleRotation::Deg180;
-            confidence = (0.35 + 0.60 * (dir_delta / 0.50).min(1.0)).min(0.96);
-            reason = if ltr_agrees {
+            let signal = dir_delta
+                .max((cand180.ltr_margin - cand0.ltr_margin) * 0.65)
+                .max((-top_origin_bias) * 0.5 + (-cand0.ltr_margin) * 0.7);
+            confidence = (0.42 + 0.54 * (signal / 0.45).min(1.0)).min(0.96);
+            reason = if ascender_180 && ltr_agrees {
                 "Horizontal text lines; inverted ascender/baseline polarity and LTR margin => 180° rotation.".to_string()
+            } else if strong_ltr_180 {
+                "Horizontal text lines; strong right-aligned ragged-left margin (inverted LTR) => 180° rotation.".to_string()
+            } else if layout_ltr_180 {
+                "Horizontal text lines; inverted LTR margin and bottom-heavy page layout => 180° rotation.".to_string()
             } else {
                 "Horizontal text lines; strong inverted ascender/baseline polarity => 180° rotation.".to_string()
             };
