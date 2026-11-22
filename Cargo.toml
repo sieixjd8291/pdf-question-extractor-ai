@@ -55,9 +55,10 @@ flate2 = "1.1"
 
 [profile.release]
 opt-level = 2
-lto = "thin"
-codegen-units = 4
+lto = false
+codegen-units = 16
 strip = true
+incremental = false
 
 [profile.release.package.pdf-studio-xtask]
 opt-level = 0

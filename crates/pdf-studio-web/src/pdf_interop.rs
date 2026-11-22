@@ -478,7 +478,7 @@ pub async fn detect_rgba_orientation_smart(
     height: u32,
 ) -> (u16, String, bool) {
     if let Some((angle, conf)) = try_neural_orientation(rgba, width, height).await {
-        if conf >= 0.58 {
+        if conf >= 0.45 {
             return (
                 angle,
                 format!("Neural doc-ori ({:.0}%)", conf * 100.0),
