@@ -1810,6 +1810,7 @@ fn analyze_dynamic_image_orientation(
 
         if cand0.bands >= 3
             && cand0.polarity < -0.10
+            && cand180.polarity > 0.08
             && dir_delta > 0.20
             && (ltr_agrees || strong_polarity)
         {

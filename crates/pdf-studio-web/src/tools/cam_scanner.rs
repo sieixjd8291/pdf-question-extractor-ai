@@ -590,12 +590,6 @@ fn decode_rotated_rgba(
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let mut img =
         image::load_from_memory(jpeg_bytes).map_err(|e| format!("Image decode error: {e}"))?;
-    img = match rotation % 360 {
-        90 => img.rotate90(),
-        180 => img.rotate180(),
-        270 => img.rotate270(),
-        _ => img,
-    };
     let (w, h) = (img.width(), img.height());
     let long = w.max(h);
     if max_edge > 0 && long > max_edge {
@@ -604,6 +598,12 @@ fn decode_rotated_rgba(
         let nh = ((h as f32) * scale).round().max(8.0) as u32;
         img = img.resize_exact(nw, nh, FilterType::Triangle);
     }
+    img = match rotation % 360 {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        _ => img,
+    };
     let rgba = img.to_rgba8();
     let (rw, rh) = rgba.dimensions();
     Ok((rgba.into_raw(), rw, rh))
@@ -1760,9 +1760,10 @@ pub fn CamScanner(
             });
         }
 
-        // Photo/image import: decode ONCE, cap extreme dimensions, and determine orientation
-        // from pixel content first (EXIF metadata can be wrong or stale; use EXIF only as a
-        // fallback when content axis is unclear or as a 90°/270° tie-breaker).
+        // Photo/image import: decode ONCE, skip full-resolution resize & JPEG re-encode
+        // (keep original bytes intact and store detected rotation on the item) so importing
+        // multiple high-res photos stays fast. Determine orientation from pixel content first
+        // since EXIF orientation metadata can be stale or wrong.
         let exif_tag = pdf_studio_orient::read_exif_orientation(&raw_bytes);
         let mut img = image::load_from_memory(&raw_bytes).ok()?;
         let exif_cw: u16 = match exif_tag {
@@ -1774,16 +1775,6 @@ pub fn CamScanner(
         let mut applied_exif_mirror = false;
 
         let (mut w, mut h) = (img.width(), img.height());
-        let resized = w.max(h) > MAX_IMPORT_EDGE;
-        if resized {
-            let scale = (MAX_IMPORT_EDGE as f32) / (w.max(h) as f32);
-            let nw = ((w as f32) * scale).round().max(8.0) as u32;
-            let nh = ((h as f32) * scale).round().max(8.0) as u32;
-            img = img.resize_exact(nw, nh, FilterType::Triangle);
-            w = nw;
-            h = nh;
-        }
-
         let analysis_edge = if auto_orient || auto_crop { 768 } else { 160 };
         let mut analysis = img
             .resize(analysis_edge, analysis_edge, FilterType::Triangle)
@@ -1820,6 +1811,7 @@ pub fn CamScanner(
                     // No clear text lines (blank page / photo / graphic): fall back to EXIF tag.
                     if matches!(exif_tag, 2 | 4 | 5 | 7) {
                         img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
+                        (w, h) = (img.width(), img.height());
                         analysis = img
                             .resize(analysis_edge, analysis_edge, FilterType::Triangle)
                             .to_rgba8();
@@ -1830,7 +1822,7 @@ pub fn CamScanner(
                     }
                 }
             }
-        } else if exif_tag != 1 {
+        } else if matches!(exif_tag, 2 | 4 | 5 | 7) {
             img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
             (w, h) = (img.width(), img.height());
             analysis = img
@@ -1839,7 +1831,7 @@ pub fn CamScanner(
             applied_exif_mirror = true;
             0
         } else {
-            0
+            exif_cw
         };
         if angle != 0 {
             analysis = match angle {
@@ -1863,28 +1855,28 @@ pub fn CamScanner(
             thumb_rgba.as_raw(),
             thumb_rgba.width(),
             thumb_rgba.height(),
-            78,
+            75,
         )
         .map(|b| encode_data_url("image/jpeg", &b))
         .unwrap_or_default();
 
-        // Strip stale EXIF tags by encoding once whenever EXIF != 1, mirrored, or resized;
-        // otherwise keep original bytes untouched and store detected rotation on the item.
-        let (jpeg_bytes, out_w, out_h, rotation) =
-            if resized || exif_tag != 1 || applied_exif_mirror {
-                let upright = match angle {
-                    90 => img.rotate90(),
-                    180 => img.rotate180(),
-                    270 => img.rotate270(),
-                    _ => img,
-                };
-                let rgba = upright.to_rgba8();
-                let (rw, rh) = rgba.dimensions();
-                let encoded = encode_rgba_jpeg(rgba.as_raw(), rw, rh, 90).ok()?;
-                (encoded, rw, rh, 0u16)
-            } else {
-                (raw_bytes, w, h, angle)
-            };
+        // Only re-encode on the rare mirrored EXIF tags (2, 4, 5, 7); otherwise preserve
+        // original raw bytes untouched and apply `rotation` on decode/render so import is fast.
+        let (jpeg_bytes, out_w, out_h, rotation) = if applied_exif_mirror {
+            if w.max(h) > MAX_IMPORT_EDGE {
+                let scale = (MAX_IMPORT_EDGE as f32) / (w.max(h) as f32);
+                let nw = ((w as f32) * scale).round().max(8.0) as u32;
+                let nh = ((h as f32) * scale).round().max(8.0) as u32;
+                img = img.resize_exact(nw, nh, FilterType::Triangle);
+            }
+            let rgba = img.to_rgba8();
+            let (rw, rh) = rgba.dimensions();
+            let encoded = encode_rgba_jpeg(rgba.as_raw(), rw, rh, 90).ok()?;
+            (encoded, rw, rh, 0u16)
+        } else {
+            drop(img);
+            (raw_bytes, w, h, angle)
+        };
 
         Some(ScanPageItem {
             id: next_uid("scan"),
@@ -2214,7 +2206,7 @@ pub fn CamScanner(
                     {
                         pending_batch.push(item);
                         added_count += 1;
-                        if pending_batch.len() >= 5 {
+                        if added_count == 1 || pending_batch.len() >= 4 {
                             flush_batch(&mut pending_batch);
                         }
                     }

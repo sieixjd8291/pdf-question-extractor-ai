@@ -60,7 +60,7 @@ fn chroma_paper_dist(rgb: [f32; 3], norm_luma: f32, paper_rgb: [f32; 3]) -> f32 
     let chroma = ((cr * cr + cg * cg + cb * cb) / 3.0).sqrt();
     let dy = (norm_luma - py).abs();
     let raw = color_dist(rgb, paper_rgb);
-    raw.min(0.62 * dy + 0.78 * chroma)
+    raw.min(0.42 * dy + 0.85 * chroma)
 }
 
 pub fn polygon_area(pts: &[Pt2]) -> f32 {
@@ -458,8 +458,8 @@ impl EdgeField {
         let bg_r = (((w.min(h) as f32) / 16.0).round() as usize).max(6);
         let blur_bg = box_blur_channel(&smooth, w, h, bg_r);
 
-        // Estimate interior paper RGB from the 65th..90th luma percentile of the central region
-        // so dark ink/text and specular glare do not bias the paper substrate color.
+        // Estimate interior paper RGB from the 45th..78th luma percentile of the central region
+        // so dark ink/text AND narrow bright sunlit strips/glare do not bias the paper substrate color.
         let ix0 = ((w as f32) * 0.22).round() as usize;
         let ix1 = (((w as f32) * 0.78).round() as usize).max(ix0 + 1).min(w);
         let iy0 = ((h as f32) * 0.22).round() as usize;
@@ -475,8 +475,8 @@ impl EdgeField {
         let paper_rgb = if interior_samples.is_empty() {
             [220.0, 220.0, 220.0]
         } else {
-            let s0 = (interior_samples.len() * 62) / 100;
-            let s1 = ((interior_samples.len() * 90) / 100)
+            let s0 = (interior_samples.len() * 45) / 100;
+            let s1 = ((interior_samples.len() * 78) / 100)
                 .max(s0 + 1)
                 .min(interior_samples.len());
             let mut acc = [0.0f64; 3];
@@ -2174,6 +2174,136 @@ fn gutter_fraction(q: &ScanQuad, field: &EdgeField) -> Option<f32> {
     best
 }
 
+/// Detects an off-center vertical notebook spine/gutter (e.g. a narrow 10%–35% sliver of the
+/// adjacent page next to the main page) and trims the quad to keep only the dominant single page.
+fn trim_partial_adjacent_page(q: &ScanQuad, field: &EdgeField) -> Option<ScanQuad> {
+    let w = field.w as f32;
+    let h = field.h as f32;
+    let mut best: Option<(f32, f32)> = None;
+
+    for column in (8..=28).chain(52..=72) {
+        let u = column as f32 / 80.0;
+        let mut hits = [0usize; 4];
+        let mut left_paper_rows = 0usize;
+        let mut right_paper_rows = 0usize;
+        let mut wide_desk_gap = 0usize;
+        let mut score = 0.0f32;
+
+        for row in 0..20 {
+            let v = 0.08 + 0.84 * (row as f32) / 19.0;
+            let sample = |x: f32| {
+                let p = quad_sample(q, x.clamp(0.0, 1.0), v);
+                field.sample_rgb_clamped(p.x * w, p.y * h)
+            };
+            let p_mid = quad_sample(q, u, v);
+            let px = (p_mid.x * w).round().clamp(2.0, w - 3.0) as usize;
+            let py = (p_mid.y * h).round().clamp(1.0, h - 2.0) as usize;
+            let mut v_crease = 0.0f32;
+            for dx in -2isize..=2 {
+                let idx = py * field.w + ((px as isize + dx) as usize);
+                let gx = field.vert_edge_grad[idx];
+                let gy = field.horiz_edge_grad[idx];
+                if gy <= gx * 0.58 {
+                    v_crease = v_crease.max(gx);
+                }
+            }
+
+            let off_near = 0.038f32.min(u * 0.45).min((1.0 - u) * 0.45).max(0.015);
+            let off_far = 0.075f32.min(u * 0.80).min((1.0 - u) * 0.80).max(off_near + 0.015);
+            let (center_rgb, center_y) = sample(u);
+            let (ln_rgb, ln_y) = sample(u - off_near);
+            let (lm_rgb, lm_y) = sample(u - off_far);
+            let (rn_rgb, rn_y) = sample(u + off_near);
+            let (rm_rgb, rm_y) = sample(u + off_far);
+
+            let left_d = chroma_paper_dist(ln_rgb, ln_y, field.paper_rgb)
+                .min(chroma_paper_dist(lm_rgb, lm_y, field.paper_rgb));
+            let right_d = chroma_paper_dist(rn_rgb, rn_y, field.paper_rgb)
+                .min(chroma_paper_dist(rm_rgb, rm_y, field.paper_rgb));
+            let center_d = chroma_paper_dist(center_rgb, center_y, field.paper_rgb);
+
+            if center_d > 38.0
+                && chroma_paper_dist(ln_rgb, ln_y, field.paper_rgb) > 38.0
+                && chroma_paper_dist(rn_rgb, rn_y, field.paper_rgb) > 38.0
+            {
+                wide_desk_gap += 1;
+                continue;
+            }
+
+            let left_is_paper = left_d < 34.0;
+            let right_is_paper = right_d < 34.0;
+            if left_is_paper {
+                left_paper_rows += 1;
+            }
+            if right_is_paper {
+                right_paper_rows += 1;
+            }
+
+            let left_y = ln_y.max(lm_y);
+            let right_y = rn_y.max(rm_y);
+            let dip_both = left_y.min(right_y) - center_y;
+            let dip_any = left_y.max(right_y) - center_y;
+
+            let strong_spine = left_is_paper
+                && right_is_paper
+                && (v_crease >= 13.0 || (dip_both >= 9.0 && v_crease >= 8.5));
+            if strong_spine {
+                hits[row / 5] += 1;
+                score += dip_any.clamp(4.0, 32.0) + v_crease.min(30.0) * 0.45;
+            }
+        }
+
+        let total_hits: usize = hits.iter().sum();
+        let covered_quartiles = hits.iter().filter(|&&n| n >= 2).count();
+        if wide_desk_gap < 6
+            && total_hits >= 13
+            && covered_quartiles >= 3
+            && left_paper_rows >= 8
+            && right_paper_rows >= 8
+            && left_paper_rows + right_paper_rows >= 22
+            && best.map(|(_, bs)| score > bs).unwrap_or(true)
+        {
+            best = Some((u, score));
+        }
+    }
+
+    let (u, _) = best?;
+    let trimmed = if u < 0.5 {
+        let cut = (u + 0.006).min(0.42);
+        let top = Pt2 {
+            x: q.tl.x + (q.tr.x - q.tl.x) * cut,
+            y: q.tl.y + (q.tr.y - q.tl.y) * cut,
+        };
+        let btm = Pt2 {
+            x: q.bl.x + (q.br.x - q.bl.x) * cut,
+            y: q.bl.y + (q.br.y - q.bl.y) * cut,
+        };
+        ScanQuad {
+            tl: top,
+            tr: q.tr,
+            br: q.br,
+            bl: btm,
+        }
+    } else {
+        let cut = (u - 0.006).max(0.58);
+        let top = Pt2 {
+            x: q.tl.x + (q.tr.x - q.tl.x) * cut,
+            y: q.tl.y + (q.tr.y - q.tl.y) * cut,
+        };
+        let btm = Pt2 {
+            x: q.bl.x + (q.br.x - q.bl.x) * cut,
+            y: q.bl.y + (q.br.y - q.bl.y) * cut,
+        };
+        ScanQuad {
+            tl: q.tl,
+            tr: top,
+            br: btm,
+            bl: q.bl,
+        }
+    };
+    is_sane_auto_quad_for_dims(&trimmed, field.w, field.h).then_some(trimmed)
+}
+
 /// Conservative 1D border-margin projection fallback when Sobel/RANSAC corners are too soft
 /// (e.g., low-contrast paper on light desk or blurred borders), while never cropping already-full-bleed pages.
 fn detect_border_margin_fallback(f: &EdgeField) -> Option<ScanQuad> {
@@ -2340,7 +2470,19 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
                 }
                 let center = quad_sample(&quad, 0.5, 0.5);
                 let distance = (center.x - 0.5).hypot(center.y - 0.5);
-                rank += 0.20 * mean - 0.36 * distance;
+                let area = polygon_area(&[quad.tl, quad.tr, quad.br, quad.bl]);
+                let q_w = ((quad.tr.x - quad.tl.x).hypot(quad.tr.y - quad.tl.y)
+                    + (quad.br.x - quad.bl.x).hypot(quad.br.y - quad.bl.y))
+                    * 0.5;
+                let q_h = ((quad.bl.x - quad.tl.x).hypot(quad.bl.y - quad.tl.y)
+                    + (quad.br.x - quad.tr.x).hypot(quad.br.y - quad.tr.y))
+                    * 0.5;
+                // Reject tiny flat bright sub-strips (e.g. a sunlit band at the top of a shadowed
+                // page) that cut off the rest of the page.
+                if area < 0.22 && (q_h < q_w * 0.45 || q_w < q_h * 0.35) {
+                    continue;
+                }
+                rank += 0.20 * mean + 0.16 * area.min(0.85) - 0.36 * distance;
                 if !relaxed && score >= 0.56 && best_spread.map(|(_, bs, _)| rank > bs).unwrap_or(true) {
                     if let Some(gutter) = gutter_fraction(&quad, &field) {
                         best_spread = Some((quad, rank, gutter));
@@ -2381,13 +2523,25 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
         }
         (Some((quad, score, _)), _) => (quad, score, None),
         _ => {
-            if let Some(fb_quad) = detect_border_margin_fallback(&field) {
+            let base = detect_border_margin_fallback(&field).unwrap_or(FULL_IMAGE_QUAD);
+            let trimmed = trim_partial_adjacent_page(&base, &field);
+            if let Some(t) = trimmed {
                 return DetectedDocumentSpread {
-                    full_quad: fb_quad,
+                    full_quad: t,
                     is_two_page: false,
                     side_a_quad: None,
                     side_b_quad: None,
-                    single_quad: Some(fb_quad),
+                    single_quad: Some(t),
+                    confident: true,
+                };
+            }
+            if !is_effectively_full_frame(&base) {
+                return DetectedDocumentSpread {
+                    full_quad: base,
+                    is_two_page: false,
+                    side_a_quad: None,
+                    side_b_quad: None,
+                    single_quad: Some(base),
                     confident: true,
                 };
             }
@@ -2397,8 +2551,23 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
     let snapped = refine_quad_to_ridges(&selected, &field, require_gutter, used_relaxed, score)
         .filter(|quad| !require_gutter || !is_effectively_full_frame(quad))
         .unwrap_or(selected);
-    let full_quad = regularize_lopsided_quad(&snapped, &field, require_gutter, used_relaxed);
+    let mut full_quad = regularize_lopsided_quad(&snapped, &field, require_gutter, used_relaxed);
+    if gutter.is_none() {
+        if let Some(trimmed) = trim_partial_adjacent_page(&full_quad, &field) {
+            full_quad = trimmed;
+        }
+    }
     if is_effectively_full_frame(&full_quad) {
+        if let Some(trimmed) = trim_partial_adjacent_page(&FULL_IMAGE_QUAD, &field) {
+            return DetectedDocumentSpread {
+                full_quad: trimmed,
+                is_two_page: false,
+                side_a_quad: None,
+                side_b_quad: None,
+                single_quad: Some(trimmed),
+                confident: true,
+            };
+        }
         return fallback_spread;
     }
 
@@ -2445,7 +2614,20 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
     };
 
     let single_quad = if gutter.is_some() {
-        refined_single.or(side_b_quad).or(side_a_quad)
+        let half_area = side_a_quad
+            .map(|q| polygon_area(&[q.tl, q.tr, q.br, q.bl]))
+            .unwrap_or(0.0)
+            .max(
+                side_b_quad
+                    .map(|q| polygon_area(&[q.tl, q.tr, q.br, q.bl]))
+                    .unwrap_or(0.0),
+            );
+        // Never allow a tiny sub-strip `refined_single` to override a full detected spread page.
+        let valid_single = refined_single.filter(|q| {
+            let a = polygon_area(&[q.tl, q.tr, q.br, q.bl]);
+            a >= half_area * 0.55
+        });
+        valid_single.or(side_b_quad).or(side_a_quad)
     } else {
         Some(full_quad)
     };
