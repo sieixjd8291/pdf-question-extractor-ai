@@ -596,12 +596,7 @@ fn decode_rotated_rgba(
         let scale = (max_edge as f32) / (long as f32);
         let nw = ((w as f32) * scale).round().max(8.0) as u32;
         let nh = ((h as f32) * scale).round().max(8.0) as u32;
-        let filter = if long > max_edge * 3 {
-            FilterType::Nearest
-        } else {
-            FilterType::Triangle
-        };
-        img = img.resize_exact(nw, nh, filter);
+        img = img.resize_exact(nw, nh, FilterType::Triangle);
     }
     img = match rotation % 360 {
         90 => img.rotate90(),
@@ -1780,14 +1775,9 @@ pub fn CamScanner(
         let mut applied_exif_mirror = false;
 
         let (mut w, mut h) = (img.width(), img.height());
-        let analysis_edge = if auto_orient || auto_crop { 560 } else { 160 };
-        let analysis_filter = if w.max(h) > analysis_edge * 2 {
-            FilterType::Nearest
-        } else {
-            FilterType::Triangle
-        };
+        let analysis_edge = if auto_orient || auto_crop { 768 } else { 160 };
         let mut analysis = img
-            .resize(analysis_edge, analysis_edge, analysis_filter)
+            .resize(analysis_edge, analysis_edge, FilterType::Triangle)
             .to_rgba8();
         let angle = if auto_orient {
             let opts = pdf_studio_orient::OrientationEngineOptions {
@@ -1823,7 +1813,7 @@ pub fn CamScanner(
                         img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
                         (w, h) = (img.width(), img.height());
                         analysis = img
-                            .resize(analysis_edge, analysis_edge, analysis_filter)
+                            .resize(analysis_edge, analysis_edge, FilterType::Triangle)
                             .to_rgba8();
                         applied_exif_mirror = true;
                         0
@@ -1836,7 +1826,7 @@ pub fn CamScanner(
             img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
             (w, h) = (img.width(), img.height());
             analysis = img
-                .resize(analysis_edge, analysis_edge, analysis_filter)
+                .resize(analysis_edge, analysis_edge, FilterType::Triangle)
                 .to_rgba8();
             applied_exif_mirror = true;
             0
