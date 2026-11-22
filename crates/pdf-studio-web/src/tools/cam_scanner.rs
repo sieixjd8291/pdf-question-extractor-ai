@@ -9,8 +9,8 @@ use crate::components::modal::Modal;
 use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
-    close_pdf_document, detect_rgba_orientation_angle, download_bytes,
-    encode_data_url, open_pdf_document, render_pdf_page_jpeg_bytes_capped,
+    close_pdf_document, detect_rgba_orientation_smart, download_bytes,
+    encode_data_url, open_pdf_document, preload_orient_model, render_pdf_page_jpeg_bytes_capped,
 };
 use crate::storage::{next_uid, now_ms};
 use crate::supabase::{record_and_sync_activity, use_auth};
@@ -810,7 +810,7 @@ fn confident_crop_from_rgba(rgba: &[u8], w: u32, h: u32) -> Option<ScanQuad> {
     Some(detection.full_quad)
 }
 
-fn scan_camera_frame(
+async fn scan_camera_frame(
     frame: RgbaImage,
     name: String,
     auto_orient: bool,
@@ -828,7 +828,9 @@ fn scan_camera_frame(
         .resize(max_edge, max_edge, FilterType::Triangle)
         .into_rgba8();
     let angle = if auto_orient {
-        detect_rgba_orientation_angle(analysis.as_raw(), analysis.width(), analysis.height()).0
+        detect_rgba_orientation_smart(analysis.as_raw(), analysis.width(), analysis.height())
+            .await
+            .0
     } else {
         0
     };
@@ -1488,6 +1490,7 @@ pub fn CamScanner(
 ) -> impl IntoView {
     let toast = use_toast();
     let auth = use_auth();
+    preload_orient_model();
 
     let pages = RwSignal::new(Vec::<ScanPageItem>::new());
     let active_id = RwSignal::new(Option::<String>::None);
@@ -1697,12 +1700,13 @@ pub fn CamScanner(
         });
     };
 
-    let ingest_raw_page_bytes = move |raw_bytes: Vec<u8>,
-                                      label: String,
-                                      auto_orient: bool,
-                                      auto_crop: bool,
-                                      is_pdf_page: bool|
-          -> Option<ScanPageItem> {
+    async fn ingest_raw_page_bytes(
+        raw_bytes: Vec<u8>,
+        label: String,
+        auto_orient: bool,
+        auto_crop: bool,
+        is_pdf_page: bool,
+    ) -> Option<ScanPageItem> {
         const MAX_IMPORT_EDGE: u32 = 2200;
 
         if is_pdf_page {
@@ -1713,11 +1717,12 @@ pub fn CamScanner(
                 let small = img.resize(384, 384, FilterType::Triangle);
                 drop(img);
                 let small_rgba = small.to_rgba8();
-                let rot = detect_rgba_orientation_angle(
+                let rot = detect_rgba_orientation_smart(
                     small_rgba.as_raw(),
                     small_rgba.width(),
                     small_rgba.height(),
                 )
+                .await
                 .0;
                 drop(small_rgba);
                 let oriented_small = match rot % 360 {
@@ -1780,45 +1785,49 @@ pub fn CamScanner(
             .resize(analysis_edge, analysis_edge, FilterType::Triangle)
             .to_rgba8();
         let angle = if auto_orient {
-            let opts = pdf_studio_orient::OrientationEngineOptions {
-                return_rotated_buffer: false,
-                ..Default::default()
-            };
-            let res = pdf_studio_orient::analyze_rgba_orientation(
+            let (smart_deg, _, used_neural) = detect_rgba_orientation_smart(
                 analysis.as_raw(),
                 analysis.width(),
                 analysis.height(),
-                &opts,
-            );
-            match res.text_axis {
-                "horizontal" => {
-                    // Content clearly has horizontal text lines: trust content (0° or 180°)
-                    // and ignore potentially incorrect EXIF tags.
-                    res.detected_rotation.as_u16()
-                }
-                "vertical" => {
-                    let deg = res.detected_rotation.as_u16();
-                    if deg == 90 || deg == 270 {
-                        deg
-                    } else if exif_cw == 90 || exif_cw == 270 {
-                        // Content confirmed sideways text; use EXIF as 90° vs 270° tie-breaker.
-                        exif_cw
-                    } else {
-                        deg
+            )
+            .await;
+            if used_neural {
+                smart_deg
+            } else {
+                let opts = pdf_studio_orient::OrientationEngineOptions {
+                    return_rotated_buffer: false,
+                    ..Default::default()
+                };
+                let res = pdf_studio_orient::analyze_rgba_orientation(
+                    analysis.as_raw(),
+                    analysis.width(),
+                    analysis.height(),
+                    &opts,
+                );
+                match res.text_axis {
+                    "horizontal" => res.detected_rotation.as_u16(),
+                    "vertical" => {
+                        let deg = res.detected_rotation.as_u16();
+                        if deg == 90 || deg == 270 {
+                            deg
+                        } else if exif_cw == 90 || exif_cw == 270 {
+                            exif_cw
+                        } else {
+                            deg
+                        }
                     }
-                }
-                _ => {
-                    // No clear text lines (blank page / photo / graphic): fall back to EXIF tag.
-                    if matches!(exif_tag, 2 | 4 | 5 | 7) {
-                        img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
-                        (w, h) = (img.width(), img.height());
-                        analysis = img
-                            .resize(analysis_edge, analysis_edge, FilterType::Triangle)
-                            .to_rgba8();
-                        applied_exif_mirror = true;
-                        0
-                    } else {
-                        exif_cw
+                    _ => {
+                        if matches!(exif_tag, 2 | 4 | 5 | 7) {
+                            img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
+                            (w, h) = (img.width(), img.height());
+                            analysis = img
+                                .resize(analysis_edge, analysis_edge, FilterType::Triangle)
+                                .to_rgba8();
+                            applied_exif_mirror = true;
+                            0
+                        } else {
+                            exif_cw
+                        }
                     }
                 }
             }
@@ -1948,13 +1957,18 @@ pub fn CamScanner(
                 return;
             }
             let next_num = pages.with_untracked(|list| list.len()) + 1;
-            let item = ctx
+            let raw_frame = ctx
                 .get_image_data(0.0, 0.0, f64::from(cw), f64::from(ch))
                 .ok()
-                .and_then(|pixels| RgbaImage::from_raw(cw, ch, pixels.data().0))
-                .and_then(|frame| {
-                    scan_camera_frame(frame, format!("Scan {next_num}"), auto_orient, auto_crop).ok()
-                });
+                .and_then(|pixels| RgbaImage::from_raw(cw, ch, pixels.data().0));
+            let item = match raw_frame {
+                Some(frame) => {
+                    scan_camera_frame(frame, format!("Scan {next_num}"), auto_orient, auto_crop)
+                        .await
+                        .ok()
+                }
+                None => None,
+            };
             capture_pending.set(false);
             if let Some(item) = item {
                 let needs_crop = auto_crop && item.quad.is_none();
@@ -2099,7 +2113,9 @@ pub fn CamScanner(
                                                 auto_orient,
                                                 false,
                                                 true,
-                                            ) {
+                                            )
+                                            .await
+                                            {
                                                 pending_batch.push(item);
                                                 added_count += 1;
                                                 if added_count == 1 || pending_batch.len() >= 8 {
@@ -2130,7 +2146,9 @@ pub fn CamScanner(
                                     auto_orient,
                                     auto_crop,
                                     false,
-                                ) {
+                                )
+                                .await
+                                {
                                     pending_batch.push(item);
                                     added_count += 1;
                                     if added_count == 1 || pending_batch.len() >= 8 {
@@ -2176,7 +2194,9 @@ pub fn CamScanner(
                                     auto_orient,
                                     false,
                                     true,
-                                ) {
+                                )
+                                .await
+                                {
                                     pending_batch.push(item);
                                     added_count += 1;
                                     if added_count == 1 || pending_batch.len() >= 8 {
@@ -2202,7 +2222,7 @@ pub fn CamScanner(
                         .map(|(s, _)| s.to_string())
                         .unwrap_or(fname);
                     if let Some(item) =
-                        ingest_raw_page_bytes(bytes, base_name, auto_orient, auto_crop, false)
+                        ingest_raw_page_bytes(bytes, base_name, auto_orient, auto_crop, false).await
                     {
                         pending_batch.push(item);
                         added_count += 1;
@@ -2585,28 +2605,34 @@ pub fn CamScanner(
         let Some(cur) = active_page.get_untracked() else {
             return;
         };
-        busy.set(Some("Detecting orientation…".to_string()));
-        if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, cur.rotation, 1000) {
-            let (angle, reason) = detect_rgba_orientation_angle(&rgba, w, h);
-            match angle {
-                90 => {
-                    rotate_active(1);
-                    toast.success(format!("Rotated 90° upright · {reason}"));
-                }
-                180 => {
-                    rotate_active(2);
-                    toast.success(format!("Rotated 180° upright · {reason}"));
-                }
-                270 => {
-                    rotate_active(-1);
-                    toast.success(format!("Rotated 270° upright · {reason}"));
-                }
-                _ => {
-                    toast.success("Document is already in upright orientation.");
+        if busy.get_untracked().is_some() {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            busy.set(Some("Detecting orientation…".to_string()));
+            yield_browser_paint().await;
+            if let Ok((rgba, w, h)) = decode_rotated_rgba(&cur.jpeg_bytes, cur.rotation, 1000) {
+                let (angle, reason, _) = detect_rgba_orientation_smart(&rgba, w, h).await;
+                match angle {
+                    90 => {
+                        rotate_active(1);
+                        toast.success(format!("Rotated 90° upright · {reason}"));
+                    }
+                    180 => {
+                        rotate_active(2);
+                        toast.success(format!("Rotated 180° upright · {reason}"));
+                    }
+                    270 => {
+                        rotate_active(-1);
+                        toast.success(format!("Rotated 270° upright · {reason}"));
+                    }
+                    _ => {
+                        toast.success("Document is already in upright orientation.");
+                    }
                 }
             }
-        }
-        busy.set(None);
+            busy.set(None);
+        });
     };
 
     let auto_crop_active = move |_| {
@@ -2634,52 +2660,57 @@ pub fn CamScanner(
 
     let auto_orient_all = move |_| {
         let snapshot = pages.get_untracked();
-        if snapshot.is_empty() {
+        if snapshot.is_empty() || busy.get_untracked().is_some() {
             return;
         }
-        busy.set(Some(format!("Analyzing {} pages…", snapshot.len())));
-        let mut rotated_count = 0usize;
-        for p in &snapshot {
-            if let Ok((rgba, w, h)) = decode_rotated_rgba(&p.jpeg_bytes, p.rotation, 1000) {
-                let (angle, _) = detect_rgba_orientation_angle(&rgba, w, h);
-                let steps = match angle {
-                    90 => 1,
-                    180 => 2,
-                    270 => -1,
-                    _ => 0,
-                };
-                if steps != 0 {
-                    rotated_count += 1;
-                    let next_rot = (p.rotation + angle) % 360;
-                    let next_quad = p.quad.map(|q| rotate_quad(&q, steps));
-                    let next_auto = p.auto_detected_quad.map(|q| rotate_quad(&q, steps));
-                    let next_eraser = rotate_erase_strokes(&p.eraser, steps);
-                    let pid = p.id.clone();
-                    erase_redo_stacks.update(|map| {
-                        if let Some(stack) = map.get_mut(&pid) {
-                            *stack = rotate_erase_strokes(stack, steps);
-                        }
-                    });
-                    pages.update(|list| {
-                        if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
-                            item.rotation = next_rot;
-                            item.quad = next_quad;
-                            item.auto_detected_quad = next_auto;
-                            item.eraser = next_eraser;
-                        }
-                    });
+        wasm_bindgen_futures::spawn_local(async move {
+            let total = snapshot.len();
+            busy.set(Some(format!("Analyzing {total} pages…")));
+            yield_browser_paint().await;
+            let mut rotated_count = 0usize;
+            for (idx, p) in snapshot.iter().enumerate() {
+                busy.set(Some(format!("Orienting page {} of {total}…", idx + 1)));
+                if let Ok((rgba, w, h)) = decode_rotated_rgba(&p.jpeg_bytes, p.rotation, 1000) {
+                    let (angle, _, _) = detect_rgba_orientation_smart(&rgba, w, h).await;
+                    let steps = match angle {
+                        90 => 1,
+                        180 => 2,
+                        270 => -1,
+                        _ => 0,
+                    };
+                    if steps != 0 {
+                        rotated_count += 1;
+                        let next_rot = (p.rotation + angle) % 360;
+                        let next_quad = p.quad.map(|q| rotate_quad(&q, steps));
+                        let next_auto = p.auto_detected_quad.map(|q| rotate_quad(&q, steps));
+                        let next_eraser = rotate_erase_strokes(&p.eraser, steps);
+                        let pid = p.id.clone();
+                        erase_redo_stacks.update(|map| {
+                            if let Some(stack) = map.get_mut(&pid) {
+                                *stack = rotate_erase_strokes(stack, steps);
+                            }
+                        });
+                        pages.update(|list| {
+                            if let Some(item) = list.iter_mut().find(|x| x.id == pid) {
+                                item.rotation = next_rot;
+                                item.quad = next_quad;
+                                item.auto_detected_quad = next_auto;
+                                item.eraser = next_eraser;
+                            }
+                        });
+                    }
                 }
             }
-        }
-        busy.set(None);
-        if rotated_count > 0 {
-            toast.success(format!(
-                "Auto-oriented {rotated_count} page{}.",
-                if rotated_count == 1 { "" } else { "s" }
-            ));
-        } else {
-            toast.success("All pages are already in upright orientation.");
-        }
+            busy.set(None);
+            if rotated_count > 0 {
+                toast.success(format!(
+                    "Auto-oriented {rotated_count} page{}.",
+                    if rotated_count == 1 { "" } else { "s" }
+                ));
+            } else {
+                toast.success("All pages are already in upright orientation.");
+            }
+        });
     };
 
     // 1:1 port of `autoCropAllPages` (`CamScanner.tsx` lines 2212–2268): protects `crop_revision > 0` manual crops!
