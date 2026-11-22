@@ -60,5 +60,8 @@ codegen-units = 16
 strip = true
 incremental = false
 
+[profile.release.package."*"]
+opt-level = 1
+
 [profile.release.package.pdf-studio-xtask]
 opt-level = 0
