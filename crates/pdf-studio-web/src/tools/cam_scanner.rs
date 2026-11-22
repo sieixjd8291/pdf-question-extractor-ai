@@ -1902,7 +1902,7 @@ pub fn CamScanner(
             adj: ScanAdjustments::default(),
             eraser: Vec::new(),
         })
-    };
+    }
 
     let capture_camera_frame = move |_| {
         if capture_pending.get_untracked() {
