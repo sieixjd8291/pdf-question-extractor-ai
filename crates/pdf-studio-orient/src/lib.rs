@@ -1297,8 +1297,8 @@ fn compute_word_smear_axis_margin(
         sub[y * rw..(y + 1) * rw].copy_from_slice(&clean_mask[src..src + rw]);
     }
 
-    let gap_r = (((rw.min(rh) as f64) * 0.0075).round() as usize).clamp(3, 6);
-    let max_line_thick = (((rw.min(rh) as f64) * 0.075).round() as usize).clamp(14, 48);
+    let gap_r = (((rw.min(rh) as f64) * 0.0055).round() as usize).clamp(2, 4);
+    let max_line_thick = (((rw.min(rh) as f64) * 0.055).round() as usize).clamp(10, 32);
 
     let score_smeared = |smeared: &[u8], horizontal: bool| -> f64 {
         let total = rw * rh;
@@ -1458,7 +1458,7 @@ fn compute_strip_rhythm_axis_margin(
     }
 }
 
-fn read_exif_orientation(bytes: &[u8]) -> u32 {
+pub fn read_exif_orientation(bytes: &[u8]) -> u32 {
     let mut cursor = Cursor::new(bytes);
     let Ok(exif) = exif::Reader::new().read_from_container(&mut cursor) else {
         return 1;
@@ -1469,7 +1469,7 @@ fn read_exif_orientation(bytes: &[u8]) -> u32 {
         .unwrap_or(1)
 }
 
-fn apply_exif_orientation(img: DynamicImage, exif_tag: u32) -> DynamicImage {
+pub fn apply_exif_orientation(img: DynamicImage, exif_tag: u32) -> DynamicImage {
     match exif_tag {
         2 => img.fliph(),
         3 => img.rotate180(),
@@ -1684,11 +1684,12 @@ fn analyze_dynamic_image_orientation(
         source: "ascender-asymmetry",
     });
 
-    let axis_is_vertical = axis_margin > 0.14
-        && word_margin > -0.02
-        && (word_margin > 0.10 || strip_margin > 0.20);
+    let axis_is_vertical = axis_margin > 0.12
+        && word_margin > 0.0
+        && strip_margin > -0.05
+        && (word_margin > 0.08 || strip_margin > 0.16 || global_axis > 0.14);
     let axis_is_horizontal =
-        !axis_is_vertical && (axis_margin < -0.08 || word_margin < -0.06 || strip_margin < -0.10);
+        !axis_is_vertical && (axis_margin < -0.06 || word_margin < -0.05 || strip_margin < -0.08);
 
     let mut detected_rotation;
     let text_axis: &'static str;
@@ -1700,21 +1701,36 @@ fn analyze_dynamic_image_orientation(
         text_axis = "vertical";
         ascender_polarity_score = cand90.polarity.max(cand270.polarity);
         let diff = directional_score(&cand90) - directional_score(&cand270);
-        if diff.abs() >= 0.06 {
+        let ltr_diff = cand90.ltr_margin - cand270.ltr_margin;
+        if diff.abs() >= 0.04 {
             detected_rotation = if diff > 0.0 {
                 RightAngleRotation::Deg90
             } else {
                 RightAngleRotation::Deg270
             };
-            let sign_margin = (diff.abs() / 0.36).min(1.0);
-            confidence = (0.42 * axis_strength + 0.58 * sign_margin).min(0.97);
+            let sign_margin = (diff.abs() / 0.32).min(1.0);
+            confidence = (0.45 * axis_strength + 0.55 * sign_margin).min(0.97);
             reason = format!(
                 "Sideways text lines confirmed (word={:.2}, strip={:.2}); glyph baseline & LTR cues => {}° CW rotation.",
                 word_margin,
                 strip_margin,
                 detected_rotation.as_u16()
             );
-        } else if axis_margin > 0.24 {
+        } else if ltr_diff.abs() >= 0.04 {
+            detected_rotation = if ltr_diff > 0.0 {
+                RightAngleRotation::Deg90
+            } else {
+                RightAngleRotation::Deg270
+            };
+            let sign_margin = (ltr_diff.abs() / 0.30).min(1.0);
+            confidence = (0.45 * axis_strength + 0.40 * sign_margin).min(0.88);
+            reason = format!(
+                "Sideways text lines confirmed (word={:.2}, strip={:.2}); LTR margin alignment => {}° CW rotation.",
+                word_margin,
+                strip_margin,
+                detected_rotation.as_u16()
+            );
+        } else if axis_margin > 0.14 {
             let mapped90 = map_rect_90(
                 Rect {
                     x: roi.x,
@@ -1732,7 +1748,7 @@ fn analyze_dynamic_image_orientation(
             if options.directional_prior == DirectionalPrior::Mirror {
                 top_left_bias = -top_left_bias;
             }
-            if top_left_bias.abs() >= 0.05 {
+            if top_left_bias.abs() >= 0.03 {
                 detected_rotation = if top_left_bias >= 0.0 {
                     RightAngleRotation::Deg90
                 } else {
@@ -1747,6 +1763,30 @@ fn analyze_dynamic_image_orientation(
                 reason = format!(
                     "Sideways text lines confirmed (word={:.2}); layout top-origin prior => {}° CW rotation.",
                     word_margin,
+                    detected_rotation.as_u16()
+                );
+            } else if axis_margin > 0.20 && cv_w > cv_h {
+                detected_rotation = if diff.abs() >= 0.005 {
+                    if diff > 0.0 {
+                        RightAngleRotation::Deg90
+                    } else {
+                        RightAngleRotation::Deg270
+                    }
+                } else if options.directional_prior == DirectionalPrior::Mirror {
+                    RightAngleRotation::Deg270
+                } else {
+                    RightAngleRotation::Deg90
+                };
+                votes.push(OrientationVote {
+                    angle: detected_rotation,
+                    score: 0.35,
+                    source: "sideways-landscape-prior",
+                });
+                confidence = (0.40 * axis_strength + 0.18).max(options.min_confidence).min(0.70);
+                reason = format!(
+                    "Strong sideways text lines on landscape frame (word={:.2}, strip={:.2}) => {}° CW rotation.",
+                    word_margin,
+                    strip_margin,
                     detected_rotation.as_u16()
                 );
             } else {

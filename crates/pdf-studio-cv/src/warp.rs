@@ -109,8 +109,26 @@ pub fn is_sane_quad(quad: &ScanQuad) -> bool {
     quad_interior_angles_in_range(&p, 25.0, 155.0)
 }
 
-/// Strict geometric sanity check for automatic document edge detection.
+/// Strict geometric sanity check for automatic document edge detection (normalized space).
 pub fn is_sane_auto_quad(quad: &ScanQuad) -> bool {
+    is_sane_auto_quad_impl(quad, 1.0, 1.0, 35.0, 145.0)
+}
+
+/// Strict geometric sanity check for automatic document edge detection in pixel aspect space,
+/// avoiding false rejections on tall portrait (9:16) or wide landscape (16:9) phone photos.
+pub fn is_sane_auto_quad_for_dims(quad: &ScanQuad, w: usize, h: usize) -> bool {
+    let wf = (w.max(1)) as f32;
+    let hf = (h.max(1)) as f32;
+    is_sane_auto_quad_impl(quad, wf, hf, 42.0, 138.0)
+}
+
+fn is_sane_auto_quad_impl(
+    quad: &ScanQuad,
+    sx: f32,
+    sy: f32,
+    min_deg: f32,
+    max_deg: f32,
+) -> bool {
     if !is_sane_quad(quad) {
         return false;
     }
@@ -125,15 +143,25 @@ pub fn is_sane_auto_quad(quad: &ScanQuad) -> bool {
         return false;
     }
     let area = quad_area_norm(&p);
-    if !(0.10..=0.985).contains(&area) {
+    if !(0.09..=0.988).contains(&area) {
         return false;
     }
-    let top = (p[1].x - p[0].x).hypot(p[1].y - p[0].y);
-    let right = (p[2].x - p[1].x).hypot(p[2].y - p[1].y);
-    let bottom = (p[3].x - p[2].x).hypot(p[3].y - p[2].y);
-    let left = (p[0].x - p[3].x).hypot(p[0].y - p[3].y);
-    let min_side = top.min(right).min(bottom).min(left);
-    if min_side < 0.18 {
+    let sp = [
+        Pt2 { x: p[0].x * sx, y: p[0].y * sy },
+        Pt2 { x: p[1].x * sx, y: p[1].y * sy },
+        Pt2 { x: p[2].x * sx, y: p[2].y * sy },
+        Pt2 { x: p[3].x * sx, y: p[3].y * sy },
+    ];
+    let top = (sp[1].x - sp[0].x).hypot(sp[1].y - sp[0].y);
+    let right = (sp[2].x - sp[1].x).hypot(sp[2].y - sp[1].y);
+    let bottom = (sp[3].x - sp[2].x).hypot(sp[3].y - sp[2].y);
+    let left = (sp[0].x - sp[3].x).hypot(sp[0].y - sp[3].y);
+    let min_norm_side = (p[1].x - p[0].x)
+        .hypot(p[1].y - p[0].y)
+        .min((p[2].x - p[1].x).hypot(p[2].y - p[1].y))
+        .min((p[3].x - p[2].x).hypot(p[3].y - p[2].y))
+        .min((p[0].x - p[3].x).hypot(p[0].y - p[3].y));
+    if min_norm_side < 0.16 {
         return false;
     }
     let horiz_ratio = top.max(bottom) / top.min(bottom).max(1e-4);
@@ -142,10 +170,10 @@ pub fn is_sane_auto_quad(quad: &ScanQuad) -> bool {
         return false;
     }
     let aspect = ((top + bottom) * 0.5) / ((left + right) * 0.5).max(1e-4);
-    if !(0.25..=4.0).contains(&aspect) {
+    if !(0.22..=4.5).contains(&aspect) {
         return false;
     }
-    quad_interior_angles_in_range(&p, 45.0, 135.0)
+    quad_interior_angles_in_range(&sp, min_deg, max_deg)
 }
 
 #[inline]
@@ -232,9 +260,11 @@ pub fn warp_quad_rgba(
     quad: &ScanQuad,
     hex: Option<&ScanHexagon>,
 ) -> (Vec<u8>, usize, usize) {
+    let max_x = (src_w.saturating_sub(1)) as f32;
+    let max_y = (src_h.saturating_sub(1)) as f32;
     let px = |p: Pt2| Pt2 {
-        x: p.x.clamp(0.0, 1.0) * (src_w as f32),
-        y: p.y.clamp(0.0, 1.0) * (src_h as f32),
+        x: p.x.clamp(0.0, 1.0) * max_x,
+        y: p.y.clamp(0.0, 1.0) * max_y,
     };
     let p0 = px(quad.tl);
     let p1 = px(quad.tr);
@@ -242,8 +272,26 @@ pub fn warp_quad_rgba(
     let p3 = px(quad.bl);
 
     let dist = |a: Pt2, b: Pt2| (a.x - b.x).hypot(a.y - b.y);
-    let out_w = (dist(p0, p1).max(dist(p3, p2)).round() as usize).max(8);
-    let out_h = (dist(p0, p3).max(dist(p1, p2)).round() as usize).max(8);
+    let w_top = dist(p0, p1);
+    let w_bot = dist(p3, p2);
+    let h_left = dist(p0, p3);
+    let h_right = dist(p1, p2);
+    let max_w = w_top.max(w_bot);
+    let max_h = h_left.max(h_right);
+    let geo_w = (w_top * w_bot).sqrt();
+    let geo_h = (h_left * h_right).sqrt();
+    let (est_w, est_h) = if geo_w > 4.0 && geo_h > 4.0 && max_w > 4.0 && max_h > 4.0 {
+        let aspect = (geo_w / geo_h).clamp(0.2, 5.0);
+        if max_w / max_h >= aspect {
+            (max_w, (max_w / aspect).clamp(max_h * 0.85, max_h * 1.12))
+        } else {
+            ((max_h * aspect).clamp(max_w * 0.85, max_w * 1.12), max_h)
+        }
+    } else {
+        (max_w, max_h)
+    };
+    let out_w = (est_w.round() as usize).max(8);
+    let out_h = (est_h.round() as usize).max(8);
 
     let mut out = vec![255u8; out_w * out_h * 4];
 

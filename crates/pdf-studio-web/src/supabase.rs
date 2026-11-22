@@ -2,7 +2,7 @@
 //! Storage (`workspace-files` gzipped objects), and multi-tab `BroadcastChannel` sync.
 
 use crate::storage::{
-    local_storage, next_uid, now_ms, record_local_activity, storage_get, storage_remove,
+    is_online, local_storage, next_uid, now_ms, record_local_activity, storage_get, storage_remove,
     storage_set,
 };
 use flate2::read::GzDecoder;
@@ -184,6 +184,13 @@ fn app_user_from_payload(u: &SupabaseUserPayload) -> Option<AppUser> {
     })
 }
 
+fn is_supabase_configured(base_url: &str, anon_key: &str) -> bool {
+    !base_url.is_empty()
+        && base_url != "https://placeholder.supabase.co"
+        && !anon_key.is_empty()
+        && anon_key != "public-anon-key-placeholder"
+}
+
 async fn supabase_json_request(
     method: &str,
     path_and_query: &str,
@@ -191,12 +198,29 @@ async fn supabase_json_request(
     extra_headers: &[(&str, &str)],
 ) -> Result<(u16, String), String> {
     let (base_url, anon_key) = resolve_supabase_config();
+    if !is_supabase_configured(&base_url, &anon_key) {
+        return Err("Cloud sync is not configured.".to_string());
+    }
+    if !is_online() {
+        return Err("Offline — skipping cloud request.".to_string());
+    }
     let Some(win) = web_sys::window() else {
         return Err("Browser window unavailable.".to_string());
     };
     let opts = web_sys::RequestInit::new();
     opts.set_method(method);
     opts.set_mode(web_sys::RequestMode::Cors);
+
+    let abort_ctrl = web_sys::AbortController::new().ok();
+    let abort_timer = abort_ctrl.as_ref().and_then(|ctrl| {
+        opts.set_signal(Some(&ctrl.signal()));
+        let ctrl_clone = ctrl.clone();
+        let cb = Closure::once_into_js(move || {
+            ctrl_clone.abort();
+        });
+        win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 8_000)
+            .ok()
+    });
 
     let headers = web_sys::Headers::new().map_err(|_| "Failed to allocate HTTP headers.")?;
     let _ = headers.set("apikey", &anon_key);
@@ -217,9 +241,11 @@ async fn supabase_json_request(
     let full_url = format!("{base_url}{path_and_query}");
     let req = web_sys::Request::new_with_str_and_init(&full_url, &opts)
         .map_err(|_| "Failed to construct request.")?;
-    let resp_val = JsFuture::from(win.fetch_with_request(&req))
-        .await
-        .map_err(|_| describe_auth_error("network fetch failed"))?;
+    let fetch_res = JsFuture::from(win.fetch_with_request(&req)).await;
+    if let Some(tid) = abort_timer {
+        win.clear_timeout_with_handle(tid);
+    }
+    let resp_val = fetch_res.map_err(|_| describe_auth_error("network fetch failed"))?;
     let resp: web_sys::Response = resp_val
         .dyn_into()
         .map_err(|_| "Invalid HTTP response.".to_string())?;
@@ -256,37 +282,45 @@ pub struct AuthContext {
 }
 
 pub fn provide_auth_context() -> AuthContext {
-    let initial_user = storage_get(SESSION_KEY)
-        .and_then(|raw| serde_json::from_str::<AppUser>(&raw).ok());
-    let user = RwSignal::new(initial_user);
-    let loading = RwSignal::new(true);
+    adopt_url_hash_tokens_if_present();
+    let has_token = get_access_token().is_some();
+    let initial_user = if has_token {
+        storage_get(SESSION_KEY).and_then(|raw| serde_json::from_str::<AppUser>(&raw).ok())
+    } else {
+        persist_user_session(None);
+        None
+    };
+    let user = RwSignal::new(initial_user.clone());
+    // Never block UI when signed out or when a cached session is already available;
+    // live token verification runs asynchronously in the background.
+    let loading = RwSignal::new(has_token && initial_user.is_none());
     let ctx = AuthContext { user, loading };
     provide_context(ctx);
 
-    // Check URL hash for OAuth / email magic-link redirect (#access_token=...) and verify live session
-    wasm_bindgen_futures::spawn_local(async move {
-        adopt_url_hash_tokens_if_present();
-        if get_access_token().is_some() {
-            match fetch_current_supabase_user().await {
-                Ok(Some(app_user)) => {
-                    persist_user_session(Some(&app_user));
-                    user.set(Some(app_user));
+    if has_token {
+        let (base_url, anon_key) = resolve_supabase_config();
+        if is_supabase_configured(&base_url, &anon_key) && is_online() {
+            wasm_bindgen_futures::spawn_local(async move {
+                match fetch_current_supabase_user().await {
+                    Ok(Some(app_user)) => {
+                        persist_user_session(Some(&app_user));
+                        user.set(Some(app_user));
+                    }
+                    Ok(None) => {
+                        persist_user_session(None);
+                        storage_remove(TOKEN_KEY);
+                        user.set(None);
+                    }
+                    Err(_) => {
+                        // Offline or transient timeout: keep optimistic cached user if present
+                    }
                 }
-                Ok(None) => {
-                    persist_user_session(None);
-                    storage_remove(TOKEN_KEY);
-                    user.set(None);
-                }
-                Err(_) => {
-                    // Offline: keep optimistic cached user if present
-                }
-            }
+                loading.set(false);
+            });
         } else {
-            persist_user_session(None);
-            user.set(None);
+            loading.set(false);
         }
-        loading.set(false);
-    });
+    }
 
     ctx
 }
@@ -1176,24 +1210,45 @@ where
 }
 
 pub fn record_and_sync_activity(entry: ActivityEntry, current_uid: Option<String>) {
-    record_local_activity(entry.clone());
-    let Some(uid) = current_uid else {
-        return;
+    let schedule = move || {
+        record_local_activity(entry.clone());
+        let Some(uid) = current_uid else {
+            return;
+        };
+        if !is_online() || get_access_token().is_none() {
+            return;
+        }
+        let (base_url, anon_key) = resolve_supabase_config();
+        if !is_supabase_configured(&base_url, &anon_key) {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            let row = serde_json::json!([{
+                "id": entry.id,
+                "owner_id": uid,
+                "created_ms": entry.timestamp,
+                "payload": entry,
+            }])
+            .to_string();
+            let _ = supabase_json_request(
+                "POST",
+                "/rest/v1/activity_events?on_conflict=id",
+                Some(row),
+                &[("Prefer", "resolution=merge-duplicates,return=minimal")],
+            )
+            .await;
+        });
     };
-    wasm_bindgen_futures::spawn_local(async move {
-        let row = serde_json::json!([{
-            "id": entry.id,
-            "owner_id": uid,
-            "created_ms": entry.timestamp,
-            "payload": entry,
-        }])
-        .to_string();
-        let _ = supabase_json_request(
-            "POST",
-            "/rest/v1/activity_events?on_conflict=id",
-            Some(row),
-            &[("Prefer", "resolution=merge-duplicates,return=minimal")],
-        )
-        .await;
-    });
+
+    if let Some(win) = web_sys::window() {
+        let cb = Closure::once_into_js(schedule);
+        if win
+            .set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 0)
+            .is_err()
+        {
+            // Fallback if timer scheduling fails
+        }
+    } else {
+        schedule();
+    }
 }

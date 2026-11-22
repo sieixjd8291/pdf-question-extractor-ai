@@ -1,5 +1,5 @@
 use image::codecs::jpeg::JpegEncoder;
-use image::{ColorType, RgbaImage};
+use image::ColorType;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
@@ -32,18 +32,28 @@ impl PdfImagePage {
         height_pt: f32,
         jpeg_quality: u8,
     ) -> Result<Self, String> {
-        let img = RgbaImage::from_raw(pixel_width, pixel_height, rgba.to_vec())
+        let expected_len = (pixel_width as usize)
+            .checked_mul(pixel_height as usize)
+            .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
-        // Convert RGBA -> RGB8 on white paper background so DCTDecode is 100% universal
-        let mut rgb = Vec::with_capacity((pixel_width * pixel_height * 3) as usize);
-        for px in img.pixels() {
-            let a = (px[3] as u16) as f32 / 255.0;
-            let r = ((px[0] as f32) * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-            let g = ((px[1] as f32) * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-            let b = ((px[2] as f32) * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
+        if rgba.len() != expected_len {
+            return Err("Invalid RGBA buffer dimensions".to_string());
+        }
+        // Convert RGBA -> RGB8 on white paper background so DCTDecode is 100% universal.
+        // Fast-path opaque pixels (the common scan case) to avoid float blending per pixel.
+        let mut rgb = Vec::with_capacity((pixel_width as usize) * (pixel_height as usize) * 3);
+        for px in rgba.chunks_exact(4) {
+            if px[3] == 255 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            } else {
+                let a = (px[3] as u16) as f32 / 255.0;
+                let inv = 255.0 * (1.0 - a);
+                rgb.push(((px[0] as f32) * a + inv).round().clamp(0.0, 255.0) as u8);
+                rgb.push(((px[1] as f32) * a + inv).round().clamp(0.0, 255.0) as u8);
+                rgb.push(((px[2] as f32) * a + inv).round().clamp(0.0, 255.0) as u8);
+            }
         }
 
         let mut jpeg_bytes = Vec::new();
