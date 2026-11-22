@@ -900,19 +900,28 @@ pub fn compute_roi_ascender_polarity(
         }
         let max_band_h = (((rh.min(rw) as f64) * 0.085).round() as usize).clamp(12, 42);
         let gap_threshold = (1.5f32).max((strip_w as f32) * 0.025);
+        let solid_rule_limit = ((strip_w as f32) * 0.72).max(14.0);
         let mut tops = Vec::with_capacity(strip_w);
         let mut bots = Vec::with_capacity(strip_w);
 
         for s in 0..strip_count {
             let sx = rx + s * strip_w;
             let mut proj = vec![0.0f32; rh];
+            let mut is_rule_row = vec![false; rh];
             for y in 0..rh {
                 let row_offset = (ry + y) * width + sx;
                 let sum: u32 = mask[row_offset..row_offset + strip_w]
                     .iter()
                     .map(|&v| v as u32)
                     .sum();
-                proj[y] = sum as f32;
+                let sf = sum as f32;
+                if sf >= solid_rule_limit {
+                    // Exclude solid underlines and diagram box edges that invert ascender cues.
+                    is_rule_row[y] = true;
+                    proj[y] = 0.0;
+                } else {
+                    proj[y] = sf;
+                }
             }
             let (u, l, b) = measure_band_asymmetry(&proj, strip_w, max_band_h);
             upper_total += u;
@@ -921,6 +930,31 @@ pub fn compute_roi_ascender_polarity(
 
             let line_bands = extract_single_line_bands(&proj, gap_threshold, max_band_h);
             for (start, end) in line_bands {
+                // Require multiple horizontal stroke crossings so diagram lines/boxes are skipped.
+                let mut max_transitions = 0usize;
+                let mid = (start + end) / 2;
+                for &ty in &[start + (end - start) / 3, mid, start + ((end - start) * 2) / 3] {
+                    if ty >= end || is_rule_row[ty] {
+                        continue;
+                    }
+                    let row_offset = (ry + ty) * width + sx;
+                    let mut tr = 0usize;
+                    let mut prev = 0u8;
+                    for dx in 0..strip_w {
+                        let cur = mask[row_offset + dx];
+                        if cur == 1 && prev == 0 {
+                            tr += 1;
+                        }
+                        prev = cur;
+                    }
+                    if tr > max_transitions {
+                        max_transitions = tr;
+                    }
+                }
+                if max_transitions < 3 {
+                    continue;
+                }
+
                 tops.clear();
                 bots.clear();
                 for dx in 0..strip_w {
@@ -928,7 +962,7 @@ pub fn compute_roi_ascender_polarity(
                     let mut first_y: Option<usize> = None;
                     let mut last_y = 0usize;
                     for y in start..end {
-                        if mask[(ry + y) * width + col_x] == 1 {
+                        if !is_rule_row[y] && mask[(ry + y) * width + col_x] == 1 {
                             if first_y.is_none() {
                                 first_y = Some(y);
                             }
@@ -1062,42 +1096,25 @@ fn find_dominant_text_column(
     }
 }
 
-pub fn compute_roi_ltr_margin_score(
+fn compute_column_ltr_margin(
     mask: &[u8],
     width: usize,
-    height: usize,
-    roi: &BoundingBoxRoi,
-) -> f64 {
-    let roi_x = roi.x.min(width.saturating_sub(1));
-    let ry = roi.y.min(height.saturating_sub(1));
-    let roi_w = roi.width.clamp(1, width - roi_x);
-    let rh = roi.height.clamp(1, height - ry);
-    if roi_w < 60 || rh < 60 {
-        return 0.0;
-    }
-
-    let (rx, rw) = find_dominant_text_column(mask, width, roi_x, ry, roi_w, rh);
-    if rw < 60 {
-        return 0.0;
+    rx: usize,
+    ry: usize,
+    rw: usize,
+    rh: usize,
+) -> (f64, usize) {
+    if rw < 50 || rh < 50 {
+        return (0.0, 0);
     }
 
     let mut row_proj = vec![0.0f32; rh];
-    let mut first_x = vec![-1i32; rh];
-    let mut last_x = vec![-1i32; rh];
-
     for y in 0..rh {
         let row_offset = (ry + y) * width + rx;
-        let row_slice = &mask[row_offset..row_offset + rw];
-        let mut sum = 0u32;
-        for (x, &px) in row_slice.iter().enumerate() {
-            if px == 1 {
-                sum += 1;
-                if first_x[y] == -1 {
-                    first_x[y] = x as i32;
-                }
-                last_x[y] = x as i32;
-            }
-        }
+        let sum: u32 = mask[row_offset..row_offset + rw]
+            .iter()
+            .map(|&v| v as u32)
+            .sum();
         row_proj[y] = sum as f32;
     }
     smooth_profile(&mut row_proj);
@@ -1107,33 +1124,58 @@ pub fn compute_roi_ltr_margin_score(
     let line_bands = extract_single_line_bands(&row_proj, gap_threshold, max_band_h);
     let mut starts = Vec::new();
     let mut ends = Vec::new();
+    let mut col_ink = vec![0u16; rw];
 
     for (start, end) in line_bands {
-        let mut s_sum = 0.0f64;
-        let mut e_sum = 0.0f64;
-        let mut n = 0usize;
+        col_ink.fill(0);
         for y in start..end {
-            if first_x[y] >= 0 {
-                s_sum += first_x[y] as f64;
-                e_sum += last_x[y] as f64;
-                n += 1;
+            let row_offset = (ry + y) * width + rx;
+            for x in 0..rw {
+                col_ink[x] += mask[row_offset + x] as u16;
             }
         }
-        if n < 2 {
+        // Count horizontal ink runs to skip solid diagram boxes/lines while keeping real text lines.
+        let mut transitions = 0usize;
+        let mut in_run = false;
+        for &c in &col_ink {
+            if c > 0 {
+                if !in_run {
+                    transitions += 1;
+                    in_run = true;
+                }
+            } else {
+                in_run = false;
+            }
+        }
+        if transitions < 3 {
             continue;
         }
-        let s_mean = s_sum / (n as f64);
-        let e_mean = e_sum / (n as f64);
-        if e_mean - s_mean < (rw as f64) * 0.14 {
+
+        // Ignore isolated 1px edge specks when locating the text line's left/right extent.
+        let mut s_x: Option<usize> = None;
+        let mut e_x: Option<usize> = None;
+        for x in 0..rw {
+            let local = col_ink[x] + if x + 1 < rw { col_ink[x + 1] } else { 0 };
+            if local >= 2 {
+                if s_x.is_none() {
+                    s_x = Some(x);
+                }
+                e_x = Some(x);
+            }
+        }
+        let (Some(sx), Some(ex)) = (s_x, e_x) else {
+            continue;
+        };
+        if ((ex - sx) as f64) < (rw as f64) * 0.14 {
             continue;
         }
-        starts.push(s_mean);
-        ends.push(e_mean);
+        starts.push(sx as f64);
+        ends.push(ex as f64);
     }
 
     let count = starts.len();
     if count < 3 {
-        return 0.0;
+        return (0.0, count);
     }
 
     let norm_span = ((rw as f64) * 0.12).max(6.0);
@@ -1152,7 +1194,7 @@ pub fn compute_roi_ltr_margin_score(
     let q_idx = count / 5;
     let left_anchor = s_sorted[q_idx];
     let right_anchor = e_sorted[count - 1 - q_idx];
-    let tol = ((rw as f64) * 0.032).max(3.0);
+    let tol = ((rw as f64) * 0.036).max(3.5);
     let left_flush = starts
         .iter()
         .filter(|&&s| (s - left_anchor).abs() <= tol)
@@ -1167,7 +1209,56 @@ pub fn compute_roi_ltr_margin_score(
         0.0
     };
 
-    0.55 * pair_score + 0.45 * flush_score
+    (0.55 * pair_score + 0.45 * flush_score, count)
+}
+
+pub fn compute_roi_ltr_margin_score(
+    mask: &[u8],
+    width: usize,
+    height: usize,
+    roi: &BoundingBoxRoi,
+) -> f64 {
+    let roi_x = roi.x.min(width.saturating_sub(1));
+    let ry = roi.y.min(height.saturating_sub(1));
+    let roi_w = roi.width.clamp(1, width - roi_x);
+    let rh = roi.height.clamp(1, height - ry);
+    if roi_w < 60 || rh < 60 {
+        return 0.0;
+    }
+
+    let (rx, rw) = find_dominant_text_column(mask, width, roi_x, ry, roi_w, rh);
+    // On wide 2-page notebook spreads where spine shadow prevents automatic gutter splitting,
+    // evaluate each page half independently (excluding a narrow spine band) and weight by line count.
+    if (roi_w as f64) > (rh as f64) * 1.15 && (rw as f64) > (roi_w as f64) * 0.72 {
+        let mid_lo = (roi_w * 40) / 100;
+        let mid_hi = ((roi_w * 60) / 100).max(mid_lo + 1).min(roi_w);
+        let mut best_x = roi_w / 2;
+        let mut min_col_ink = usize::MAX;
+        for x in mid_lo..mid_hi {
+            let mut sum = 0usize;
+            for y in 0..rh {
+                sum += mask[(ry + y) * width + roi_x + x] as usize;
+            }
+            if sum < min_col_ink {
+                min_col_ink = sum;
+                best_x = x;
+            }
+        }
+        let spine_pad = ((roi_w as f64) * 0.025).round() as usize;
+        let left_w = best_x.saturating_sub(spine_pad);
+        let right_off = (best_x + spine_pad).min(roi_w);
+        let right_w = roi_w.saturating_sub(right_off);
+        let (l_score, l_cnt) = compute_column_ltr_margin(mask, width, roi_x, ry, left_w, rh);
+        let (r_score, r_cnt) =
+            compute_column_ltr_margin(mask, width, roi_x + right_off, ry, right_w, rh);
+        let l_wt = if l_cnt >= 3 { l_cnt as f64 } else { 0.0 };
+        let r_wt = if r_cnt >= 3 { r_cnt as f64 } else { 0.0 };
+        if l_wt + r_wt > 0.0 {
+            return (l_score * l_wt + r_score * r_wt) / (l_wt + r_wt);
+        }
+    }
+
+    compute_column_ltr_margin(mask, width, rx, ry, rw, rh).0
 }
 
 pub fn rotate_mask_90(
@@ -1688,8 +1779,13 @@ fn analyze_dynamic_image_orientation(
         && word_margin > 0.0
         && strip_margin > -0.05
         && (word_margin > 0.08 || strip_margin > 0.16 || global_axis > 0.14);
-    let axis_is_horizontal =
-        !axis_is_vertical && (axis_margin < -0.06 || word_margin < -0.05 || strip_margin < -0.08);
+    let axis_is_horizontal = !axis_is_vertical
+        && (axis_margin < -0.06
+            || word_margin < -0.05
+            || strip_margin < -0.08
+            || (axis_margin < 0.02
+                && cand0.bands >= 4
+                && (cand0.ltr_margin.abs() >= 0.24 || cand0.polarity.abs() >= 0.14)));
 
     let mut detected_rotation;
     let text_axis: &'static str;
@@ -1805,21 +1901,61 @@ fn analyze_dynamic_image_orientation(
         let dir0 = directional_score(&cand0);
         let dir180 = directional_score(&cand180);
         let dir_delta = dir180 - dir0;
-        let ltr_agrees = cand0.ltr_margin < -0.04;
-        let strong_polarity = cand0.polarity < -0.22 && cand180.polarity > 0.18;
 
-        if cand0.bands >= 3
-            && cand0.polarity < -0.10
-            && cand180.polarity > 0.08
-            && dir_delta > 0.20
-            && (ltr_agrees || strong_polarity)
-        {
+        // Vertical ink balance (top 25% vs bottom 25% of interior frame): corroborates upside-down
+        // partially filled pages where the unused bottom margin sits at the top of the image.
+        let bx0 = (cv_w * 3) / 100;
+        let bx1 = cv_w.saturating_sub(bx0).max(bx0 + 1);
+        let by0 = (cv_h * 3) / 100;
+        let by1 = cv_h.saturating_sub(by0).max(by0 + 1);
+        let band_h = ((by1 - by0) / 4).max(1);
+        let mut top_ink = 0usize;
+        let mut bot_ink = 0usize;
+        for y in by0..(by0 + band_h) {
+            let row = y * cv_w;
+            for x in bx0..bx1 {
+                top_ink += clean_mask[row + x] as usize;
+            }
+        }
+        for y in (by1 - band_h)..by1 {
+            let row = y * cv_w;
+            for x in bx0..bx1 {
+                bot_ink += clean_mask[row + x] as usize;
+            }
+        }
+        let bottom_heavy = if top_ink + bot_ink >= 40 {
+            ((bot_ink as f64) - (top_ink as f64)) / ((bot_ink + top_ink) as f64)
+        } else {
+            0.0
+        };
+
+        let polarity_and_ltr = cand0.polarity < -0.08
+            && cand180.polarity > 0.06
+            && cand0.ltr_margin < -0.05
+            && cand180.ltr_margin > 0.05
+            && dir_delta > 0.18;
+        let strong_polarity = cand0.polarity < -0.20
+            && cand180.polarity > 0.16
+            && dir_delta > 0.20;
+        let strong_ltr_inverted = cand0.ltr_margin < -0.28
+            && cand180.ltr_margin > 0.24
+            && cand0.polarity <= 0.02
+            && cand180.polarity >= -0.02
+            && (cand0.polarity < -0.03 || bottom_heavy > 0.18)
+            && dir_delta > 0.14;
+
+        if cand0.bands >= 3 && (polarity_and_ltr || strong_polarity || strong_ltr_inverted) {
             detected_rotation = RightAngleRotation::Deg180;
-            confidence = (0.35 + 0.60 * (dir_delta / 0.50).min(1.0)).min(0.96);
-            reason = if ltr_agrees {
+            let margin_strength = (dir_delta / 0.45)
+                .max((cand180.ltr_margin - cand0.ltr_margin) / 0.80)
+                .min(1.0);
+            confidence = (0.38 + 0.58 * margin_strength).min(0.96);
+            reason = if polarity_and_ltr {
                 "Horizontal text lines; inverted ascender/baseline polarity and LTR margin => 180° rotation.".to_string()
-            } else {
+            } else if strong_polarity {
                 "Horizontal text lines; strong inverted ascender/baseline polarity => 180° rotation.".to_string()
+            } else {
+                "Horizontal text lines; strong inverted right-aligned/ragged-left margin & layout cues => 180° rotation.".to_string()
             };
         } else {
             detected_rotation = RightAngleRotation::Deg0;
