@@ -2495,11 +2495,12 @@ fn collect_interior_paper_ink_points(f: &EdgeField) -> Vec<(f32, f32)> {
                     best_n_idx = n_idx;
                 }
             }
-            if best_ny - yc < 18.0 {
+            let min_drop = (best_ny * 0.11).clamp(9.0, 18.0);
+            if best_ny - yc < min_drop {
                 continue;
             }
             let n_rgb = [f.sm_r[best_n_idx], f.sm_g[best_n_idx], f.sm_b[best_n_idx]];
-            if chroma_paper_dist(n_rgb, f.norm_y[best_n_idx], f.paper_rgb) < 42.0 {
+            if chroma_paper_dist(n_rgb, f.norm_y[best_n_idx], f.paper_rgb) < 52.0 {
                 pts.push(((x as f32) / wf, (y as f32) / hf));
             }
         }
@@ -2575,13 +2576,13 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
                 }
                 // Universal content-preservation guard: never crop a document down to an almost
                 // blank sunlit/margin sub-region while discarding the majority of its writing/ink.
-                let ink_frac = if ink_pts.len() >= 30 {
+                let ink_frac = if ink_pts.len() >= 25 {
                     let inside = ink_pts
                         .iter()
                         .filter(|&&(u, v)| point_in_quad(&quad, u, v))
                         .count();
                     let frac = (inside as f32) / (ink_pts.len() as f32);
-                    if !paired && area < 0.68 && frac < 0.28 {
+                    if area < 0.72 && frac < 0.35 {
                         continue;
                     }
                     frac
@@ -2621,6 +2622,22 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
         regularize_lopsided_quad(&snapped, &field, require_gutter, used_relaxed)
     });
 
+    let preserves_content = |q: &ScanQuad| -> bool {
+        if !require_gutter || ink_pts.len() < 25 {
+            return true;
+        }
+        let area = polygon_area(&[q.tl, q.tr, q.br, q.bl]);
+        if area >= 0.72 {
+            return true;
+        }
+        let inside = ink_pts
+            .iter()
+            .filter(|&&(u, v)| point_in_quad(q, u, v))
+            .count();
+        let frac = (inside as f32) / (ink_pts.len() as f32);
+        frac >= 0.52
+    };
+
     let (selected, score, gutter) = match (best, best_spread) {
         (single, Some((quad, rank, gutter)))
             if single.map(|(_, _, br)| rank + 0.14 >= br).unwrap_or(true) =>
@@ -2629,8 +2646,11 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
         }
         (Some((quad, score, _)), _) => (quad, score, None),
         _ => {
-            let base = detect_border_margin_fallback(&field).unwrap_or(FULL_IMAGE_QUAD);
-            let trimmed = trim_partial_adjacent_page(&base, &field);
+            let base = detect_border_margin_fallback(&field)
+                .filter(|q| preserves_content(q))
+                .unwrap_or(FULL_IMAGE_QUAD);
+            let trimmed = trim_partial_adjacent_page(&base, &field)
+                .filter(|q| preserves_content(q));
             if let Some(t) = trimmed {
                 return DetectedDocumentSpread {
                     full_quad: t,
@@ -2658,8 +2678,13 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
         .filter(|quad| !require_gutter || !is_effectively_full_frame(quad))
         .unwrap_or(selected);
     let mut full_quad = regularize_lopsided_quad(&snapped, &field, require_gutter, used_relaxed);
+    if !preserves_content(&full_quad) {
+        return fallback_spread;
+    }
     if gutter.is_none() {
-        if let Some(trimmed) = trim_partial_adjacent_page(&full_quad, &field) {
+        if let Some(trimmed) = trim_partial_adjacent_page(&full_quad, &field)
+            .filter(|q| preserves_content(q))
+        {
             full_quad = trimmed;
         }
     }
