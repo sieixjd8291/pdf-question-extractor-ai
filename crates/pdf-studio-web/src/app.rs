@@ -13,9 +13,9 @@ use crate::components::toast::{provide_toast_context, ToastRegion};
 use crate::components::user_profile::UserProfile;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
-    auto_orient_image_bytes, close_pdf_document, crop_question_from_page_bytes,
+    auto_orient_image_bytes_smart, close_pdf_document, crop_question_from_page_bytes,
     detect_questions_hybrid, encode_data_url, extract_pdf_page_text, open_pdf_document,
-    render_pdf_page_jpeg_bytes, run_book_mapping_on_pdf,
+    preload_orient_model, render_pdf_page_jpeg_bytes, run_book_mapping_on_pdf,
 };
 use crate::storage::{detect_in_app_browser, load_local_workspace, load_settings, next_uid, now_ms};
 use crate::supabase::{
@@ -322,7 +322,8 @@ pub fn App() -> impl IntoView {
                             };
                             let text_res =
                                 extract_pdf_page_text(info.handle, p, render_scale).await.ok();
-                            let (upright_jpg, w, h, angle, _) = auto_orient_image_bytes(&jpg);
+                            let (upright_jpg, w, h, angle, _) =
+                                auto_orient_image_bytes_smart(&jpg).await;
                             let items = if angle == 0 {
                                 text_res.map(|t| t.items).unwrap_or_default()
                             } else {
@@ -338,9 +339,11 @@ pub fn App() -> impl IntoView {
                     }
                 }
             } else {
+                preload_orient_model();
                 current_step.set("Auto-correcting image orientation to 0° upright…".to_string());
                 progress_pct.set(18.0);
-                let (upright_jpg, w, h, _, _) = auto_orient_image_bytes(&raw_bytes);
+                let (upright_jpg, w, h, _, _) =
+                    auto_orient_image_bytes_smart(&raw_bytes).await;
                 page_inputs.push((1, upright_jpg, w, h, Vec::new()));
             }
 

@@ -386,6 +386,7 @@ pub fn decode_data_url_bytes(data_url: &str) -> Result<Vec<u8>, String> {
    Pure-Rust Image Orientation, Rotation & Question Cropping
    -------------------------------------------------------------------------- */
 
+#[allow(dead_code)]
 pub fn auto_orient_image_bytes(bytes: &[u8]) -> (Vec<u8>, u32, u32, u16, String) {
     let opts = OrientationEngineOptions::default();
     if let Ok(res) = analyze_and_correct_buffer_orientation(bytes, &opts) {
@@ -487,6 +488,57 @@ pub async fn detect_rgba_orientation_smart(
     }
     let (angle, reason) = detect_rgba_orientation_angle(rgba, width, height);
     (angle, reason, false)
+}
+
+/// Async neural-first image auto-orientation using `PP-LCNet_x1_0_doc_ori` ONNX model
+/// (with automatic fallback to pure-Rust CV). Applies EXIF normalization first, runs
+/// orientation detection on a <=768px RGBA copy, and rotates the full-resolution image
+/// clockwise when correction is needed.
+pub async fn auto_orient_image_bytes_smart(bytes: &[u8]) -> (Vec<u8>, u32, u32, u16, String) {
+    let working_bytes = match normalize_exif_image_bytes(bytes) {
+        Some((out, _, _)) => out,
+        None => bytes.to_vec(),
+    };
+
+    let Ok(img) = image::load_from_memory(&working_bytes) else {
+        return (working_bytes, 800, 1000, 0, "Raw".to_string());
+    };
+
+    let max_dim = img.width().max(img.height());
+    let analysis_img = if max_dim > 768 {
+        img.resize(768, 768, image::imageops::FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+    let rgba = analysis_img.to_rgba8();
+    let (aw, ah) = rgba.dimensions();
+    let (angle, reason, _used_neural) =
+        detect_rgba_orientation_smart(rgba.as_raw(), aw, ah).await;
+
+    let angle = angle % 360;
+    if angle == 0 {
+        let (w, h) = img.dimensions();
+        return (working_bytes, w, h, 0, reason);
+    }
+
+    let rotated = match angle {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        _ => img,
+    };
+    let (rw, rh) = rotated.dimensions();
+    let rgb = rotated.to_rgb8();
+    let mut jpg = Vec::new();
+    if JpegEncoder::new_with_quality(&mut jpg, 96)
+        .write_image(&rgb, rw, rh, image::ExtendedColorType::Rgb8)
+        .is_ok()
+    {
+        return (jpg, rw, rh, angle, reason);
+    }
+
+    let (w, h) = img.dimensions();
+    (working_bytes, w, h, 0, reason)
 }
 
 pub fn detect_rgba_orientation_angle(rgba: &[u8], width: u32, height: u32) -> (u16, String) {
