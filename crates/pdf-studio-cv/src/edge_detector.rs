@@ -2444,6 +2444,69 @@ pub fn detect_scanner_crop_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocu
     detect_document_quad(rgba, w, h, true)
 }
 
+fn point_in_quad(q: &ScanQuad, x: f32, y: f32) -> bool {
+    let pts = [q.tl, q.tr, q.br, q.bl];
+    let mut pos = 0usize;
+    let mut neg = 0usize;
+    for i in 0..4 {
+        let a = pts[i];
+        let b = pts[(i + 1) % 4];
+        let cross = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        if cross > 1e-6 {
+            pos += 1;
+        } else if cross < -1e-6 {
+            neg += 1;
+        }
+    }
+    pos == 0 || neg == 0
+}
+
+fn collect_interior_paper_ink_points(f: &EdgeField) -> Vec<(f32, f32)> {
+    let mut pts = Vec::new();
+    if f.w < 24 || f.h < 24 {
+        return pts;
+    }
+    let wf = f.w as f32;
+    let hf = f.h as f32;
+    let mx = ((wf * 0.04).round() as usize).max(6);
+    let my = ((hf * 0.04).round() as usize).max(6);
+    let step = ((f.w.min(f.h) / 140).max(2)).min(4);
+    let off = 5usize;
+    let y0 = my.max(off);
+    let y1 = f.h.saturating_sub(my.max(off));
+    let x0 = mx.max(off);
+    let x1 = f.w.saturating_sub(mx.max(off));
+
+    for y in (y0..y1).step_by(step) {
+        for x in (x0..x1).step_by(step) {
+            let idx = y * f.w + x;
+            let yc = 0.299 * f.sm_r[idx] + 0.587 * f.sm_g[idx] + 0.114 * f.sm_b[idx];
+            let mut best_ny = 0.0f32;
+            let mut best_n_idx = idx;
+            for n_idx in [
+                y * f.w + (x - off),
+                y * f.w + (x + off),
+                (y - off) * f.w + x,
+                (y + off) * f.w + x,
+            ] {
+                let yn = 0.299 * f.sm_r[n_idx] + 0.587 * f.sm_g[n_idx] + 0.114 * f.sm_b[n_idx];
+                if yn > best_ny {
+                    best_ny = yn;
+                    best_n_idx = n_idx;
+                }
+            }
+            if best_ny - yc < 18.0 {
+                continue;
+            }
+            let n_rgb = [f.sm_r[best_n_idx], f.sm_g[best_n_idx], f.sm_b[best_n_idx]];
+            if chroma_paper_dist(n_rgb, f.norm_y[best_n_idx], f.paper_rgb) < 42.0 {
+                pts.push(((x as f32) / wf, (y as f32) / hf));
+            }
+        }
+    }
+    pts
+}
+
 fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -> DetectedDocumentSpread {
     let fallback_spread = DetectedDocumentSpread {
         full_quad: FULL_IMAGE_QUAD,
@@ -2464,6 +2527,11 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
     };
 
     let field = EdgeField::from_rgba(work_rgba, ww, wh);
+    let ink_pts = if require_gutter {
+        collect_interior_paper_ink_points(&field)
+    } else {
+        Vec::new()
+    };
     let mut rng = Mulberry32::new();
 
     let mut spread_only = Vec::new();
@@ -2505,7 +2573,22 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
                 if area < 0.22 && (q_h < 0.32 || q_w < 0.32 || q_h < q_w * 0.45 || q_w < q_h * 0.35) {
                     continue;
                 }
-                rank += 0.20 * mean + 0.16 * area.min(0.85) - 0.36 * distance;
+                // Universal content-preservation guard: never crop a document down to an almost
+                // blank sunlit/margin sub-region while discarding the majority of its writing/ink.
+                let ink_frac = if ink_pts.len() >= 30 {
+                    let inside = ink_pts
+                        .iter()
+                        .filter(|&&(u, v)| point_in_quad(&quad, u, v))
+                        .count();
+                    let frac = (inside as f32) / (ink_pts.len() as f32);
+                    if !paired && area < 0.68 && frac < 0.28 {
+                        continue;
+                    }
+                    frac
+                } else {
+                    1.0
+                };
+                rank += 0.20 * mean + 0.16 * area.min(0.85) + 0.28 * ink_frac - 0.36 * distance;
                 if !relaxed && score >= 0.56 && best_spread.map(|(_, bs, _)| rank > bs).unwrap_or(true) {
                     if let Some(gutter) = gutter_fraction(&quad, &field) {
                         best_spread = Some((quad, rank, gutter));

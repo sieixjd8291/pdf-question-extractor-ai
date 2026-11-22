@@ -893,16 +893,18 @@ pub fn compute_roi_ascender_polarity(
     let mut bands = 0usize;
 
     if horizontal_axis {
-        let strip_count = (((rw as f64) / 56.0).round() as usize).clamp(1, 12);
+        // Use narrower strips (~36px) so slightly sloped/wavy handwritten lines do not smear
+        // out vertical ascender/descender asymmetry across the strip width.
+        let strip_count = (((rw as f64) / 36.0).round() as usize).clamp(2, 20);
         let strip_w = rw / strip_count;
-        if strip_w < 20 {
+        if strip_w < 16 {
             return (0.0, 0);
         }
         let max_band_h = (((rh.min(rw) as f64) * 0.085).round() as usize).clamp(12, 42);
-        let gap_threshold = (1.5f32).max((strip_w as f32) * 0.025);
-        let solid_rule_limit = ((strip_w as f32) * 0.72).max(14.0);
-        let mut tops = Vec::with_capacity(strip_w);
-        let mut bots = Vec::with_capacity(strip_w);
+        let gap_threshold = (1.2f32).max((strip_w as f32) * 0.025);
+        let solid_rule_limit = ((strip_w as f32) * 0.72).max(12.0);
+        let mut col_samples: Vec<(usize, usize, usize)> = Vec::with_capacity(strip_w);
+        let mut half_buf: Vec<usize> = Vec::with_capacity(strip_w);
 
         for s in 0..strip_count {
             let sx = rx + s * strip_w;
@@ -955,8 +957,7 @@ pub fn compute_roi_ascender_polarity(
                     continue;
                 }
 
-                tops.clear();
-                bots.clear();
+                col_samples.clear();
                 for dx in 0..strip_w {
                     let col_x = sx + dx;
                     let mut first_y: Option<usize> = None;
@@ -970,17 +971,51 @@ pub fn compute_roi_ascender_polarity(
                         }
                     }
                     if let Some(fy) = first_y {
-                        tops.push(fy);
-                        bots.push(last_y);
+                        col_samples.push((dx, fy, last_y));
                     }
                 }
-                if tops.len() >= 8 {
-                    tops.sort_unstable();
-                    bots.sort_unstable();
-                    let med_top = tops[tops.len() / 2];
-                    let med_bot = bots[bots.len() / 2];
-                    let asc = tops.iter().filter(|&&t| med_top >= t + 2).count() as f64;
-                    let desc = bots.iter().filter(|&&b| b >= med_bot + 2).count() as f64;
+                if col_samples.len() >= 8 {
+                    // Detrend linear line slope across the strip using left-half vs right-half
+                    // medians so slanted handwriting still yields accurate ascenders vs descenders.
+                    let half = col_samples.len() / 2;
+                    let lx = col_samples[half / 2].0 as f64;
+                    let rx_pos = col_samples[half + (col_samples.len() - half) / 2].0 as f64;
+                    let dx_span = (rx_pos - lx).max(1.0);
+
+                    half_buf.clear();
+                    half_buf.extend(col_samples[..half].iter().map(|&(_, fy, _)| fy));
+                    half_buf.sort_unstable();
+                    let l_top = half_buf[half_buf.len() / 2] as f64;
+
+                    half_buf.clear();
+                    half_buf.extend(col_samples[half..].iter().map(|&(_, fy, _)| fy));
+                    half_buf.sort_unstable();
+                    let r_top = half_buf[half_buf.len() / 2] as f64;
+
+                    half_buf.clear();
+                    half_buf.extend(col_samples[..half].iter().map(|&(_, _, ly)| ly));
+                    half_buf.sort_unstable();
+                    let l_bot = half_buf[half_buf.len() / 2] as f64;
+
+                    half_buf.clear();
+                    half_buf.extend(col_samples[half..].iter().map(|&(_, _, ly)| ly));
+                    half_buf.sort_unstable();
+                    let r_bot = half_buf[half_buf.len() / 2] as f64;
+
+                    let top_slope = (r_top - l_top) / dx_span;
+                    let bot_slope = (r_bot - l_bot) / dx_span;
+                    let mut asc = 0.0f64;
+                    let mut desc = 0.0f64;
+                    for &(dx, fy, ly) in &col_samples {
+                        let t_exp = l_top + top_slope * ((dx as f64) - lx);
+                        let b_exp = l_bot + bot_slope * ((dx as f64) - lx);
+                        if t_exp - (fy as f64) >= 1.5 {
+                            asc += 1.0;
+                        }
+                        if (ly as f64) - b_exp >= 1.5 {
+                            desc += 1.0;
+                        }
+                    }
                     col_asc_total += asc;
                     col_desc_total += desc;
                 }
@@ -1194,22 +1229,27 @@ fn compute_column_ltr_margin(
     let q_idx = count / 5;
     let left_anchor = s_sorted[q_idx];
     let right_anchor = e_sorted[count - 1 - q_idx];
-    let tol = ((rw as f64) * 0.036).max(3.5);
-    let left_flush = starts
-        .iter()
-        .filter(|&&s| (s - left_anchor).abs() <= tol)
-        .count() as f64;
-    let right_flush = ends
-        .iter()
-        .filter(|&&e| (e - right_anchor).abs() <= tol)
-        .count() as f64;
-    let flush_score = if left_flush + right_flush > 0.0 {
-        (left_flush - right_flush) / (left_flush + right_flush)
+    let tol = ((rw as f64) * 0.042).max(4.0);
+    // Count lines exclusively flush-left vs exclusively flush-right so full-width lines
+    // touching both margins (or mixed diagram+text rows) do not dilute directional alignment.
+    let mut left_only = 0.0f64;
+    let mut right_only = 0.0f64;
+    for k in 0..count {
+        let is_l = (starts[k] - left_anchor).abs() <= tol;
+        let is_r = (ends[k] - right_anchor).abs() <= tol;
+        if is_l && !is_r {
+            left_only += 1.0;
+        } else if is_r && !is_l {
+            right_only += 1.0;
+        }
+    }
+    let flush_score = if left_only + right_only > 0.0 {
+        (left_only - right_only) / (left_only + right_only)
     } else {
         0.0
     };
 
-    (0.55 * pair_score + 0.45 * flush_score, count)
+    (0.45 * pair_score + 0.55 * flush_score, count)
 }
 
 pub fn compute_roi_ltr_margin_score(
@@ -1929,20 +1969,20 @@ fn analyze_dynamic_image_orientation(
             0.0
         };
 
-        let polarity_and_ltr = cand0.polarity < -0.08
-            && cand180.polarity > 0.06
-            && cand0.ltr_margin < -0.05
-            && cand180.ltr_margin > 0.05
+        let polarity_and_ltr = cand0.polarity < -0.06
+            && cand180.polarity > 0.05
+            && cand0.ltr_margin < -0.04
+            && cand180.ltr_margin > 0.04
+            && dir_delta > 0.15;
+        let strong_polarity = cand0.polarity < -0.18
+            && cand180.polarity > 0.14
             && dir_delta > 0.18;
-        let strong_polarity = cand0.polarity < -0.20
-            && cand180.polarity > 0.16
-            && dir_delta > 0.20;
-        let strong_ltr_inverted = cand0.ltr_margin < -0.28
-            && cand180.ltr_margin > 0.24
+        let strong_ltr_inverted = cand0.ltr_margin < -0.24
+            && cand180.ltr_margin > 0.20
             && cand0.polarity <= 0.02
             && cand180.polarity >= -0.02
-            && (cand0.polarity < -0.03 || bottom_heavy > 0.18)
-            && dir_delta > 0.14;
+            && (cand0.polarity < -0.02 || bottom_heavy > 0.16)
+            && dir_delta > 0.12;
 
         if cand0.bands >= 3 && (polarity_and_ltr || strong_polarity || strong_ltr_inverted) {
             detected_rotation = RightAngleRotation::Deg180;
