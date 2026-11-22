@@ -10,8 +10,7 @@ use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
     close_pdf_document, detect_rgba_orientation_angle, download_bytes,
-    encode_data_url, normalize_exif_image_bytes, open_pdf_document,
-    render_pdf_page_jpeg_bytes_capped,
+    encode_data_url, open_pdf_document, render_pdf_page_jpeg_bytes_capped,
 };
 use crate::storage::{next_uid, now_ms};
 use crate::supabase::{record_and_sync_activity, use_auth};
@@ -571,6 +570,16 @@ async fn yield_browser_paint() {
         }
     });
     let _ = JsFuture::from(promise).await;
+}
+
+/// Yields to the browser only when at least ~40ms have elapsed since the previous yield,
+/// avoiding per-page `setTimeout(0)` timer clamping during fast multi-page imports and exports.
+async fn maybe_yield_browser_paint(last_yield_ms: &mut u64) {
+    let now = now_ms();
+    if now.saturating_sub(*last_yield_ms) >= 40 {
+        yield_browser_paint().await;
+        *last_yield_ms = now_ms();
+    }
 }
 
 /// Decodes rotated source RGBA buffer capped to `max_edge` (0 = full resolution).
@@ -1695,7 +1704,7 @@ pub fn CamScanner(
             let img = image::load_from_memory(&raw_bytes).ok()?;
             let (w, h) = (img.width(), img.height());
             let (rotation, thumb_img) = if auto_orient {
-                let small = img.resize(512, 512, FilterType::Triangle);
+                let small = img.resize(384, 384, FilterType::Triangle);
                 drop(img);
                 let small_rgba = small.to_rgba8();
                 let rot = detect_rgba_orientation_angle(
@@ -1745,10 +1754,19 @@ pub fn CamScanner(
             });
         }
 
-        // Photo/image import: apply EXIF once, cap extreme dimensions, and share a single downscaled
-        // buffer for orientation, optional auto-crop, and thumbnail generation.
-        let (norm_bytes, _, _) = normalize_exif_image_bytes(&raw_bytes)?;
-        let mut img = image::load_from_memory(&norm_bytes).ok()?;
+        // Photo/image import: decode ONCE, cap extreme dimensions, and determine orientation
+        // from pixel content first (EXIF metadata can be wrong or stale; use EXIF only as a
+        // fallback when content axis is unclear or as a 90°/270° tie-breaker).
+        let exif_tag = pdf_studio_orient::read_exif_orientation(&raw_bytes);
+        let mut img = image::load_from_memory(&raw_bytes).ok()?;
+        let exif_cw: u16 = match exif_tag {
+            3 => 180,
+            5 | 6 => 90,
+            7 | 8 => 270,
+            _ => 0,
+        };
+        let mut applied_exif_mirror = false;
+
         let (mut w, mut h) = (img.width(), img.height());
         let resized = w.max(h) > MAX_IMPORT_EDGE;
         if resized {
@@ -1760,12 +1778,60 @@ pub fn CamScanner(
             h = nh;
         }
 
-        let analysis_edge = if auto_orient || auto_crop { 640 } else { 160 };
+        let analysis_edge = if auto_orient || auto_crop { 768 } else { 160 };
         let mut analysis = img
             .resize(analysis_edge, analysis_edge, FilterType::Triangle)
             .to_rgba8();
         let angle = if auto_orient {
-            detect_rgba_orientation_angle(analysis.as_raw(), analysis.width(), analysis.height()).0
+            let opts = pdf_studio_orient::OrientationEngineOptions {
+                return_rotated_buffer: false,
+                ..Default::default()
+            };
+            let res = pdf_studio_orient::analyze_rgba_orientation(
+                analysis.as_raw(),
+                analysis.width(),
+                analysis.height(),
+                &opts,
+            );
+            match res.text_axis {
+                "horizontal" => {
+                    // Content clearly has horizontal text lines: trust content (0° or 180°)
+                    // and ignore potentially incorrect EXIF tags.
+                    res.detected_rotation.as_u16()
+                }
+                "vertical" => {
+                    let deg = res.detected_rotation.as_u16();
+                    if deg == 90 || deg == 270 {
+                        deg
+                    } else if exif_cw == 90 || exif_cw == 270 {
+                        // Content confirmed sideways text; use EXIF as 90° vs 270° tie-breaker.
+                        exif_cw
+                    } else {
+                        deg
+                    }
+                }
+                _ => {
+                    // No clear text lines (blank page / photo / graphic): fall back to EXIF tag.
+                    if matches!(exif_tag, 2 | 4 | 5 | 7) {
+                        img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
+                        analysis = img
+                            .resize(analysis_edge, analysis_edge, FilterType::Triangle)
+                            .to_rgba8();
+                        applied_exif_mirror = true;
+                        0
+                    } else {
+                        exif_cw
+                    }
+                }
+            }
+        } else if exif_tag != 1 {
+            img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
+            (w, h) = (img.width(), img.height());
+            analysis = img
+                .resize(analysis_edge, analysis_edge, FilterType::Triangle)
+                .to_rgba8();
+            applied_exif_mirror = true;
+            0
         } else {
             0
         };
@@ -1796,21 +1862,23 @@ pub fn CamScanner(
         .map(|b| encode_data_url("image/jpeg", &b))
         .unwrap_or_default();
 
-        let (jpeg_bytes, out_w, out_h, rotation) = if resized {
-            let upright = match angle {
-                90 => img.rotate90(),
-                180 => img.rotate180(),
-                270 => img.rotate270(),
-                _ => img,
+        // Strip stale EXIF tags by encoding once whenever EXIF != 1, mirrored, or resized;
+        // otherwise keep original bytes untouched and store detected rotation on the item.
+        let (jpeg_bytes, out_w, out_h, rotation) =
+            if resized || exif_tag != 1 || applied_exif_mirror {
+                let upright = match angle {
+                    90 => img.rotate90(),
+                    180 => img.rotate180(),
+                    270 => img.rotate270(),
+                    _ => img,
+                };
+                let rgba = upright.to_rgba8();
+                let (rw, rh) = rgba.dimensions();
+                let encoded = encode_rgba_jpeg(rgba.as_raw(), rw, rh, 90).ok()?;
+                (encoded, rw, rh, 0u16)
+            } else {
+                (raw_bytes, w, h, angle)
             };
-            let rgba = upright.to_rgba8();
-            let (rw, rh) = rgba.dimensions();
-            let encoded = encode_rgba_jpeg(rgba.as_raw(), rw, rh, 90).ok()?;
-            (encoded, rw, rh, 0u16)
-        } else {
-            // Keep original EXIF-normalized bytes without re-encoding; store detected rotation on the item.
-            (norm_bytes, w, h, angle)
-        };
 
         Some(ScanPageItem {
             id: next_uid("scan"),
@@ -1953,6 +2021,7 @@ pub fn CamScanner(
                 done: false,
             }));
             yield_browser_paint().await;
+            let mut last_yield = now_ms();
 
             let mut added_count = 0usize;
             let mut pending_batch: Vec<ScanPageItem> = Vec::with_capacity(6);
@@ -2015,7 +2084,7 @@ pub fn CamScanner(
                                             percent: pct.min(96),
                                             done: false,
                                         }));
-                                        yield_browser_paint().await;
+                                        maybe_yield_browser_paint(&mut last_yield).await;
                                         if let Ok(jpg) =
                                             render_pdf_page_jpeg_bytes_capped(
                                                 info.handle,
@@ -2056,7 +2125,7 @@ pub fn CamScanner(
                                     percent: pct.min(96),
                                     done: false,
                                 }));
-                                yield_browser_paint().await;
+                                maybe_yield_browser_paint(&mut last_yield).await;
                                 if let Some(item) = ingest_raw_page_bytes(
                                     entry_bytes,
                                     short,
@@ -2092,7 +2161,7 @@ pub fn CamScanner(
                                 percent: pct.min(96),
                                 done: false,
                             }));
-                            yield_browser_paint().await;
+                            maybe_yield_browser_paint(&mut last_yield).await;
                             if let Ok(jpg) = render_pdf_page_jpeg_bytes_capped(
                                 info.handle,
                                 p,
@@ -2129,7 +2198,7 @@ pub fn CamScanner(
                         percent: pct.min(96),
                         done: false,
                     }));
-                    yield_browser_paint().await;
+                    maybe_yield_browser_paint(&mut last_yield).await;
                     let base_name = fname
                         .rsplit_once('.')
                         .map(|(s, _)| s.to_string())
@@ -4342,6 +4411,7 @@ pub fn CamScanner(
                 done: false,
             }));
             yield_browser_paint().await;
+            let mut last_yield = now_ms();
 
             let mut raw_pdf_pages: Vec<PdfImagePage> = if fmt == ScanExportFormat::Pdf {
                 Vec::with_capacity(n)
@@ -4356,15 +4426,17 @@ pub fn CamScanner(
 
             for (i, p) in snapshot.iter().enumerate() {
                 let pct = 5 + (((i + 1) * 70) / n.max(1)) as u8;
-                busy.set(Some(format!("Processing page {} of {n}…", i + 1)));
-                progress.set(Some(ProgressBubbleState {
-                    kind_import: false,
-                    format_label: label.clone(),
-                    message: format!("Rendering page {} of {n}…", i + 1),
-                    percent: pct,
-                    done: false,
-                }));
-                yield_browser_paint().await;
+                if i == 0 || i + 1 == n || now_ms().saturating_sub(last_yield) >= 40 {
+                    busy.set(Some(format!("Processing page {} of {n}…", i + 1)));
+                    progress.set(Some(ProgressBubbleState {
+                        kind_import: false,
+                        format_label: label.clone(),
+                        message: format!("Rendering page {} of {n}…", i + 1),
+                        percent: pct,
+                        done: false,
+                    }));
+                    maybe_yield_browser_paint(&mut last_yield).await;
+                }
 
                 let untouched_jpeg = if allow_jpeg_passthrough && is_untouched_original_page(p) {
                     inspect_upright_jpeg_stream(&p.jpeg_bytes)
@@ -4572,6 +4644,7 @@ pub fn CamScanner(
 
             match export_result {
                 Ok((bytes, mime, filename)) => {
+                    let _ = download_bytes(&bytes, mime, &filename);
                     progress.set(Some(ProgressBubbleState {
                         kind_import: false,
                         format_label: label.clone(),
@@ -4579,8 +4652,6 @@ pub fn CamScanner(
                         percent: 100,
                         done: true,
                     }));
-                    yield_browser_paint().await;
-                    let _ = download_bytes(&bytes, mime, &filename);
                     toast.success(format!(
                         "Exported {n} page{} as {label}.",
                         if n == 1 { "" } else { "s" }
