@@ -5,7 +5,7 @@ use crate::components::modal::{ConfirmDialog, Modal};
 use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
-    auto_orient_image_bytes, build_questions_zip_bytes, crop_question_from_page_bytes,
+    auto_orient_image_bytes_smart, build_questions_zip_bytes, crop_question_from_page_bytes,
     decode_data_url_bytes, download_bytes, download_data_url, format_question_filename,
     rotate_box_2d, rotate_data_url_90,
 };
@@ -227,16 +227,17 @@ fn BoundingBoxEditor(
             return;
         };
         is_analyzing_orient.set(true);
-        if let Ok(bytes) = decode_data_url_bytes(&page.canvas_data_url) {
-            let (_corrected, _w, _h, angle, reason) = auto_orient_image_bytes(&bytes);
-            if angle != 0 {
-                rotate_current_page(angle);
-                toast.success(reason);
-            } else {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(bytes) = decode_data_url_bytes(&page.canvas_data_url) {
+                let (_corrected, _w, _h, angle, reason) =
+                    auto_orient_image_bytes_smart(&bytes).await;
+                if angle != 0 {
+                    rotate_current_page(angle);
+                }
                 toast.success(reason);
             }
-        }
-        is_analyzing_orient.set(false);
+            is_analyzing_orient.set(false);
+        });
     };
 
     let handle_save = move |_| {

@@ -1713,8 +1713,8 @@ pub fn CamScanner(
             // PDF.js already renders upright RGB JPEG with no EXIF tag; decode ONCE for dims + thumb.
             let img = image::load_from_memory(&raw_bytes).ok()?;
             let (w, h) = (img.width(), img.height());
-            let (rotation, thumb_img) = if auto_orient {
-                let small = img.resize(384, 384, FilterType::Triangle);
+        let (rotation, thumb_img) = if auto_orient {
+            let small = img.resize(768, 768, FilterType::Triangle);
                 drop(img);
                 let small_rgba = small.to_rgba8();
                 let rot = detect_rgba_orientation_smart(
@@ -1780,7 +1780,13 @@ pub fn CamScanner(
         let mut applied_exif_mirror = false;
 
         let (mut w, mut h) = (img.width(), img.height());
-        let analysis_edge = if auto_orient || auto_crop { 768 } else { 160 };
+        let analysis_edge = if auto_orient {
+            1000
+        } else if auto_crop {
+            768
+        } else {
+            160
+        };
         let mut analysis = img
             .resize(analysis_edge, analysis_edge, FilterType::Triangle)
             .to_rgba8();
@@ -1999,6 +2005,9 @@ pub fn CamScanner(
         }
         let st = settings.get_untracked();
         let auto_orient = st.scan_auto_orient_on_import.unwrap_or(true);
+        if auto_orient {
+            preload_orient_model();
+        }
         let auto_crop = st.scan_auto_crop_on_import.unwrap_or(true);
         let high_q = base_jpeg_quality(&st) >= 92;
         let pdf_import_scale = if high_q { 2.0 } else { 1.6 };
