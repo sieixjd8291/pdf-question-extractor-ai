@@ -503,8 +503,9 @@ pub async fn auto_orient_image_bytes_smart(bytes: &[u8]) -> (Vec<u8>, u32, u32, 
     let Ok(img) = image::load_from_memory(&working_bytes) else {
         return (working_bytes, 800, 1000, 0, "Raw".to_string());
     };
+    let (orig_w, orig_h) = img.dimensions();
 
-    let max_dim = img.width().max(img.height());
+    let max_dim = orig_w.max(orig_h);
     let analysis_img = if max_dim > 768 {
         img.resize(768, 768, image::imageops::FilterType::Triangle)
     } else {
@@ -517,8 +518,7 @@ pub async fn auto_orient_image_bytes_smart(bytes: &[u8]) -> (Vec<u8>, u32, u32, 
 
     let angle = angle % 360;
     if angle == 0 {
-        let (w, h) = img.dimensions();
-        return (working_bytes, w, h, 0, reason);
+        return (working_bytes, orig_w, orig_h, 0, reason);
     }
 
     let rotated = match angle {
@@ -537,8 +537,7 @@ pub async fn auto_orient_image_bytes_smart(bytes: &[u8]) -> (Vec<u8>, u32, u32, 
         return (jpg, rw, rh, angle, reason);
     }
 
-    let (w, h) = img.dimensions();
-    (working_bytes, w, h, 0, reason)
+    (working_bytes, orig_w, orig_h, 0, reason)
 }
 
 pub fn detect_rgba_orientation_angle(rgba: &[u8], width: u32, height: u32) -> (u16, String) {
