@@ -50,17 +50,29 @@ fn color_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 #[inline]
+fn scaled_chroma_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let ya = (0.299 * a[0] + 0.587 * a[1] + 0.114 * a[2]).max(24.0);
+    let yb = (0.299 * b[0] + 0.587 * b[1] + 0.114 * b[2]).max(24.0);
+    let scale = (yb / ya).clamp(0.45, 2.2);
+    let cr = a[0] * scale - b[0];
+    let cg = a[1] * scale - b[1];
+    let cb = a[2] * scale - b[2];
+    ((cr * cr + cg * cg + cb * cb) / 3.0).sqrt()
+}
+
+#[inline]
 fn chroma_paper_dist(rgb: [f32; 3], norm_luma: f32, paper_rgb: [f32; 3]) -> f32 {
     let py = (0.299 * paper_rgb[0] + 0.587 * paper_rgb[1] + 0.114 * paper_rgb[2]).max(24.0);
     let y = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]).max(24.0);
-    let scale = (py / y).clamp(0.45, 2.2);
-    let cr = rgb[0] * scale - paper_rgb[0];
-    let cg = rgb[1] * scale - paper_rgb[1];
-    let cb = rgb[2] * scale - paper_rgb[2];
-    let chroma = ((cr * cr + cg * cg + cb * cb) / 3.0).sqrt();
+    let chroma = scaled_chroma_dist(rgb, paper_rgb);
     let dy = (norm_luma - py).abs();
     let raw = color_dist(rgb, paper_rgb);
-    raw.min(0.42 * dy + 0.85 * chroma)
+    let dy_w = if y >= py * 0.34 && chroma < 14.0 {
+        0.30
+    } else {
+        0.42
+    };
+    raw.min(dy_w * dy + 0.85 * chroma)
 }
 
 pub fn polygon_area(pts: &[Pt2]) -> f32 {
@@ -928,6 +940,7 @@ fn generate_segmentation_candidates(
         16.0
     };
     let max_paper_d = (f.paper_border_dist * scale).clamp(min_d, 58.0);
+    let paper_y = (0.299 * f.paper_rgb[0] + 0.587 * f.paper_rgb[1] + 0.114 * f.paper_rgb[2]).max(24.0);
     for cy in 0..ch {
         let sy = (cy * 2 + 1).min(f.h - 1);
         for cx in 0..cw {
@@ -943,7 +956,17 @@ fn generate_segmentation_candidates(
                     .iter()
                     .map(|&b| color_dist(rgb, b))
                     .fold(f32::INFINITY, f32::min);
-                dp < dbg * 0.95
+                if dp < dbg * 0.95 {
+                    true
+                } else {
+                    let y = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                    let paper_chroma = scaled_chroma_dist(rgb, f.paper_rgb);
+                    let min_bg_chroma = non_paper_borders
+                        .iter()
+                        .map(|&b| scaled_chroma_dist(rgb, b))
+                        .fold(f32::INFINITY, f32::min);
+                    y >= paper_y * 0.34 && paper_chroma < 13.0 && min_bg_chroma >= 16.0
+                }
             };
             if dp <= max_paper_d && bg_ok {
                 mask[cy * cw + cx] = 1;
@@ -2479,7 +2502,7 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
                     * 0.5;
                 // Reject tiny flat bright sub-strips (e.g. a sunlit band at the top of a shadowed
                 // page) that cut off the rest of the page.
-                if area < 0.22 && (q_h < q_w * 0.45 || q_w < q_h * 0.35) {
+                if area < 0.22 && (q_h < 0.32 || q_w < 0.32 || q_h < q_w * 0.45 || q_w < q_h * 0.35) {
                     continue;
                 }
                 rank += 0.20 * mean + 0.16 * area.min(0.85) - 0.36 * distance;
