@@ -211,6 +211,50 @@ struct ScanExportKey {
 type ScanExportOutput = (Vec<u8>, &'static str, String);
 const MAX_CACHED_EXPORT_BYTES: usize = 24 * 1024 * 1024;
 
+#[cfg(test)]
+mod export_cache_tests {
+    use super::{CompressionSettings, ScanExportFormat, ScanExportKey, ScanPageSize};
+
+    #[test]
+    fn repeat_export_cache_requires_matching_pages_format_and_settings() {
+        let key = || ScanExportKey {
+            pages_revision: 1,
+            format: ScanExportFormat::Pdf,
+            compression: Some(CompressionSettings {
+                quality: 92,
+                scale: 1.0,
+                max_edge: 0,
+                level: 0,
+                target_bytes: None,
+            }),
+            jpeg_quality: 92,
+            jpeg_passthrough: false,
+            page_size: ScanPageSize::Fit,
+            margin_points_bits: 0.0_f32.to_bits(),
+            stem: "scan".into(),
+        };
+        let cached = key();
+        assert!(cached == key(), "unchanged exports should hit the cache");
+
+        for (change, next) in [
+            ("page edit or reorder", ScanExportKey { pages_revision: 2, ..key() }),
+            ("JPG format", ScanExportKey { format: ScanExportFormat::Jpg, ..key() }),
+            ("PNG format", ScanExportKey { format: ScanExportFormat::Png, ..key() }),
+            ("compression scale", ScanExportKey {
+                compression: key().compression.map(|c| CompressionSettings { scale: 0.5, ..c }),
+                ..key()
+            }),
+            ("JPEG quality", ScanExportKey { jpeg_quality: 80, ..key() }),
+            ("JPEG passthrough", ScanExportKey { jpeg_passthrough: true, ..key() }),
+            ("PDF page size", ScanExportKey { page_size: ScanPageSize::A4, ..key() }),
+            ("PDF margin", ScanExportKey { margin_points_bits: 12.0_f32.to_bits(), ..key() }),
+            ("filename", ScanExportKey { stem: "renamed".into(), ..key() }),
+        ] {
+            assert!(cached != next, "changing {change} must miss the cache");
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DecodedSourceEntry {
     key: String,
