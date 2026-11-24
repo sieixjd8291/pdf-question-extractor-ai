@@ -1,4 +1,4 @@
-.latex-repair { flex: 0 1 auto; min-height: 0; max-height: 48%; overflow: auto; padding: 0; border-top: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 13px; }
+pub(super) const CSS: &str = r##".latex-repair { flex: 0 1 auto; min-height: 0; max-height: 48%; overflow: auto; padding: 0; border-top: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: 13px; }
 .latex-repair button:disabled { opacity: 0.45; cursor: not-allowed; }
 .latex-repair-head { position: sticky; top: 0; z-index: 1; background: var(--surface); display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .latex-repair-head > div { display: flex; align-items: center; gap: 8px; }
@@ -34,3 +34,4 @@
   .latex-repair-actions > button { min-height: 40px; }
 }
 @media (max-width: 600px) { .latex-repair-diff { grid-template-columns: 1fr; } .latex-repair-badge { display: none; } }
+"##;

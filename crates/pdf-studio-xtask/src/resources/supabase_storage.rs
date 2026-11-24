@@ -1,4 +1,4 @@
--- LaTeX Studio — Supabase Storage bucket for LaTeX file contents
+pub(super) const SQL: &str = r##"-- LaTeX Studio — Supabase Storage bucket for LaTeX file contents
 -- Paste this into Supabase Dashboard → SQL Editor → New query → Run (once).
 --
 -- File CONTENTS live here (gzipped in the browser), inside the separate
@@ -26,3 +26,4 @@ create policy "Users manage their own workspace files"
     and (storage.foldername(name))[1] = 'workspaces'
     and (storage.foldername(name))[2] = auth.uid()::text
   );
+"##;

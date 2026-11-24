@@ -5,6 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+mod resources;
+mod web_shell;
+
 const WASM_BINDGEN_VERSION: &str = "0.2.130";
 const TRUNK_VERSION: &str = "0.21.14";
 const TAILWIND_VERSION: &str = "v4.1.14";
@@ -160,14 +163,14 @@ fn build_env_map(root: &Path) -> BTreeMap<String, String> {
         }
     }
 
-    let home = map
-        .get("HOME")
-        .cloned()
-        .unwrap_or_else(|| "/root".to_string());
-    let cargo_bin = format!("{home}/.cargo/bin");
-    let current_path = map.get("PATH").cloned().unwrap_or_default();
-    if !current_path.split(':').any(|p| p == cargo_bin) {
-        map.insert("PATH".to_string(), format!("{cargo_bin}:{current_path}"));
+    let bin = cargo_bin(&map);
+    let existing_path = map.get("PATH").map(String::as_str).unwrap_or_default();
+    let mut paths: Vec<_> = env::split_paths(existing_path).collect();
+    if !paths.contains(&bin) {
+        paths.insert(0, bin);
+        if let Ok(path) = env::join_paths(paths) {
+            map.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+        }
     }
 
     let supa_url = map
@@ -225,48 +228,78 @@ fn run_checked(
     }
 }
 
-fn ensure_wasm_toolchain(root: &Path, envs: &BTreeMap<String, String>) -> Result<(), String> {
-    let home = envs
-        .get("HOME")
-        .cloned()
-        .unwrap_or_else(|| "/root".to_string());
-    let cargo_bin = PathBuf::from(&home).join(".cargo").join("bin");
-    fs::create_dir_all(&cargo_bin).map_err(|e| format!("Failed to create ~/.cargo/bin: {e}"))?;
+fn cargo_bin(envs: &BTreeMap<String, String>) -> PathBuf {
+    envs.get("CARGO_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(envs.get("HOME").map(String::as_str).unwrap_or("/root")).join(".cargo")
+        })
+        .join("bin")
+}
 
+fn install_tool(
+    envs: &BTreeMap<String, String>,
+    name: &str,
+    url: &str,
+    archive_member: Option<&str>,
+) -> Result<(), String> {
+    if has_binary(name, envs) {
+        return Ok(());
+    }
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(format!("Install `{name}` and add it to PATH before continuing."));
+    }
+    let bin = cargo_bin(envs);
+    let scratch = bin.join(format!(".pdf-studio-{name}-{}", std::process::id()));
+    fs::create_dir_all(&scratch).map_err(|e| format!("Failed to create tool cache: {e}"))?;
+    let result = (|| {
+        println!("[xtask] Installing {name}...");
+        let download = if archive_member.is_some() { "tool.tar.gz" } else { name };
+        run_checked("curl", &["-fsSL", "--proto", "=https", "-o", download, url], &scratch, envs)?;
+        let binary = if let Some(member) = archive_member {
+            run_checked("tar", &["-xzf", download, "--", member], &scratch, envs)?;
+            scratch.join(member)
+        } else {
+            run_checked("chmod", &["+x", name], &scratch, envs)?;
+            scratch.join(name)
+        };
+        fs::rename(binary, bin.join(name)).map_err(|e| format!("Failed to cache `{name}`: {e}"))?;
+        if !has_binary(name, envs) {
+            return Err(format!("`{name}` was downloaded but is not available on PATH."));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(scratch);
+    result
+}
+
+fn ensure_wasm_toolchain(root: &Path, envs: &BTreeMap<String, String>) -> Result<(), String> {
     if has_binary("rustup", envs) {
         run_checked("rustup", &["target", "add", "wasm32-unknown-unknown"], root, envs)?;
     }
-
-    if !has_binary("wasm-bindgen", envs) {
-        println!("[xtask] Installing wasm-bindgen-cli {WASM_BINDGEN_VERSION}...");
-        let cmd = format!(
-            "curl -sSfL https://github.com/rustwasm/wasm-bindgen/releases/download/{v}/wasm-bindgen-{v}-x86_64-unknown-linux-musl.tar.gz | tar -xz --strip-components=1 -C \"$HOME/.cargo/bin\" wasm-bindgen-{v}-x86_64-unknown-linux-musl/wasm-bindgen",
-            v = WASM_BINDGEN_VERSION
-        );
-        run_checked("sh", &["-c", &cmd], root, envs)?;
-    }
-
-    if !has_binary("trunk", envs) {
-        println!("[xtask] Installing Trunk {TRUNK_VERSION}...");
-        let cmd = format!(
-            "curl -sSfL https://github.com/trunk-rs/trunk/releases/download/v{v}/trunk-x86_64-unknown-linux-musl.tar.gz | tar -xz -C \"$HOME/.cargo/bin\" trunk",
-            v = TRUNK_VERSION
-        );
-        run_checked("sh", &["-c", &cmd], root, envs)?;
-    }
-
-    Ok(())
+    let wasm_bindgen = format!("wasm-bindgen-{WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl");
+    install_tool(
+        envs,
+        "wasm-bindgen",
+        &format!("https://github.com/rustwasm/wasm-bindgen/releases/download/{WASM_BINDGEN_VERSION}/{wasm_bindgen}.tar.gz"),
+        Some(&format!("{wasm_bindgen}/wasm-bindgen")),
+    )?;
+    install_tool(
+        envs,
+        "trunk",
+        &format!("https://github.com/trunk-rs/trunk/releases/download/v{TRUNK_VERSION}/trunk-x86_64-unknown-linux-musl.tar.gz"),
+        Some("trunk"),
+    )
 }
 
 fn build_tailwind_css(root: &Path, envs: &BTreeMap<String, String>) -> Result<(), String> {
-    if !has_binary("tailwindcss", envs) {
-        println!("[xtask] Installing standalone Tailwind CSS CLI {TAILWIND_VERSION}...");
-        let cmd = format!(
-            "curl -sSfL https://github.com/tailwindlabs/tailwindcss/releases/download/{v}/tailwindcss-linux-x64 -o \"$HOME/.cargo/bin/tailwindcss\" && chmod +x \"$HOME/.cargo/bin/tailwindcss\"",
-            v = TAILWIND_VERSION
-        );
-        run_checked("sh", &["-c", &cmd], root, envs)?;
-    }
+    install_tool(
+        envs,
+        "tailwindcss",
+        &format!("https://github.com/tailwindlabs/tailwindcss/releases/download/{TAILWIND_VERSION}/tailwindcss-linux-x64"),
+        None,
+    )?;
 
     let web_dir = root.join("crates").join("pdf-studio-web");
     println!("[xtask] Compiling styles/index.css -> styles/tailwind.css...");
@@ -319,12 +352,8 @@ fn generate_service_worker(dist_dir: &Path) -> Result<(), String> {
 
 fn build_web(root: &Path, envs: &BTreeMap<String, String>, rebuild_css: bool) -> Result<(), String> {
     ensure_wasm_toolchain(root, envs)?;
-    let tailwind_out = root
-        .join("crates")
-        .join("pdf-studio-web")
-        .join("styles")
-        .join("tailwind.css");
-    if rebuild_css || !tailwind_out.exists() {
+    resources::emit_web(root)?;
+    if rebuild_css {
         build_tailwind_css(root, envs)?;
     }
 
@@ -408,7 +437,10 @@ fn main() -> ExitCode {
 
     let result = match subcmd {
         "build-web" => build_web(&root, &envs, has_flag("--rebuild-css")),
-        "build-css" => build_tailwind_css(&root, &envs),
+        "build-css" => resources::emit_web(&root)
+            .and_then(|()| build_tailwind_css(&root, &envs))
+            .and_then(|()| resources::save_tailwind_snapshot(&root)),
+        "export-sql" => resources::export_sql(&root),
         "build" => build_web(&root, &envs, has_flag("--rebuild-css")).and_then(|()| {
             run_checked(
                 "cargo",
@@ -440,7 +472,7 @@ fn main() -> ExitCode {
             .map_err(|e| format!("Failed cleaning dist/: {e}")),
         _ => {
             println!(
-                "Usage: cargo xtask <command>\n\nCommands:\n  dev [--rebuild]         Build WASM if needed and start pure-Rust Axum server\n  build-web [--rebuild-css] Build Leptos WASM bundle + sw.js into dist/\n  build-css               Rebuild styles/tailwind.css via standalone Tailwind CLI\n  build                   Build both dist/ WASM bundle and release pdf-studio-server\n  start                   Start release pdf-studio-server serving dist/\n  check                   Run strict warning-free wasm32 check + workspace cargo test\n  clean                   Remove dist/"
+                "Usage: cargo xtask <command>\n\nCommands:\n  dev [--rebuild]         Build WASM if needed and start pure-Rust Axum server\n  build-web [--rebuild-css] Build Leptos WASM bundle + sw.js into dist/\n  build-css               Refresh the Rust Tailwind stylesheet snapshot\n  export-sql              Generate Supabase provisioning SQL in target/supabase-sql/\n  build                   Build both dist/ WASM bundle and release pdf-studio-server\n  start                   Start release pdf-studio-server serving dist/\n  check                   Run strict warning-free wasm32 check + workspace cargo test\n  clean                   Remove dist/"
             );
             Ok(())
         }

@@ -1,4 +1,4 @@
--- PDF Studio — dashboard activity history schema
+pub(super) const SQL: &str = r##"-- PDF Studio — dashboard activity history schema
 -- Paste this into Supabase Dashboard → SQL Editor → New query → Run (once).
 --
 -- Stores one row per tool run (chapter mapping, question extraction, LaTeX
@@ -27,3 +27,4 @@ create policy "Users manage their own activity events"
   for all
   using (auth.uid() = owner_id)
   with check (auth.uid() = owner_id);
+"##;

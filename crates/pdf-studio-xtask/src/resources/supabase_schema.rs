@@ -1,4 +1,4 @@
--- LaTeX Studio — Supabase cloud workspace schema
+pub(super) const SQL: &str = r##"-- LaTeX Studio — Supabase cloud workspace schema
 -- Paste this into Supabase Dashboard → SQL Editor → New query → Run (once).
 --
 -- ALSO run supabase-storage-schema.sql (creates the Storage bucket where the
@@ -71,3 +71,4 @@ drop trigger if exists workspace_quota on public.workspace_files;
 create trigger workspace_quota
   before insert or update on public.workspace_files
   for each row execute function public.enforce_workspace_quota();
+"##;
