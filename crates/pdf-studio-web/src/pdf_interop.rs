@@ -70,47 +70,15 @@ pub struct CroppedQuestionAssets {
     pub pdf_data_url: String,
 }
 
-fn pdf_bridge() -> Result<js_sys::Object, String> {
-    let win = web_sys::window().ok_or_else(|| "Browser window unavailable.".to_string())?;
-    let val = js_sys::Reflect::get(&win, &JsValue::from_str("__pdfStudioPdfBridge"))
-        .map_err(|_| "PDF bridge unavailable.".to_string())?;
-    if val.is_undefined() || val.is_null() {
-        return Err("PDF.js bridge has not initialized yet.".to_string());
-    }
-    val.dyn_into::<js_sys::Object>()
-        .map_err(|_| "Invalid PDF bridge object.".to_string())
-}
+#[path = "browser/mod.rs"]
+mod browser;
 
 pub async fn open_pdf_document(bytes: &[u8]) -> Result<OpenedPdfInfo, String> {
-    let bridge = pdf_bridge()?;
-    let func = js_sys::Reflect::get(&bridge, &JsValue::from_str("openDocument"))
-        .map_err(|_| "openDocument missing")?
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| "openDocument is not a function")?;
-    let arr = js_sys::Uint8Array::from(bytes);
-    let promise_val = func
-        .call1(&bridge, &arr)
-        .map_err(|e| format!("openDocument error: {e:?}"))?;
-    let promise: js_sys::Promise = promise_val
-        .dyn_into()
-        .map_err(|_| "Expected Promise from openDocument")?;
-    let json_val = JsFuture::from(promise)
-        .await
-        .map_err(|e| format!("Could not parse PDF document: {e:?}"))?;
-    let json_str = json_val
-        .as_string()
-        .ok_or_else(|| "Empty openDocument payload".to_string())?;
-    serde_json::from_str(&json_str).map_err(|e| format!("Invalid PDF metadata JSON: {e}"))
+    browser::pdf::open_document(bytes).await
 }
 
 pub fn close_pdf_document(handle: u32) {
-    if let Ok(bridge) = pdf_bridge() {
-        if let Ok(func_val) = js_sys::Reflect::get(&bridge, &JsValue::from_str("closeDocument")) {
-            if let Ok(func) = func_val.dyn_into::<js_sys::Function>() {
-                let _ = func.call1(&bridge, &JsValue::from_f64(handle as f64));
-            }
-        }
-    }
+    browser::pdf::close_document(handle);
 }
 
 pub async fn extract_pdf_page_text(
@@ -118,29 +86,7 @@ pub async fn extract_pdf_page_text(
     page_number: u32,
     scale: f64,
 ) -> Result<ExtractedPageText, String> {
-    let bridge = pdf_bridge()?;
-    let func = js_sys::Reflect::get(&bridge, &JsValue::from_str("extractPageText"))
-        .map_err(|_| "extractPageText missing")?
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| "extractPageText is not a function")?;
-    let promise_val = func
-        .call3(
-            &bridge,
-            &JsValue::from_f64(handle as f64),
-            &JsValue::from_f64(page_number as f64),
-            &JsValue::from_f64(scale),
-        )
-        .map_err(|e| format!("extractPageText call failed: {e:?}"))?;
-    let promise: js_sys::Promise = promise_val
-        .dyn_into()
-        .map_err(|_| "Expected Promise from extractPageText")?;
-    let json_val = JsFuture::from(promise)
-        .await
-        .map_err(|e| format!("extractPageText rejected: {e:?}"))?;
-    let json_str = json_val
-        .as_string()
-        .ok_or_else(|| "Empty extractPageText payload".to_string())?;
-    serde_json::from_str(&json_str).map_err(|e| format!("Invalid text items JSON: {e}"))
+    browser::pdf::extract_text(handle, page_number, scale).await
 }
 
 pub async fn render_pdf_page_to_canvas(
@@ -149,25 +95,7 @@ pub async fn render_pdf_page_to_canvas(
     scale: f64,
     canvas: &web_sys::HtmlCanvasElement,
 ) -> Result<(), String> {
-    let bridge = pdf_bridge()?;
-    let func = js_sys::Reflect::get(&bridge, &JsValue::from_str("renderPageToCanvas"))
-        .map_err(|_| "renderPageToCanvas missing")?
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| "renderPageToCanvas is not a function")?;
-    let args = js_sys::Array::new();
-    args.push(&JsValue::from_f64(handle as f64));
-    args.push(&JsValue::from_f64(page_number as f64));
-    args.push(&JsValue::from_f64(scale));
-    args.push(canvas);
-    let promise_val = js_sys::Reflect::apply(&func, &bridge, &args)
-        .map_err(|e| format!("renderPageToCanvas invoke error: {e:?}"))?;
-    let promise: js_sys::Promise = promise_val
-        .dyn_into()
-        .map_err(|_| "Expected Promise from renderPageToCanvas")?;
-    JsFuture::from(promise)
-        .await
-        .map_err(|e| format!("renderPageToCanvas failed: {e:?}"))?;
-    Ok(())
+    browser::pdf::render_to_canvas(handle, page_number, scale, canvas).await
 }
 
 pub async fn render_pdf_page_jpeg_bytes(
@@ -185,27 +113,7 @@ pub async fn render_pdf_page_jpeg_bytes_capped(
     max_edge: u32,
     quality: f64,
 ) -> Result<Vec<u8>, String> {
-    let bridge = pdf_bridge()?;
-    let func = js_sys::Reflect::get(&bridge, &JsValue::from_str("renderPagePngBytes"))
-        .map_err(|_| "renderPagePngBytes missing")?
-        .dyn_into::<js_sys::Function>()
-        .map_err(|_| "renderPagePngBytes is not a function")?;
-    let args = js_sys::Array::new();
-    args.push(&JsValue::from_f64(handle as f64));
-    args.push(&JsValue::from_f64(page_number as f64));
-    args.push(&JsValue::from_f64(scale));
-    args.push(&JsValue::from_f64(max_edge as f64));
-    args.push(&JsValue::from_f64(quality));
-    let promise_val = func
-        .apply(&bridge, &args)
-        .map_err(|e| format!("renderPagePngBytes call failed: {e:?}"))?;
-    let promise: js_sys::Promise = promise_val
-        .dyn_into()
-        .map_err(|_| "Expected Promise from renderPagePngBytes")?;
-    let val = JsFuture::from(promise)
-        .await
-        .map_err(|e| format!("renderPagePngBytes failed: {e:?}"))?;
-    Ok(js_sys::Uint8Array::new(&val).to_vec())
+    browser::pdf::render_jpeg(handle, page_number, scale, max_edge, quality).await
 }
 
 /* --------------------------------------------------------------------------
@@ -418,54 +326,12 @@ pub fn normalize_exif_image_bytes(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         .map(|(out_bytes, w, h, _, _)| (out_bytes, w, h))
 }
 
-#[derive(Debug, Deserialize)]
-struct NeuralOrientResult {
-    angle: u16,
-    confidence: f64,
-}
-
 pub fn preload_orient_model() {
-    let Some(win) = web_sys::window() else {
-        return;
-    };
-    let Ok(bridge) = js_sys::Reflect::get(&win, &JsValue::from_str("__pdfStudioOrientBridge"))
-    else {
-        return;
-    };
-    if bridge.is_undefined() || bridge.is_null() {
-        return;
-    }
-    if let Ok(func) = js_sys::Reflect::get(&bridge, &JsValue::from_str("preload")) {
-        if let Ok(f) = func.dyn_into::<js_sys::Function>() {
-            let _ = f.call0(&bridge);
-        }
-    }
+    browser::orientation::preload();
 }
 
 pub(crate) async fn try_neural_orientation(rgba: &[u8], width: u32, height: u32) -> Option<(u16, f64)> {
-    let win = web_sys::window()?;
-    let bridge = js_sys::Reflect::get(&win, &JsValue::from_str("__pdfStudioOrientBridge")).ok()?;
-    if bridge.is_undefined() || bridge.is_null() {
-        return None;
-    }
-    let func = js_sys::Reflect::get(&bridge, &JsValue::from_str("detectOrientation"))
-        .ok()?
-        .dyn_into::<js_sys::Function>()
-        .ok()?;
-    let js_arr = js_sys::Uint8Array::from(rgba);
-    let promise_val = func
-        .call3(
-            &bridge,
-            &js_arr,
-            &JsValue::from_f64(f64::from(width)),
-            &JsValue::from_f64(f64::from(height)),
-        )
-        .ok()?;
-    let promise: js_sys::Promise = promise_val.dyn_into().ok()?;
-    let res_val = JsFuture::from(promise).await.ok()?;
-    let json = res_val.as_string()?;
-    let parsed: NeuralOrientResult = serde_json::from_str(&json).ok()?;
-    Some((parsed.angle % 360, parsed.confidence))
+    browser::orientation::detect(rgba, width, height).await
 }
 
 /// Hybrid document orientation detector: runs the cached on-device `PP-LCNet_x1_0_doc_ori`

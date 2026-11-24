@@ -1,4 +1,4 @@
-/* ==========================================================================
+pub(super) const CSS: &str = r##"/* ==========================================================================
    Assignment Maker — builds on the PDF Studio tokens in ui.css
    ========================================================================== */
 
@@ -1376,3 +1376,4 @@ body.am-arranging, body.am-arranging * { cursor: grabbing !important; user-selec
 .am-sf-name { flex: 0 1 220px; }
 .am-sf-coverage { flex: 1 1 200px; align-self: center; }
 .am-sf-buttons { display: flex; gap: 8px; margin-left: auto; }
+"##;

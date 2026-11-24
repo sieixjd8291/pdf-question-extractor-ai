@@ -26,12 +26,11 @@ crates/
   pdf-studio-api/                # Pure-Rust Axum router (`/api/health`, Gemini AI routes, LaTeX compile & SSE repair)
   pdf-studio-server/             # Standalone Axum server binary serving `/api/*` + SPA `dist/`
   pdf-studio-vercel/             # Vercel Serverless adapter crate with baseline security headers
-  pdf-studio-web/                # Leptos 0.7 CSR WASM frontend + Trunk config + design-system CSS (`styles/*.css`)
-  pdf-studio-xtask/              # Pure-Rust build, Tailwind CSS CLI, service-worker, check & dev-server orchestrator
+  pdf-studio-web/                # Leptos 0.7 CSR WASM frontend and Trunk config
+  pdf-studio-xtask/              # Rust build, generated browser assets, and Supabase provisioning resources
 rust/
   handwriting-engine/            # Pure-Rust procedural paper, glyph layout, RNG, ink texture & photo realism engine
 public/                          # Static fonts (`/fonts/handwriting/*`), paper textures (`/papers/*`), and `/favicon.svg`
-supabase/                        # PostgreSQL schema definitions for Supabase Auth, manifests, activity & storage
 vercel.json                      # Zero-npm Vercel deployment configuration
 ```
 
@@ -59,11 +58,13 @@ To force a fresh WASM rebuild before starting the server:
 cargo xtask dev --rebuild
 ```
 
-If you add new Tailwind utility classes in `crates/pdf-studio-web/src/**/*.rs`, regenerate `crates/pdf-studio-web/styles/tailwind.css` via the standalone Tailwind CLI:
+The web build generates its Trunk HTML entry point and styles from Rust resource modules. PDF rendering and neural orientation still use PDF.js and ONNX Runtime Web, respectively, through Rust WASM bindings. If you change Tailwind inputs or utilities, refresh the tracked Rust stylesheet snapshot:
 
 ```bash
 cargo xtask build-css
 ```
+
+To provision a new Supabase project, generate the unchanged SQL files with `cargo xtask export-sql`. In the Supabase SQL Editor, apply the files in `target/supabase-sql/` in order: `supabase-schema.sql`, `supabase-storage-schema.sql`, then `activity-events-schema.sql`. Existing databases do not need to reapply them.
 
 ---
 
@@ -82,7 +83,7 @@ cargo xtask build
 ## Deploy to Vercel
 
 `vercel.json` deploys the repository directly with zero Node/npm dependencies:
-1. **Static WASM Frontend (`dist/`)**: Built via `cargo run --release -p pdf-studio-xtask -- build-web`.
+1. **Static WASM Frontend (`dist/`)**: Built via `cargo run -p pdf-studio-xtask -- build-web`. The build generates release WASM without compiling the build helper in release mode.
 2. **Serverless Rust API (`/api/*`)**: Routed to `api/rs_router.rs` compiled by Vercel's Official Rust Runtime (`vercel_runtime` v2 + Axum).
 3. **Optional Environment Variables**:
    - `GEMINI_API_KEY`, `GEMINI_PRIMARY_MODEL`, `GEMINI_FALLBACK_MODEL` (optional server-side fallback; users can also configure their personal key in **Settings → Gemini AI**, sent per-request via `X-Gemini-API-Key`).

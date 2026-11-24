@@ -6,6 +6,9 @@
 # Rust & Trunk WASM build artifacts
 /target/
 /dist/
+/crates/pdf-studio-web/index.html
+/crates/pdf-studio-web/styles/*.css
+/public/fonts/handwriting/fonts.css
 rust/*/target/
 crates/*/target/
 

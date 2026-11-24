@@ -1,4 +1,4 @@
-/* ==========================================================================
+pub(super) const CSS: &str = r##"/* ==========================================================================
    PDF Studio — design system v2
    Inter typography · graphite surfaces · blue accent · layered depth
    ========================================================================== */
@@ -4868,3 +4868,4 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .compress-modal .modal-footer .btn { width: 100%; justify-content: center; }
   .compress-modal .modal-footer .btn:first-child:nth-last-child(3) { grid-column: 1 / -1; }
 }
+"##;

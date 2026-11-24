@@ -1,4 +1,4 @@
-@import "tailwindcss";
+pub(super) const CSS: &str = r##"@import "tailwindcss";
 @source "../src/**/*.rs";
 @source "../index.html";
 @import "./ui.css";
@@ -22,3 +22,4 @@
   --color-warning-soft: var(--warning-soft);
   --color-overlay: var(--overlay);
 }
+"##;
