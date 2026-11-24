@@ -2441,7 +2441,11 @@ fn detect_border_margin_fallback(f: &EdgeField) -> Option<ScanQuad> {
 }
 
 pub fn detect_scanner_crop_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocumentSpread {
-    detect_document_quad(rgba, w, h, true)
+    detect_document_quad(rgba, w, h, true, false)
+}
+
+pub fn detect_camera_crop_rgba(rgba: &[u8], w: usize, h: usize) -> DetectedDocumentSpread {
+    detect_document_quad(rgba, w, h, true, true)
 }
 
 fn point_in_quad(q: &ScanQuad, x: f32, y: f32) -> bool {
@@ -2461,7 +2465,7 @@ fn point_in_quad(q: &ScanQuad, x: f32, y: f32) -> bool {
     pos == 0 || neg == 0
 }
 
-fn collect_interior_paper_ink_points(f: &EdgeField) -> Vec<(f32, f32)> {
+fn collect_interior_paper_ink_points(f: &EdgeField, camera_capture: bool) -> Vec<(f32, f32)> {
     let mut pts = Vec::new();
     if f.w < 24 || f.h < 24 {
         return pts;
@@ -2499,6 +2503,17 @@ fn collect_interior_paper_ink_points(f: &EdgeField) -> Vec<(f32, f32)> {
             if best_ny - yc < min_drop {
                 continue;
             }
+            if camera_capture {
+                // A dark desk next to a bright sheet is not ink on the sheet.
+                let opposite = 2 * idx - best_n_idx;
+                let rgb = [f.sm_r[opposite], f.sm_g[opposite], f.sm_b[opposite]];
+                let opposite_y = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                if opposite_y - yc < min_drop
+                    || chroma_paper_dist(rgb, f.norm_y[opposite], f.paper_rgb) >= 52.0
+                {
+                    continue;
+                }
+            }
             let n_rgb = [f.sm_r[best_n_idx], f.sm_g[best_n_idx], f.sm_b[best_n_idx]];
             if chroma_paper_dist(n_rgb, f.norm_y[best_n_idx], f.paper_rgb) < 52.0 {
                 pts.push(((x as f32) / wf, (y as f32) / hf));
@@ -2508,7 +2523,13 @@ fn collect_interior_paper_ink_points(f: &EdgeField) -> Vec<(f32, f32)> {
     pts
 }
 
-fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -> DetectedDocumentSpread {
+fn detect_document_quad(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    require_gutter: bool,
+    camera_capture: bool,
+) -> DetectedDocumentSpread {
     let fallback_spread = DetectedDocumentSpread {
         full_quad: FULL_IMAGE_QUAD,
         is_two_page: false,
@@ -2529,7 +2550,7 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
 
     let field = EdgeField::from_rgba(work_rgba, ww, wh);
     let ink_pts = if require_gutter {
-        collect_interior_paper_ink_points(&field)
+        collect_interior_paper_ink_points(&field, camera_capture)
     } else {
         Vec::new()
     };
@@ -2638,6 +2659,38 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
         frac >= 0.52
     };
 
+    let camera_fallback = || {
+        if !camera_capture {
+            return fallback_spread.clone();
+        }
+        // Camera pages can fail the spread heuristics even when all four outer edges are visible.
+        let quad = candidates
+            .iter()
+            .filter(|cand| {
+                (0..4).all(|i| {
+                    edge_lies_on_frame_border(cand[i], cand[(i + 1) % 4], ww as f32, wh as f32)
+                        .is_none()
+                })
+            })
+            .filter_map(|cand| evaluate_quad_candidate(cand, &field, false, false))
+            .filter(|(q, _)| {
+                !is_effectively_full_frame(q)
+                    && scanner_paper_support(q, &field).iter().all(|&support| support >= 0.30)
+                    && preserves_content(q)
+            })
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(q, _)| q);
+        match quad {
+            Some(q) => DetectedDocumentSpread {
+                full_quad: q,
+                single_quad: Some(q),
+                confident: true,
+                ..fallback_spread.clone()
+            },
+            None => fallback_spread.clone(),
+        }
+    };
+
     let (selected, score, gutter) = match (best, best_spread) {
         (single, Some((quad, rank, gutter)))
             if single.map(|(_, _, br)| rank + 0.14 >= br).unwrap_or(true) =>
@@ -2671,7 +2724,7 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
                     confident: true,
                 };
             }
-            return fallback_spread;
+            return camera_fallback();
         }
     };
     let snapped = refine_quad_to_ridges(&selected, &field, require_gutter, used_relaxed, score)
@@ -2679,7 +2732,7 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
         .unwrap_or(selected);
     let mut full_quad = regularize_lopsided_quad(&snapped, &field, require_gutter, used_relaxed);
     if !preserves_content(&full_quad) {
-        return fallback_spread;
+        return camera_fallback();
     }
     if gutter.is_none() {
         if let Some(trimmed) = trim_partial_adjacent_page(&full_quad, &field)
@@ -2699,7 +2752,7 @@ fn detect_document_quad(rgba: &[u8], w: usize, h: usize, require_gutter: bool) -
                 confident: true,
             };
         }
-        return fallback_spread;
+        return camera_fallback();
     }
 
     let wf = ww as f32;

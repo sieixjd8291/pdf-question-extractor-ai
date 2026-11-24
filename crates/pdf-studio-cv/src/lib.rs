@@ -188,6 +188,26 @@ mod tests {
     }
 
     #[test]
+    fn camera_crop_finds_a_sheet_and_leaves_blank_frames_uncropped() {
+        use super::edge_detector::detect_camera_crop_rgba;
+
+        let sheet = scanner_fixture(|x, y| {
+            if (70..250).contains(&x) && (34..226).contains(&y) {
+                [240, 237, 232, 255]
+            } else {
+                [45, 35, 30, 255]
+            }
+        });
+        let found = detect_camera_crop_rgba(&sheet, SCANNER_FIXTURE_WIDTH, SCANNER_FIXTURE_HEIGHT);
+        assert!(found.confident && !found.is_two_page, "{found:?}");
+        check_scanner_bounds(found.full_quad, 70, 34, 250, 226);
+
+        let blank = scanner_fixture(|_, _| [210, 210, 210, 255]);
+        let found = detect_camera_crop_rgba(&blank, SCANNER_FIXTURE_WIDTH, SCANNER_FIXTURE_HEIGHT);
+        assert!(!found.confident && found.single_quad.is_none(), "{found:?}");
+    }
+
+    #[test]
     fn scanner_keeps_both_facing_pages_in_one_crop() {
         let rgba = scanner_fixture(|x, y| {
             if (40..280).contains(&x) && (52..208).contains(&y) && !(154..166).contains(&x) {
