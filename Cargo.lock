@@ -1548,7 +1548,6 @@ dependencies = [
  "hex",
  "http-body-util",
  "pdf-studio-core",
- "pdf-studio-orient",
  "regex",
  "reqwest",
  "serde",
