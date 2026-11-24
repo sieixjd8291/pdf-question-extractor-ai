@@ -26,7 +26,7 @@ use pdf_studio_core::types::{
     ActivityEntry, ActivityStatus, AppMode, ExtractionSettings, ScanMargin, ScanPageSize,
     ScanQualityPreset, ToolMode,
 };
-use pdf_studio_cv::edge_detector::detect_scanner_crop_rgba;
+use pdf_studio_cv::edge_detector::{detect_camera_crop_rgba, detect_scanner_crop_rgba};
 use pdf_studio_cv::eraser::{apply_erase_strokes_rgba, EraseMode, ErasePoint, ScanEraseStroke};
 use pdf_studio_cv::filters::{enhance_rgba_pixels, ScanAdjustments, ScanFilterId};
 use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
@@ -187,6 +187,7 @@ struct ScanPageItem {
     height: u32,
     thumb_url: String,
     rotation: u16, // 0 | 90 | 180 | 270
+    camera_capture: bool,
     quad: Option<ScanQuad>,
     auto_detected_quad: Option<ScanQuad>,
     crop_revision: u32,
@@ -812,13 +813,19 @@ fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn detect_crop_for_bytes(jpeg_bytes: &[u8], rotation: u16) -> Option<ScanQuad> {
-    let (rgba, w, h) = decode_rotated_rgba(jpeg_bytes, rotation, 840).ok()?;
-    confident_crop_from_rgba(&rgba, w, h)
+fn detect_crop_for_page(page: &ScanPageItem) -> Option<ScanQuad> {
+    if page.camera_capture {
+        if let Some(quad) = page.auto_detected_quad {
+            return Some(quad);
+        }
+    }
+    let (rgba, w, h) = decode_rotated_rgba(&page.jpeg_bytes, page.rotation, 840).ok()?;
+    confident_crop_from_rgba(&rgba, w, h, page.camera_capture)
 }
 
-fn confident_crop_from_rgba(rgba: &[u8], w: u32, h: u32) -> Option<ScanQuad> {
-    let detection = detect_scanner_crop_rgba(rgba, w as usize, h as usize);
+fn confident_crop_from_rgba(rgba: &[u8], w: u32, h: u32, camera_capture: bool) -> Option<ScanQuad> {
+    let detector = if camera_capture { detect_camera_crop_rgba } else { detect_scanner_crop_rgba };
+    let detection = detector(rgba, w as usize, h as usize);
     if !detection.confident
         || !pdf_studio_cv::warp::is_sane_auto_quad_for_dims(
             &detection.full_quad,
@@ -861,6 +868,7 @@ async fn scan_camera_frame(
             upright_analysis.as_raw(),
             upright_analysis.width(),
             upright_analysis.height(),
+            true,
         )
     } else {
         None
@@ -880,6 +888,7 @@ async fn scan_camera_frame(
         height,
         thumb_url: encode_data_url("image/jpeg", &thumb_bytes),
         rotation: 0,
+        camera_capture: true,
         quad,
         auto_detected_quad: quad,
         crop_revision: 0,
@@ -1778,6 +1787,7 @@ pub fn CamScanner(
                 height: h,
                 thumb_url,
                 rotation,
+                camera_capture: false,
                 quad: None,
                 auto_detected_quad: None,
                 crop_revision: 0,
@@ -1880,7 +1890,7 @@ pub fn CamScanner(
         }
 
         let detected = if auto_crop {
-            confident_crop_from_rgba(analysis.as_raw(), analysis.width(), analysis.height())
+            confident_crop_from_rgba(analysis.as_raw(), analysis.width(), analysis.height(), false)
         } else {
             None
         };
@@ -1923,6 +1933,7 @@ pub fn CamScanner(
             height: out_h,
             thumb_url,
             rotation,
+            camera_capture: false,
             quad: if auto_crop { detected } else { None },
             auto_detected_quad: detected,
             crop_revision: 0,
@@ -2681,7 +2692,7 @@ pub fn CamScanner(
             return;
         }
         busy.set(Some("Detecting page edges…".to_string()));
-        let detected = detect_crop_for_bytes(&cur.jpeg_bytes, cur.rotation);
+        let detected = detect_crop_for_page(&cur);
         busy.set(None);
         if let Some(quad) = detected {
             pages.update(|list| {
@@ -2777,7 +2788,7 @@ pub fn CamScanner(
                     done: false,
                 }));
                 yield_browser_paint().await;
-                if let Some(quad) = detect_crop_for_bytes(&p.jpeg_bytes, p.rotation) {
+                if let Some(quad) = detect_crop_for_page(p) {
                     let mut applied = false;
                     pages.update(|list| {
                         if let Some(item) = list.iter_mut().find(|item| {
@@ -3459,7 +3470,7 @@ pub fn CamScanner(
         let Some(cur) = active_page.get_untracked() else {
             return;
         };
-        if let Some(quad) = detect_crop_for_bytes(&cur.jpeg_bytes, cur.rotation) {
+        if let Some(quad) = detect_crop_for_page(&cur) {
             crop_draft.set(quad);
             crop_manual.set(false);
             snapped_corner.set(None);
