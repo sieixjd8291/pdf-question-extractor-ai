@@ -11,6 +11,7 @@ use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
     close_pdf_document, detect_rgba_orientation_smart, download_bytes,
     encode_data_url, open_pdf_document, preload_orient_model, render_pdf_page_jpeg_bytes_capped,
+    try_neural_orientation,
 };
 use crate::storage::{next_uid, now_ms};
 use crate::supabase::{record_and_sync_activity, use_auth};
@@ -193,6 +194,21 @@ struct ScanPageItem {
     adj: ScanAdjustments,
     eraser: Vec<ScanEraseStroke>,
 }
+
+#[derive(PartialEq)]
+struct ScanExportKey {
+    pages_revision: u64,
+    format: ScanExportFormat,
+    compression: Option<CompressionSettings>,
+    jpeg_quality: u8,
+    jpeg_passthrough: bool,
+    page_size: ScanPageSize,
+    margin_points_bits: u32,
+    stem: String,
+}
+
+type ScanExportOutput = (Vec<u8>, &'static str, String);
+const MAX_CACHED_EXPORT_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct DecodedSourceEntry {
@@ -521,12 +537,15 @@ fn effective_scale(comp: &CompressionSettings, long_edge: u32) -> f32 {
 /// Progressive halving downscale (`resizeSmooth` in `CompressDialog.tsx` lines 45–71) so
 /// large scale reductions stay sharp without single-step aliasing.
 fn resize_rgba_smooth(rgba: &[u8], w: u32, h: u32, scale: f32) -> (Vec<u8>, u32, u32) {
-    if scale >= 0.999 || w == 0 || h == 0 {
-        return (rgba.to_vec(), w, h);
+    resize_owned_rgba_smooth(rgba.to_vec(), w, h, scale)
+}
+
+fn resize_owned_rgba_smooth(rgba: Vec<u8>, w: u32, h: u32, scale: f32) -> (Vec<u8>, u32, u32) {
+    let expected_len = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+    if scale >= 0.999 || w == 0 || h == 0 || expected_len != Some(rgba.len()) {
+        return (rgba, w, h);
     }
-    let Some(base_img) = RgbaImage::from_raw(w, h, rgba.to_vec()) else {
-        return (rgba.to_vec(), w, h);
-    };
+    let base_img = RgbaImage::from_raw(w, h, rgba).expect("validated RGBA length");
     let target_w = ((w as f32) * scale).round().max(1.0) as u32;
     let target_h = ((h as f32) * scale).round().max(1.0) as u32;
     let mut cur = DynamicImage::ImageRgba8(base_img);
@@ -535,7 +554,9 @@ fn resize_rgba_smooth(rgba: &[u8], w: u32, h: u32, scale: f32) -> (Vec<u8>, u32,
         let hh = (cur.height() + 1) / 2;
         cur = cur.resize_exact(hw, hh, FilterType::Triangle);
     }
-    let out = cur.resize_exact(target_w, target_h, FilterType::Lanczos3).to_rgba8();
+    let out = cur
+        .resize_exact(target_w, target_h, FilterType::Lanczos3)
+        .into_rgba8();
     let (ow, oh) = out.dimensions();
     (out.into_raw(), ow, oh)
 }
@@ -604,7 +625,7 @@ fn decode_rotated_rgba(
         270 => img.rotate270(),
         _ => img,
     };
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (rw, rh) = rgba.dimensions();
     Ok((rgba.into_raw(), rw, rh))
 }
@@ -1523,6 +1544,12 @@ pub fn CamScanner(
     let compression = RwSignal::new(Option::<CompressionSettings>::None);
     let busy = RwSignal::new(Option::<String>::None);
     let progress = RwSignal::new(Option::<ProgressBubbleState>::None);
+    let progress_generation = RwSignal::new(0u64);
+    let io_busy = Memo::new(move |_| busy.with(Option::is_some));
+    let pages_revision = Memo::new(move |previous: Option<&u64>| {
+        pages.with(|_| previous.copied().unwrap_or(0).wrapping_add(1))
+    });
+    let last_export = RwSignal::new(None::<(ScanExportKey, Arc<ScanExportOutput>)>);
 
     // Crop mode state
     let crop_mode = RwSignal::new(false);
@@ -1713,32 +1740,27 @@ pub fn CamScanner(
             // PDF.js already renders upright RGB JPEG with no EXIF tag; decode ONCE for dims + thumb.
             let img = image::load_from_memory(&raw_bytes).ok()?;
             let (w, h) = (img.width(), img.height());
-        let (rotation, thumb_img) = if auto_orient {
-            let small = img.resize(768, 768, FilterType::Triangle);
+            let (rotation, thumb_img) = if auto_orient {
+                let small = img.resize(768, 768, FilterType::Triangle);
                 drop(img);
-                let small_rgba = small.to_rgba8();
-                let rot = detect_rgba_orientation_smart(
-                    small_rgba.as_raw(),
-                    small_rgba.width(),
-                    small_rgba.height(),
+                let thumb = small.resize(160, 160, FilterType::Nearest).into_rgba8();
+                let small = small.into_rgba8();
+                let rotation = detect_rgba_orientation_smart(
+                    small.as_raw(),
+                    small.width(),
+                    small.height(),
                 )
                 .await
                 .0;
-                drop(small_rgba);
-                let oriented_small = match rot % 360 {
-                    90 => small.rotate90(),
-                    180 => small.rotate180(),
-                    270 => small.rotate270(),
-                    _ => small,
+                let thumb = match rotation % 360 {
+                    90 => image::imageops::rotate90(&thumb),
+                    180 => image::imageops::rotate180(&thumb),
+                    270 => image::imageops::rotate270(&thumb),
+                    _ => thumb,
                 };
-                let thumb = oriented_small
-                    .resize(160, 160, FilterType::Nearest)
-                    .to_rgba8();
-                (rot, thumb)
+                (rotation, thumb)
             } else {
-                let thumb = img.resize(160, 160, FilterType::Nearest).to_rgba8();
-                drop(img);
-                (0u16, thumb)
+                (0u16, img.resize(160, 160, FilterType::Nearest).into_rgba8())
             };
             let thumb_url = encode_rgba_jpeg(
                 thumb_img.as_raw(),
@@ -1789,16 +1811,16 @@ pub fn CamScanner(
         };
         let mut analysis = img
             .resize(analysis_edge, analysis_edge, FilterType::Triangle)
-            .to_rgba8();
+            .into_rgba8();
         let angle = if auto_orient {
-            let (smart_deg, _, used_neural) = detect_rgba_orientation_smart(
+            let neural = try_neural_orientation(
                 analysis.as_raw(),
                 analysis.width(),
                 analysis.height(),
             )
             .await;
-            if used_neural {
-                smart_deg
+            if let Some((angle, _)) = neural.filter(|(_, confidence)| *confidence >= 0.45) {
+                angle
             } else {
                 let opts = pdf_studio_orient::OrientationEngineOptions {
                     return_rotated_buffer: false,
@@ -2030,6 +2052,8 @@ pub fn CamScanner(
 
         wasm_bindgen_futures::spawn_local(async move {
             is_importing.set(true);
+            let generation = progress_generation.get_untracked().wrapping_add(1);
+            progress_generation.set(generation);
             let total_files = files.len();
             progress.set(Some(ProgressBubbleState {
                 kind_import: true,
@@ -2265,7 +2289,9 @@ pub fn CamScanner(
             }
             if let Some(win) = web_sys::window() {
                 let cb = Closure::once_into_js(move || {
-                    progress.set(None);
+                    if progress_generation.try_get_untracked() == Some(generation) {
+                        progress.set(None);
+                    }
                 });
                 let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.unchecked_ref(),
@@ -2390,7 +2416,7 @@ pub fn CamScanner(
     Effect::new(move |_| {
         let screen = current_screen.get();
         let in_subtool = screen == ScannerScreen::Editor && (erase_mode.get() || crop_mode.get());
-        let importing_now = is_importing.get();
+        let processing_io = is_importing.get() || io_busy.get();
         let snapshot = pages.get();
         let my_gen = thumbs_generation.get_untracked().wrapping_add(1);
         thumbs_generation.set(my_gen);
@@ -2403,7 +2429,7 @@ pub fn CamScanner(
                 processed_thumbs.set(HashMap::new());
                 return;
             }
-            if in_subtool || importing_now {
+            if in_subtool || processing_io {
                 return;
             }
             let cb = Closure::once_into_js(move || {
@@ -2418,7 +2444,10 @@ pub fn CamScanner(
                         map.retain(|k, _| current_ids.contains(k));
                     });
                     for p in snapshot {
-                        if thumbs_generation.get_untracked() != my_gen || is_importing.get_untracked() {
+                        if thumbs_generation.get_untracked() != my_gen
+                            || is_importing.get_untracked()
+                            || io_busy.get_untracked()
+                        {
                             return;
                         }
                         let sig = page_render_sig(&p);
@@ -4435,12 +4464,77 @@ pub fn CamScanner(
         let margin_pt = margin_points(st.scan_margin.unwrap_or(ScanMargin::None));
         let stem = safe_file_name(&doc_name.get_untracked());
         let current_uid = auth.user.get_untracked().map(|u| u.uid);
+        let cache_key = ScanExportKey {
+            pages_revision: pages_revision.get_untracked(),
+            format: fmt,
+            compression: comp,
+            jpeg_quality: jpeg_q,
+            jpeg_passthrough: allow_jpeg_passthrough,
+            page_size,
+            margin_points_bits: margin_pt.to_bits(),
+            stem: stem.clone(),
+        };
+        let cached = last_export.with_untracked(|slot| {
+            slot.as_ref()
+                .filter(|(key, _)| key == &cache_key)
+                .map(|(_, output)| Arc::clone(output))
+        });
+        busy.set(Some("Rendering pages…".to_string()));
+        let generation = progress_generation.get_untracked().wrapping_add(1);
+        progress_generation.set(generation);
 
         wasm_bindgen_futures::spawn_local(async move {
             let started = now_ms();
             let n = snapshot.len();
             let label = fmt.upper_label().to_string();
-            busy.set(Some("Rendering pages…".to_string()));
+            let finish_export = |(bytes, mime, filename): &ScanExportOutput| {
+                if let Err(error) = download_bytes(bytes, mime, filename) {
+                    toast.error(format!("Export failed: {error}"));
+                    progress.set(None);
+                    return;
+                }
+                progress.set(Some(ProgressBubbleState {
+                    kind_import: false,
+                    format_label: label.clone(),
+                    message: format!("Downloading {filename}"),
+                    percent: 100,
+                    done: true,
+                }));
+                toast.success(format!(
+                    "Exported {n} page{} as {label}.",
+                    if n == 1 { "" } else { "s" }
+                ));
+                record_and_sync_activity(
+                    ActivityEntry {
+                        id: next_uid("act"),
+                        mode: ToolMode::CamScanner,
+                        file_name: filename.clone(),
+                        timestamp: now_ms(),
+                        page_count: Some(n as u32),
+                        item_count: Some(n as u32),
+                        duration_ms: Some(now_ms().saturating_sub(started)),
+                        status: ActivityStatus::Success,
+                    },
+                    current_uid,
+                );
+                if let Some(win) = web_sys::window() {
+                    let cb = Closure::once_into_js(move || {
+                        if progress_generation.try_get_untracked() == Some(generation) {
+                            progress.set(None);
+                        }
+                    });
+                    let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                        cb.unchecked_ref(),
+                        1400,
+                    );
+                }
+            };
+            if let Some(output) = cached {
+                finish_export(&output);
+                busy.set(None);
+                return;
+            }
+            last_export.set(None);
             progress.set(Some(ProgressBubbleState {
                 kind_import: false,
                 format_label: label.clone(),
@@ -4503,7 +4597,7 @@ pub fn CamScanner(
                             Ok((rgba, w, h)) => {
                                 if target_edge > 0 && w.max(h) > target_edge {
                                     let sc = (target_edge as f32) / (w.max(h) as f32);
-                                    resize_rgba_smooth(&rgba, w, h, sc)
+                                    resize_owned_rgba_smooth(rgba, w, h, sc)
                                 } else {
                                     (rgba, w, h)
                                 }
@@ -4516,6 +4610,7 @@ pub fn CamScanner(
                             }
                         };
 
+                        maybe_yield_browser_paint(&mut last_yield).await;
                         match PdfImagePage::from_rgba(&out_rgba, ow, oh, 1.0, 1.0, jpeg_q) {
                             Ok(pdf_page) => raw_pdf_pages.push(pdf_page),
                             Err(e) => {
@@ -4540,7 +4635,7 @@ pub fn CamScanner(
                             Ok((rgba, w, h)) => {
                                 if target_edge > 0 && w.max(h) > target_edge {
                                     let sc = (target_edge as f32) / (w.max(h) as f32);
-                                    resize_rgba_smooth(&rgba, w, h, sc)
+                                    resize_owned_rgba_smooth(rgba, w, h, sc)
                                 } else {
                                     (rgba, w, h)
                                 }
@@ -4553,6 +4648,7 @@ pub fn CamScanner(
                             }
                         };
 
+                        maybe_yield_browser_paint(&mut last_yield).await;
                         let encoded_res = if is_png {
                             encode_rgba_png(&out_rgba, ow, oh)
                         } else {
@@ -4681,41 +4777,12 @@ pub fn CamScanner(
                 })();
 
             match export_result {
-                Ok((bytes, mime, filename)) => {
-                    let _ = download_bytes(&bytes, mime, &filename);
-                    progress.set(Some(ProgressBubbleState {
-                        kind_import: false,
-                        format_label: label.clone(),
-                        message: format!("Downloading {filename}"),
-                        percent: 100,
-                        done: true,
-                    }));
-                    toast.success(format!(
-                        "Exported {n} page{} as {label}.",
-                        if n == 1 { "" } else { "s" }
-                    ));
-                    record_and_sync_activity(
-                        ActivityEntry {
-                            id: next_uid("act"),
-                            mode: ToolMode::CamScanner,
-                            file_name: filename,
-                            timestamp: now_ms(),
-                            page_count: Some(n as u32),
-                            item_count: Some(n as u32),
-                            duration_ms: Some(now_ms().saturating_sub(started)),
-                            status: ActivityStatus::Success,
-                        },
-                        current_uid,
-                    );
-                    if let Some(win) = web_sys::window() {
-                        let cb = Closure::once_into_js(move || {
-                            progress.set(None);
-                        });
-                        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                            cb.unchecked_ref(),
-                            1400,
-                        );
+                Ok(output) => {
+                    let output = Arc::new(output);
+                    if output.0.len() <= MAX_CACHED_EXPORT_BYTES {
+                        last_export.set(Some((cache_key, Arc::clone(&output))));
                     }
+                    finish_export(&output);
                 }
                 Err(e) => {
                     toast.error(format!("Export failed: {e}"));
@@ -4790,7 +4857,7 @@ pub fn CamScanner(
                 if let Ok((raw_rgba, rw, rh)) = render_scan_page_rgba_export(p, target_edge) {
                     let (rgba, w, h) = if target_edge > 0 && rw.max(rh) > target_edge {
                         let sc = (target_edge as f32) / (rw.max(rh) as f32);
-                        resize_rgba_smooth(&raw_rgba, rw, rh, sc)
+                        resize_owned_rgba_smooth(raw_rgba, rw, rh, sc)
                     } else {
                         (raw_rgba, rw, rh)
                     };

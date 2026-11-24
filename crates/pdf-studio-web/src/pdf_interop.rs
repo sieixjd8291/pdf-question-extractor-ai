@@ -442,7 +442,7 @@ pub fn preload_orient_model() {
     }
 }
 
-async fn try_neural_orientation(rgba: &[u8], width: u32, height: u32) -> Option<(u16, f64)> {
+pub(crate) async fn try_neural_orientation(rgba: &[u8], width: u32, height: u32) -> Option<(u16, f64)> {
     let win = web_sys::window()?;
     let bridge = js_sys::Reflect::get(&win, &JsValue::from_str("__pdfStudioOrientBridge")).ok()?;
     if bridge.is_undefined() || bridge.is_null() {
