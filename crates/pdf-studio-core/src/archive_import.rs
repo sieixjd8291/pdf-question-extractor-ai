@@ -241,9 +241,32 @@ fn build_code_entry(raw_path: &str, raw_bytes: &[u8]) -> Option<ExtractedCodeFil
     })
 }
 
-/// Pure-Rust PKZIP reader returning `(raw_entry_name, decoded_bytes)` for all non-directory,
-/// non-ignored entries (supports Stored method 0 and Deflate method 8 via Central Directory).
-pub fn extract_zip_raw_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub struct RawZipEntry<'a> {
+    pub name: String,
+    method: u16,
+    compressed: &'a [u8],
+    size: u32,
+}
+
+impl RawZipEntry<'_> {
+    pub fn read(&self) -> Option<Vec<u8>> {
+        match self.method {
+            0 if self.compressed.len() == self.size as usize => Some(self.compressed.to_vec()),
+            8 => {
+                let mut decoded = Vec::new();
+                DeflateDecoder::new(self.compressed)
+                    .take(u64::from(self.size) + 1)
+                    .read_to_end(&mut decoded)
+                    .ok()?;
+                (decoded.len() == self.size as usize).then_some(decoded)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Indexes stored and deflated files without decompressing their payloads.
+pub fn list_zip_raw_entries(bytes: &[u8]) -> Result<Vec<RawZipEntry<'_>>, String> {
     if bytes.len() < 22 {
         return Err("Invalid or truncated ZIP archive.".to_string());
     }
@@ -266,67 +289,61 @@ pub fn extract_zip_raw_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, S
     ]) as usize;
 
     let mut raw_out = Vec::new();
-    let mut pos = cd_offset;
+    let mut directory = bytes.get(cd_offset..).unwrap_or_default();
     for _ in 0..total_entries {
-        if pos + 46 > bytes.len() || bytes[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+        if directory.len() < 46 || directory[..4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
-        let method = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
-        let comp_size = u32::from_le_bytes([
-            bytes[pos + 20],
-            bytes[pos + 21],
-            bytes[pos + 22],
-            bytes[pos + 23],
-        ]) as usize;
-        let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([bytes[pos + 32], bytes[pos + 33]]) as usize;
-        let local_offset = u32::from_le_bytes([
-            bytes[pos + 42],
-            bytes[pos + 43],
-            bytes[pos + 44],
-            bytes[pos + 45],
-        ]) as usize;
-
-        if pos + 46 + name_len > bytes.len() {
+        let field_u16 = |pos: usize| u16::from_le_bytes([directory[pos], directory[pos + 1]]);
+        let field_u32 = |pos: usize| u32::from_le_bytes(directory[pos..pos + 4].try_into().unwrap());
+        let method = field_u16(10);
+        let comp_size = field_u32(20) as usize;
+        let size = field_u32(24);
+        let name_end = 46 + field_u16(28) as usize;
+        let next = name_end + field_u16(30) as usize + field_u16(32) as usize;
+        let local_offset = field_u32(42) as usize;
+        let Some(remaining) = directory.get(next..) else {
             break;
-        }
-        let raw_name = String::from_utf8_lossy(&bytes[pos + 46..pos + 46 + name_len]).to_string();
-        pos += 46 + name_len + extra_len + comment_len;
-
-        if raw_name.ends_with('/') || is_ignored_path(&raw_name) {
-            continue;
-        }
-        if local_offset + 30 > bytes.len()
-            || bytes[local_offset..local_offset + 4] != [0x50, 0x4b, 0x03, 0x04]
-        {
-            continue;
-        }
-        let l_name_len =
-            u16::from_le_bytes([bytes[local_offset + 26], bytes[local_offset + 27]]) as usize;
-        let l_extra_len =
-            u16::from_le_bytes([bytes[local_offset + 28], bytes[local_offset + 29]]) as usize;
-        let data_start = local_offset + 30 + l_name_len + l_extra_len;
-        if data_start + comp_size > bytes.len() {
-            continue;
-        }
-        let slice = &bytes[data_start..data_start + comp_size];
-        let decoded_bytes = match method {
-            0 => slice.to_vec(),
-            8 => {
-                let mut decoder = DeflateDecoder::new(slice);
-                let mut buf = Vec::new();
-                if decoder.read_to_end(&mut buf).is_err() {
-                    continue;
-                }
-                buf
-            }
-            _ => continue,
         };
-        raw_out.push((raw_name, decoded_bytes));
+        let name = String::from_utf8_lossy(&directory[46..name_end]);
+        directory = remaining;
+
+        if !matches!(method, 0 | 8) || name.ends_with('/') || is_ignored_path(&name) {
+            continue;
+        }
+        let Some(local) = bytes.get(local_offset..) else {
+            continue;
+        };
+        if local.len() < 30 || local[..4] != [0x50, 0x4b, 0x03, 0x04] {
+            continue;
+        }
+        let name_len = u16::from_le_bytes([local[26], local[27]]) as usize;
+        let extra_len = u16::from_le_bytes([local[28], local[29]]) as usize;
+        let Some(compressed) = local
+            .get(30 + name_len + extra_len..)
+            .and_then(|data| data.get(..comp_size))
+        else {
+            continue;
+        };
+        raw_out.push(RawZipEntry {
+            name: name.into_owned(),
+            method,
+            compressed,
+            size,
+        });
     }
 
     Ok(raw_out)
+}
+
+pub fn extract_zip_raw_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    Ok(list_zip_raw_entries(bytes)?
+        .into_iter()
+        .filter_map(|entry| {
+            let bytes = entry.read()?;
+            Some((entry.name, bytes))
+        })
+        .collect())
 }
 
 /// Pure-Rust PKZIP reader supporting Stored (method 0) and Deflate (method 8) entries via Central Directory.
@@ -638,6 +655,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_entry_reads_stored_and_deflated_payloads() {
+        use std::io::Write;
+
+        let data = b"page contents";
+        let stored = RawZipEntry {
+            name: "page.jpg".into(),
+            method: 0,
+            compressed: data,
+            size: data.len() as u32,
+        };
+        assert_eq!(stored.read().as_deref(), Some(data.as_slice()));
+
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut deflated = RawZipEntry { method: 8, compressed: &compressed, ..stored };
+        assert_eq!(deflated.read().as_deref(), Some(data.as_slice()));
+        deflated.size -= 1;
+        assert!(deflated.read().is_none());
+    }
 
     #[test]
     fn analyzes_and_integrates_extracted_files_into_multi_project_folder() {
