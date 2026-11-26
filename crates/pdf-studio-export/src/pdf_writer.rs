@@ -306,8 +306,8 @@ mod tests {
     fn mixed_jpeg_payloads_match_legacy_pdf_bytes() {
         fn page<Jpeg>(jpeg_bytes: Jpeg, pixel_width: u32, pixel_height: u32) -> PdfImagePage<Jpeg> {
             PdfImagePage {
-                width_pt: 595.28,
-                height_pt: 841.89,
+                width_pt: 612.0,
+                height_pt: 792.0,
                 pixel_width,
                 pixel_height,
                 jpeg_bytes,
@@ -331,7 +331,19 @@ mod tests {
             &bookmarks,
         );
         assert_eq!(legacy, mixed);
-        assert!(mixed.windows(first.len()).any(|bytes| bytes == first.as_slice()));
-        assert!(mixed.windows(second.len()).any(|bytes| bytes == second.as_slice()));
+        let first_pos = mixed.windows(first.len()).position(|bytes| bytes == first.as_slice()).unwrap();
+        let second_pos = mixed.windows(second.len()).position(|bytes| bytes == second.as_slice()).unwrap();
+        assert!(first_pos < second_pos);
+
+        let pdf = String::from_utf8_lossy(&mixed);
+        assert_eq!(pdf.matches("/MediaBox [0 0 612.000 792.000]").count(), 2);
+        assert!(pdf.contains("576.000 0 0 384.000 18.000 204.000 cm"));
+        assert!(pdf.contains("504.000 0 0 756.000 54.000 18.000 cm"));
+        assert!(pdf.contains(r"/Title (Page \(2\))"));
+        assert!(pdf.contains("/Dest [6 0 R /Fit]"));
+
+        let (_, trailer) = pdf.rsplit_once("\nstartxref\n").unwrap();
+        let xref_offset: usize = trailer.lines().next().unwrap().parse().unwrap();
+        assert!(mixed[xref_offset..].starts_with(b"xref\n0 11\n"));
     }
 }

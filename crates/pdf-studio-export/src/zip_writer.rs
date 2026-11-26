@@ -164,8 +164,12 @@ mod tests {
         writer.add_file("scan/page2.jpg", b"second");
         let archive = writer.finish();
         let name = b"scan/page1.jpg";
+        let second_name = b"scan/page2.jpg";
+        let second_data = b"second";
         let second_offset = 30 + name.len() + 9;
-        let eocd = &archive[archive.len() - 22..];
+        let central_offset = second_offset + 30 + second_name.len() + second_data.len();
+        let eocd_offset = archive.len() - 22;
+        let eocd = &archive[eocd_offset..];
 
         assert_eq!(&archive[..4], b"PK\x03\x04");
         assert_eq!(&archive[8..10], &[0, 0]);
@@ -173,9 +177,23 @@ mod tests {
         assert_eq!(&archive[30..30 + name.len()], name);
         assert_eq!(&archive[30 + name.len()..second_offset], b"123456789");
         assert_eq!(&archive[second_offset..second_offset + 4], b"PK\x03\x04");
-        assert_eq!(&archive[second_offset + 30..second_offset + 44], b"scan/page2.jpg");
+        let second_name_end = second_offset + 30 + second_name.len();
+        assert_eq!(&archive[second_offset + 30..second_name_end], second_name);
+        assert_eq!(&archive[second_name_end..central_offset], second_data);
         assert_eq!(&eocd[..4], b"PK\x05\x06");
         assert_eq!(&eocd[10..12], &[2, 0]);
+        assert_eq!(&eocd[16..20], &(central_offset as u32).to_le_bytes());
+        assert_eq!(&eocd[12..16], &((eocd_offset - central_offset) as u32).to_le_bytes());
+
+        let central_second = central_offset + 46 + name.len();
+        for (offset, file_offset, file_name) in [
+            (central_offset, 0, name),
+            (central_second, second_offset, second_name),
+        ] {
+            assert_eq!(&archive[offset..offset + 4], b"PK\x01\x02");
+            assert_eq!(&archive[offset + 42..offset + 46], &(file_offset as u32).to_le_bytes());
+            assert_eq!(&archive[offset + 46..offset + 46 + file_name.len()], file_name);
+        }
 
         let mut legacy = ZipBuilder::new();
         legacy.add_file("/scan\\page1.jpg", b"123456789".to_vec());

@@ -895,6 +895,24 @@ fn scanner_jpeg_matches_legacy_white_compositing() {
     assert_eq!(scanner, legacy.jpeg_bytes);
 }
 
+fn photo_analysis_rgba(image: &DynamicImage, max_edge: u32) -> RgbaImage {
+    image.thumbnail(max_edge, max_edge).into_rgba8()
+}
+
+#[test]
+fn photo_analysis_thumbnail_preserves_exif_mirroring_and_aspect_ratio() {
+    let left = image::Rgba([32, 64, 96, 255]);
+    let right = image::Rgba([192, 128, 64, 255]);
+    let photo = DynamicImage::ImageRgba8(RgbaImage::from_fn(8, 4, |x, _| {
+        if x < 4 { left } else { right }
+    }));
+    let upright = pdf_studio_orient::apply_exif_orientation(photo, 2);
+    let analysis = photo_analysis_rgba(&upright, 4);
+    assert_eq!(analysis.dimensions(), (4, 2));
+    assert_eq!(*analysis.get_pixel(0, 0), right);
+    assert_eq!(*analysis.get_pixel(3, 1), left);
+}
+
 fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let enc = PngEncoder::new(&mut out);
@@ -1909,9 +1927,7 @@ pub fn CamScanner(
         } else {
             160
         };
-        let mut analysis = img
-            .thumbnail(analysis_edge, analysis_edge)
-            .into_rgba8();
+        let mut analysis = photo_analysis_rgba(&img, analysis_edge);
         let angle = if auto_orient {
             let neural = try_neural_orientation(
                 analysis.as_raw(),
@@ -1948,9 +1964,7 @@ pub fn CamScanner(
                         if matches!(exif_tag, 2 | 4 | 5 | 7) {
                             img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
                             (w, h) = (img.width(), img.height());
-                            analysis = img
-                                .thumbnail(analysis_edge, analysis_edge)
-                                .to_rgba8();
+                            analysis = photo_analysis_rgba(&img, analysis_edge);
                             applied_exif_mirror = true;
                             0
                         } else {
@@ -1962,9 +1976,7 @@ pub fn CamScanner(
         } else if matches!(exif_tag, 2 | 4 | 5 | 7) {
             img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
             (w, h) = (img.width(), img.height());
-            analysis = img
-                .thumbnail(analysis_edge, analysis_edge)
-                .to_rgba8();
+            analysis = photo_analysis_rgba(&img, analysis_edge);
             applied_exif_mirror = true;
             0
         } else {
