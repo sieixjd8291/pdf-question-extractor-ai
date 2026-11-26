@@ -1864,7 +1864,7 @@ pub fn CamScanner(
             160
         };
         let mut analysis = img
-            .resize(analysis_edge, analysis_edge, FilterType::Triangle)
+            .thumbnail(analysis_edge, analysis_edge)
             .into_rgba8();
         let angle = if auto_orient {
             let neural = try_neural_orientation(
@@ -1903,7 +1903,7 @@ pub fn CamScanner(
                             img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
                             (w, h) = (img.width(), img.height());
                             analysis = img
-                                .resize(analysis_edge, analysis_edge, FilterType::Triangle)
+                                .thumbnail(analysis_edge, analysis_edge)
                                 .to_rgba8();
                             applied_exif_mirror = true;
                             0
@@ -1917,7 +1917,7 @@ pub fn CamScanner(
             img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
             (w, h) = (img.width(), img.height());
             analysis = img
-                .resize(analysis_edge, analysis_edge, FilterType::Triangle)
+                .thumbnail(analysis_edge, analysis_edge)
                 .to_rgba8();
             applied_exif_mirror = true;
             0
@@ -4473,23 +4473,32 @@ pub fn CamScanner(
         h: u32,
         quality: u8,
     ) -> Result<Vec<u8>, String> {
-        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-        for px in rgba.chunks_exact(4) {
-            if px[3] == 255 {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            } else {
-                let a = (px[3] as f32) / 255.0;
-                let inv = 255.0 * (1.0 - a);
-                rgb.push(((px[0] as f32) * a + inv).round().clamp(0.0, 255.0) as u8);
-                rgb.push(((px[1] as f32) * a + inv).round().clamp(0.0, 255.0) as u8);
-                rgb.push(((px[2] as f32) * a + inv).round().clamp(0.0, 255.0) as u8);
+        let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, rgba)
+            .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
+        struct OnWhite<'a>(image::ImageBuffer<image::Rgba<u8>, &'a [u8]>);
+        impl image::GenericImageView for OnWhite<'_> {
+            type Pixel = image::Rgb<u8>;
+
+            fn dimensions(&self) -> (u32, u32) {
+                self.0.dimensions()
+            }
+
+            fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+                let [r, g, b, a] = self.0.get_pixel(x, y).0;
+                if a == 255 {
+                    return image::Rgb([r, g, b]);
+                }
+                let a = u16::from(a);
+                image::Rgb([r, g, b].map(|channel| {
+                    let dark = u16::from(255 - channel) * a;
+                    255 - ((dark + 127) / 255) as u8
+                }))
             }
         }
+
         let mut out = Vec::new();
         let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 100));
-        enc.encode(&rgb, w, h, ColorType::Rgb8.into())
+        enc.encode_image(&OnWhite(image))
             .map_err(|e| format!("JPEG encode failed: {e}"))?;
         Ok(out)
     }
