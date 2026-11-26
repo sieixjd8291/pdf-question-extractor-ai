@@ -1420,15 +1420,17 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 
 @media (max-width: 720px) {
-  .header-inner { padding: 8px 10px; flex-wrap: wrap; row-gap: 6px; column-gap: 8px; }
-  .brand { min-width: 0; overflow: hidden; flex: 1 1 auto; }
-  .brand > div { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .header-inner { min-height: 40px; padding: 4px 10px; flex-wrap: nowrap; row-gap: 4px; column-gap: 6px; }
+  .brand { min-width: 0; overflow: hidden; flex: 1 1 auto; gap: 6px; }
+  .brand > div { font-size: 13.5px; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .brand small { display: none; }
-  .brand-icon { width: 28px; height: 28px; flex-shrink: 0; }
-  .header-actions { flex: 0 0 auto; gap: 4px; }
-  .mode-nav { width: auto; max-width: none; min-width: 0; flex-shrink: 0; }
-  .mode-nav button { min-width: 0; min-height: 32px; gap: 5px; padding: 0 10px; font-size: 12.5px; }
-  .header-actions .icon-button { min-width: 34px; min-height: 34px; width: 34px; height: 34px; }
+  .brand-icon { width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0; }
+  .brand-icon svg { width: 14px; height: 14px; }
+  .header-actions { flex: 0 0 auto; gap: 2px; }
+  .segmented.mode-nav { width: auto; max-width: none; min-width: 0; flex-shrink: 0; padding: 2px; border-radius: 8px; }
+  .segmented.mode-nav button { min-width: 0; min-height: 28px; height: 28px; gap: 4px; padding: 2px 8px; font-size: 12px; border-radius: 6px; }
+  .header-actions .icon-button { min-width: 30px; min-height: 30px; width: 30px; height: 30px; }
+  .header-actions .btn-sm { min-height: 28px; padding: 2px 8px; font-size: 12px; }
   .latex-toolbar { row-gap: 8px; }
   /* Each toolbar group gets its own full-width row and wraps internally
      instead of squeezing sideways past the screen edge */
@@ -4549,19 +4551,40 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     padding: 6px;
   }
   .scanner-page.editor-mode:is(.crop-active, .erase-active) .scanner-preview-col {
-    flex: 1 1 auto;
+    flex: 1 1 0;
     min-height: 0;
-    gap: 4px;
+    gap: 3px;
     overflow: visible;
   }
   .scanner-page.editor-mode:is(.crop-active, .erase-active) .scanner-canvas-wrap {
-    flex: 1 1 0px;
-    min-height: clamp(180px, 54dvh, 520px);
+    flex: 1 1 0;
+    min-height: 0;
     padding: 4px;
   }
   .scanner-page.editor-mode.crop-active .scanner-canvas-wrap {
-    padding: 10px;
+    padding: 6px;
     overflow: visible;
+  }
+  .scanner-page.editor-mode:is(.crop-active, .erase-active) .scanner-toolbar {
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+  }
+  .scanner-page.editor-mode:is(.crop-active, .erase-active) .scanner-toolbar .scanner-mode-chip {
+    min-height: 28px;
+    height: 28px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+  .scanner-page.editor-mode:is(.crop-active, .erase-active) .scanner-toolbar button.scanner-rename-btn-compact {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    inline-size: 28px;
+    block-size: 28px;
+    min-inline-size: 28px;
+    min-block-size: 28px;
   }
   .scanner-page.editor-mode .scanner-strip { order: 2; flex-shrink: 0; }
   .scanner-page.editor-mode .scanner-side { order: 3; display: none; }
@@ -4817,8 +4840,12 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .scanner-page.editor-mode.erase-active {
     --scanner-inset-left: max(4px, env(safe-area-inset-left));
     --scanner-inset-right: max(4px, env(safe-area-inset-right));
-    padding: 4px var(--scanner-inset-right) calc(6px + env(safe-area-inset-bottom)) var(--scanner-inset-left);
-    gap: 4px;
+    flex: 1 1 0;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+    padding: 2px var(--scanner-inset-right) calc(4px + env(safe-area-inset-bottom)) var(--scanner-inset-left);
+    gap: 2px;
   }
   .bar-btn {
     flex: 1; min-width: 0; min-height: 54px;
