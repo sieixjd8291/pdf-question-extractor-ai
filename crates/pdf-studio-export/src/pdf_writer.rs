@@ -1,6 +1,7 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::ColorType;
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::io::Write;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,12 +13,12 @@ pub struct PdfBookmark {
 }
 
 #[derive(Debug, Clone)]
-pub struct PdfImagePage {
+pub struct PdfImagePage<Jpeg = Vec<u8>> {
     pub width_pt: f32,
     pub height_pt: f32,
     pub pixel_width: u32,
     pub pixel_height: u32,
-    pub jpeg_bytes: Vec<u8>,
+    pub jpeg_bytes: Jpeg,
     /// Optional `[x_pt, y_pt, w_pt, h_pt]` placement box inside `(0, 0, width_pt, height_pt)`.
     /// When `None`, the image fills the full page box.
     pub draw_rect: Option<[f32; 4]>,
@@ -92,9 +93,16 @@ impl PdfImagePage {
         )?
         .with_fitted_placement(margin_pt))
     }
+}
 
+impl<Jpeg> PdfImagePage<Jpeg> {
     /// Fits the embedded image in page points without changing its pixel dimensions or JPEG bytes.
     pub fn with_fitted_placement(mut self, margin_pt: f32) -> Self {
+        self.fit_placement(margin_pt);
+        self
+    }
+
+    pub fn fit_placement(&mut self, margin_pt: f32) {
         let avail_w = (self.width_pt - margin_pt * 2.0).max(1.0);
         let avail_h = (self.height_pt - margin_pt * 2.0).max(1.0);
         let pw = self.pixel_width.max(1) as f32;
@@ -105,7 +113,6 @@ impl PdfImagePage {
         let dx = (self.width_pt - dw) * 0.5;
         let dy = (self.height_pt - dh) * 0.5;
         self.draw_rect = Some([dx, dy, dw, dh]);
-        self
     }
 }
 
@@ -127,6 +134,31 @@ fn escape_pdf_string(s: &str) -> String {
 /// Generates a standards-compliant `%PDF-1.4` binary document containing embedded JPEG
 /// full-bleed or custom-point pages plus optional Chapter Outlines (Bookmarks).
 pub fn build_pdf_from_pages(pages: &[PdfImagePage], bookmarks: &[PdfBookmark]) -> Vec<u8> {
+    write_pdf::<Vec<u8>, _>(pages.iter(), pdf_capacity(pages), bookmarks)
+}
+
+/// Consumes the page list, releasing each owned JPEG after it is embedded.
+pub fn build_pdf_from_owned_pages<Jpeg: AsRef<[u8]>>(
+    pages: Vec<PdfImagePage<Jpeg>>,
+    bookmarks: &[PdfBookmark],
+) -> Vec<u8> {
+    let capacity = pdf_capacity(&pages);
+    write_pdf::<Jpeg, _>(pages.into_iter(), capacity, bookmarks)
+}
+
+fn pdf_capacity<Jpeg: AsRef<[u8]>>(pages: &[PdfImagePage<Jpeg>]) -> usize {
+    pages
+        .iter()
+        .map(|page| page.jpeg_bytes.as_ref().len() + 512)
+        .sum::<usize>()
+        + 2048
+}
+
+fn write_pdf<Jpeg: AsRef<[u8]>, Page: Borrow<PdfImagePage<Jpeg>>>(
+    pages: impl ExactSizeIterator<Item = Page>,
+    capacity: usize,
+    bookmarks: &[PdfBookmark],
+) -> Vec<u8> {
     // Object ID allocation:
     // 1: Catalog
     // 2: Pages root
@@ -144,9 +176,7 @@ pub fn build_pdf_from_pages(pages: &[PdfImagePage], bookmarks: &[PdfBookmark]) -
     let outlines_root_id = 3 + n_pages * 3;
     let total_objects = 2 + n_pages * 3 + if has_outlines { 1 + valid_bookmarks.len() } else { 0 };
 
-    let mut out: Vec<u8> = Vec::with_capacity(
-        pages.iter().map(|p| p.jpeg_bytes.len() + 512).sum::<usize>() + 2048,
-    );
+    let mut out: Vec<u8> = Vec::with_capacity(capacity);
     out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
     let mut offsets = vec![0usize; total_objects + 1];
@@ -175,7 +205,9 @@ pub fn build_pdf_from_pages(pages: &[PdfImagePage], bookmarks: &[PdfBookmark]) -
     );
 
     // Per-page objects
-    for (i, page) in pages.iter().enumerate() {
+    for (i, source_page) in pages.enumerate() {
+        let page: &PdfImagePage<Jpeg> = source_page.borrow();
+        let jpeg = page.jpeg_bytes.as_ref();
         let page_id = 3 + i * 3;
         let content_id = 4 + i * 3;
         let img_id = 5 + i * 3;
@@ -210,9 +242,9 @@ pub fn build_pdf_from_pages(pages: &[PdfImagePage], bookmarks: &[PdfBookmark]) -
             "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
             page.pixel_width,
             page.pixel_height,
-            page.jpeg_bytes.len()
+            jpeg.len()
         );
-        out.extend_from_slice(&page.jpeg_bytes);
+        out.extend_from_slice(jpeg);
         out.extend_from_slice(b"\nendstream\nendobj\n");
     }
 
@@ -263,4 +295,43 @@ pub fn build_pdf_from_pages(pages: &[PdfImagePage], bookmarks: &[PdfBookmark]) -
     );
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[test]
+    fn mixed_jpeg_payloads_match_legacy_pdf_bytes() {
+        fn page<Jpeg>(jpeg_bytes: Jpeg, pixel_width: u32, pixel_height: u32) -> PdfImagePage<Jpeg> {
+            PdfImagePage {
+                width_pt: 595.28,
+                height_pt: 841.89,
+                pixel_width,
+                pixel_height,
+                jpeg_bytes,
+                draw_rect: None,
+            }
+            .with_fitted_placement(18.0)
+        }
+
+        let first = [0xff, 0xd8, 1, 0xff, 0xd9];
+        let second = [0xff, 0xd8, 2, 3, 0xff, 0xd9];
+        let bookmarks = [PdfBookmark { title: "Page (2)".into(), page_index: 1 }];
+        let legacy = build_pdf_from_pages(
+            &[page(first.to_vec(), 1200, 800), page(second.to_vec(), 800, 1200)],
+            &bookmarks,
+        );
+        let mixed = build_pdf_from_owned_pages(
+            vec![
+                page(Cow::Borrowed(first.as_slice()), 1200, 800),
+                page(Cow::Owned(second.to_vec()), 800, 1200),
+            ],
+            &bookmarks,
+        );
+        assert_eq!(legacy, mixed);
+        assert!(mixed.windows(first.len()).any(|bytes| bytes == first.as_slice()));
+        assert!(mixed.windows(second.len()).any(|bytes| bytes == second.as_slice()));
+    }
 }

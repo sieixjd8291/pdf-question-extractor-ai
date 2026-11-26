@@ -30,7 +30,7 @@ use pdf_studio_cv::edge_detector::{detect_camera_crop_rgba, detect_scanner_crop_
 use pdf_studio_cv::eraser::{apply_erase_strokes_rgba, EraseMode, ErasePoint, ScanEraseStroke};
 use pdf_studio_cv::filters::{enhance_rgba_pixels, ScanAdjustments, ScanFilterId};
 use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
-use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfImagePage};
+use pdf_studio_export::pdf_writer::{build_pdf_from_owned_pages, build_pdf_from_pages, PdfImagePage};
 use pdf_studio_export::zip_writer::StoredZipWriter;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -848,6 +848,51 @@ fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>,
     enc.encode(&rgb, w, h, ColorType::Rgb8.into())
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
     Ok(out)
+}
+
+fn encode_rgba_jpeg_white_bg(rgba: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, rgba)
+        .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
+    struct OnWhite<'a>(image::ImageBuffer<image::Rgba<u8>, &'a [u8]>);
+    impl image::GenericImageView for OnWhite<'_> {
+        type Pixel = image::Rgb<u8>;
+
+        fn dimensions(&self) -> (u32, u32) {
+            self.0.dimensions()
+        }
+
+        fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+            let [r, g, b, a] = self.0.get_pixel(x, y).0;
+            if a == 255 {
+                return image::Rgb([r, g, b]);
+            }
+            let a = u16::from(a);
+            image::Rgb([r, g, b].map(|channel| {
+                let dark = u16::from(255 - channel) * a;
+                255 - ((dark + 127) / 255) as u8
+            }))
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 100));
+    enc.encode_image(&OnWhite(image))
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(out)
+}
+
+#[test]
+fn scanner_jpeg_matches_legacy_white_compositing() {
+    let (w, h) = (19, 17);
+    let rgba: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let channel = i as u8;
+            [channel, 255 - channel, channel ^ 0x55, channel.wrapping_mul(47)]
+        })
+        .collect();
+    let legacy = PdfImagePage::from_rgba(&rgba, w, h, 1.0, 1.0, 92).unwrap();
+    let scanner = encode_rgba_jpeg_white_bg(&rgba, w, h, 92).unwrap();
+    assert_eq!(scanner, legacy.jpeg_bytes);
 }
 
 fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
@@ -4471,42 +4516,6 @@ pub fn CamScanner(
             && p.eraser.is_empty()
     }
 
-    fn encode_rgba_jpeg_white_bg(
-        rgba: &[u8],
-        w: u32,
-        h: u32,
-        quality: u8,
-    ) -> Result<Vec<u8>, String> {
-        let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, rgba)
-            .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
-        struct OnWhite<'a>(image::ImageBuffer<image::Rgba<u8>, &'a [u8]>);
-        impl image::GenericImageView for OnWhite<'_> {
-            type Pixel = image::Rgb<u8>;
-
-            fn dimensions(&self) -> (u32, u32) {
-                self.0.dimensions()
-            }
-
-            fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
-                let [r, g, b, a] = self.0.get_pixel(x, y).0;
-                if a == 255 {
-                    return image::Rgb([r, g, b]);
-                }
-                let a = u16::from(a);
-                image::Rgb([r, g, b].map(|channel| {
-                    let dark = u16::from(255 - channel) * a;
-                    255 - ((dark + 127) / 255) as u8
-                }))
-            }
-        }
-
-        let mut out = Vec::new();
-        let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 100));
-        enc.encode_image(&OnWhite(image))
-            .map_err(|e| format!("JPEG encode failed: {e}"))?;
-        Ok(out)
-    }
-
     let run_export = move |fmt: ScanExportFormat| {
         let snapshot = pages.get_untracked();
         if snapshot.is_empty() || busy.get_untracked().is_some() {
@@ -4613,7 +4622,7 @@ pub fn CamScanner(
             yield_browser_paint().await;
             let mut last_yield = now_ms();
 
-            let mut raw_pdf_pages: Vec<PdfImagePage> = if fmt == ScanExportFormat::Pdf {
+            let mut raw_pdf_pages: Vec<PdfImagePage<Cow<'_, [u8]>>> = if fmt == ScanExportFormat::Pdf {
                 Vec::with_capacity(n)
             } else {
                 Vec::new()
@@ -4660,7 +4669,7 @@ pub fn CamScanner(
                                 height_pt: 1.0,
                                 pixel_width: info.width,
                                 pixel_height: info.height,
-                                jpeg_bytes: p.jpeg_bytes[..info.trimmed_len].to_vec(),
+                                jpeg_bytes: Cow::Borrowed(&p.jpeg_bytes[..info.trimmed_len]),
                                 draw_rect: None,
                             });
                             continue;
@@ -4685,8 +4694,15 @@ pub fn CamScanner(
                         };
 
                         maybe_yield_browser_paint(&mut last_yield).await;
-                        match PdfImagePage::from_rgba(&out_rgba, ow, oh, 1.0, 1.0, jpeg_q) {
-                            Ok(pdf_page) => raw_pdf_pages.push(pdf_page),
+                        match encode_rgba_jpeg_white_bg(&out_rgba, ow, oh, jpeg_q) {
+                            Ok(jpeg_bytes) => raw_pdf_pages.push(PdfImagePage {
+                                width_pt: 1.0,
+                                height_pt: 1.0,
+                                pixel_width: ow,
+                                pixel_height: oh,
+                                jpeg_bytes: Cow::Owned(jpeg_bytes),
+                                draw_rect: None,
+                            }),
                             Err(e) => {
                                 toast.error(format!("Page {} encode failed: {e}", i + 1));
                                 busy.set(None);
@@ -4783,8 +4799,7 @@ pub fn CamScanner(
                                     .collect(),
                             );
 
-                            let mut pdf_pages = Vec::with_capacity(raw_pdf_pages.len());
-                            for mut pdf_page in raw_pdf_pages {
+                            for pdf_page in &mut raw_pdf_pages {
                                 let w = pdf_page.pixel_width;
                                 let h = pdf_page.pixel_height;
                                 let img_w_pt = ((w as f32) * 0.75).max(20.0);
@@ -4817,9 +4832,9 @@ pub fn CamScanner(
                                 };
                                 pdf_page.width_pt = page_w;
                                 pdf_page.height_pt = page_h;
-                                pdf_pages.push(pdf_page.with_fitted_placement(margin_pt));
+                                pdf_page.fit_placement(margin_pt);
                             }
-                            let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
+                            let pdf_bytes = build_pdf_from_owned_pages(raw_pdf_pages, &[]);
                             Ok((pdf_bytes, "application/pdf", format!("{stem}.pdf")))
                         }
                         ScanExportFormat::Jpg | ScanExportFormat::Png => {

@@ -152,3 +152,34 @@ impl StoredZipWriter {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_zip_keeps_stored_headers_and_entry_order() {
+        let mut writer = StoredZipWriter::default();
+        writer.add_file("/scan\\page1.jpg", b"123456789");
+        writer.add_file("scan/page2.jpg", b"second");
+        let archive = writer.finish();
+        let name = b"scan/page1.jpg";
+        let second_offset = 30 + name.len() + 9;
+        let eocd = &archive[archive.len() - 22..];
+
+        assert_eq!(&archive[..4], b"PK\x03\x04");
+        assert_eq!(&archive[8..10], &[0, 0]);
+        assert_eq!(&archive[14..18], &0xcbf4_3926u32.to_le_bytes());
+        assert_eq!(&archive[30..30 + name.len()], name);
+        assert_eq!(&archive[30 + name.len()..second_offset], b"123456789");
+        assert_eq!(&archive[second_offset..second_offset + 4], b"PK\x03\x04");
+        assert_eq!(&archive[second_offset + 30..second_offset + 44], b"scan/page2.jpg");
+        assert_eq!(&eocd[..4], b"PK\x05\x06");
+        assert_eq!(&eocd[10..12], &[2, 0]);
+
+        let mut legacy = ZipBuilder::new();
+        legacy.add_file("/scan\\page1.jpg", b"123456789".to_vec());
+        legacy.add_file("scan/page2.jpg", b"second".to_vec());
+        assert_eq!(archive, legacy.finish());
+    }
+}

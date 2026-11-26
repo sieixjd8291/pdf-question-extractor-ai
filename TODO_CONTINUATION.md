@@ -1,18 +1,20 @@
 ## Goal & Requirements
-Speed up CamScanner large PDF/image imports and exports on mobile. Preserve outputs, features, and the Rust-only architecture; do not modify unrelated modes. $1 budget; no browser or production build.
+Speed up CamScanner large PDF/image imports and exports on mobile. Preserve outputs, features, and the Rust-only architecture; do not modify unrelated modes. No browser checks or production builds under the active creditsafe workflow.
 
 ## Task Checklist
-- [ ] Task 1: Optimize CamScanner import/export.
+- [x] Task 1: Optimize CamScanner import/export.
   - [x] Trace image/PDF import and PDF/JPEG/PNG/ZIP export, including shared bridges and writers.
-  - [x] Reduce photo analysis downsampling and avoid the full-size RGB scratch allocation in JPG export (`crates/pdf-studio-web/src/tools/cam_scanner.rs`).
-  - [x] Skip unused PDF outlines and first-page dimensions for direct and ZIP imports; pass direct PDF file bytes to the existing rasterizer without a WASM round trip (`crates/pdf-studio-web/src/{pdf_interop.rs,browser/pdf.rs,tools/cam_scanner.rs}`).
-  - [x] Write multi-image ZIP entries as each page finishes, without keeping a second set of encoded images (`crates/pdf-studio-export/src/zip_writer.rs`, `crates/pdf-studio-web/src/tools/cam_scanner.rs`). Keep single-image output and the legacy ZIP builder API.
-  - [ ] Resume with PDF export packaging: avoid duplicating JPEG passthrough bytes before `build_pdf_from_pages` and avoid keeping encoded inputs longer than needed. Inspect `crates/pdf-studio-export/src/pdf_writer.rs` and the `run_export` closure in `crates/pdf-studio-web/src/tools/cam_scanner.rs`; leave shared callers and PDF layout unchanged.
-  - [ ] Confirm Rust compilation and compare CamScanner outputs, including EXIF/crop, alpha-to-white JPG, PDF sizes/margins, and multi-page ZIP ordering. Benchmark on mobile only with permission to run browser checks.
+  - [x] Reduce photo analysis downsampling and avoid full-size RGB scratch for JPG export (`crates/pdf-studio-web/src/tools/cam_scanner.rs`).
+  - [x] Skip unused PDF metadata for direct and ZIP imports; pass direct PDF bytes to the same rasterizer without a WASM round trip (`crates/pdf-studio-web/src/{pdf_interop.rs,browser/pdf.rs,tools/cam_scanner.rs}`).
+  - [x] Write multi-image ZIP entries page by page while preserving the legacy API and single-image downloads (`crates/pdf-studio-export/src/zip_writer.rs`, `crates/pdf-studio-web/src/tools/cam_scanner.rs`).
+  - [x] Borrow passthrough JPEG streams, avoid full-size RGB scratch on edited PDF pages, fit pages in place, and release owned JPEGs as they are embedded without changing PDF layout or the legacy writer entry point (`crates/pdf-studio-export/src/pdf_writer.rs`, `crates/pdf-studio-web/src/tools/cam_scanner.rs`).
+- [ ] Task 2: Verify compilation and output parity.
+  - [x] Add regression tests for PDF writer byte parity, JPEG white compositing, and ZIP method/CRC/file order (`pdf_writer.rs`, `cam_scanner.rs`, `zip_writer.rs`).
+  - [ ] Run a scoped Rust check when Cargo and the WASM target are available. Run the new tests in CI or when explicitly allowed by the workflow.
+  - [ ] Verify representative EXIF/crop, PDF sizes/margins, and single-image/ZIP output; benchmark large files on mobile only with permission for browser checks.
 
 ## Changes & Verification
-- Photo import keeps original bytes but uses Rust thumbnail downsampling for the analysis image. Verify crop/orientation parity on representative photos because the sampling changed.
-- JPG export passes a white-composited image view to the existing Rust JPEG encoder, avoiding a full RGB scratch buffer. The PDF encoder is unchanged.
-- PDF import still uses the app's existing PDF.js rasterizer; no non-Rust code or dependencies were added.
-- ZIP output retains its original store method, entry names/order, headers and CRC logic. CRC calculation and copying are spread across page processing rather than deferred until the end.
-- Cargo is unavailable in the workspace. The only end-of-turn validation is `git diff --check`; compilation and runtime verification remain pending.
+- `cam_scanner.rs`: Photo analysis uses thumbnail downsampling while preserving originals. The PDF/JPG download paths share the white-compositing view with the existing JPEG encoder. The currently unused share callback is unchanged.
+- `browser/pdf.rs` and `pdf_interop.rs`: Scanner-only PDF opening still uses the existing PDF.js rasterizer. No dependencies or non-Rust source were added.
+- `pdf_writer.rs` and `zip_writer.rs`: Preserve stream layout, JPEG bytes on passthrough, and stored ZIP headers and filenames. Release owned page payloads earlier.
+- Cargo, rustc, and rustup are unavailable on PATH. End-of-turn fallback is `git diff --check`; Rust compilation, tests, and runtime/mobile verification remain pending.
