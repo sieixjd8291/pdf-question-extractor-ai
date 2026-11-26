@@ -3008,12 +3008,13 @@ pub fn CamScanner(
         cancel_erase_raf();
         stroke_pending_pts.update_untracked(|pts| pts.clear());
         stroke_draft.set(None);
-        if let Some(snap_rgba) = pre_stroke_snapshot.get_untracked() {
-            pre_stroke_snapshot.set(None);
+        let mut snapshot = None;
+        pre_stroke_snapshot.update_untracked(|slot| snapshot = slot.take());
+        if let Some(snap_rgba) = snapshot {
             cached_live_rgba.update_untracked(|slot| {
                 if let Some((rgba, _, w, h)) = slot {
                     if snap_rgba.len() == rgba.len() {
-                        rgba.copy_from_slice(&snap_rgba);
+                        *rgba = snap_rgba;
                         if let Some(canvas) = preview_canvas_ref.get_untracked() {
                             paint_rgba_to_canvas(&canvas, rgba, *w, *h);
                         }
@@ -3720,8 +3721,25 @@ pub fn CamScanner(
         let rw = (rect.width() as f32).max(1.0);
         let rh = (rect.height() as f32).max(1.0);
 
+        let update_draft = |first: (QuadCorner, Pt2), second: Option<(QuadCorner, Pt2)>| {
+            let mut draft = crop_draft.get_untracked();
+            let (corner, point) = first;
+            let previous = corner_get(&draft, corner);
+            let mut changed = previous.x != point.x || previous.y != point.y;
+            corner_set(&mut draft, corner, point);
+            if let Some((corner, point)) = second {
+                let previous = corner_get(&draft, corner);
+                changed |= previous.x != point.x || previous.y != point.y;
+                corner_set(&mut draft, corner, point);
+            }
+            if changed {
+                crop_draft.set(draft);
+            }
+        };
         let mark_snapped = |c: QuadCorner| {
-            snapped_corner.set(Some(c));
+            if snapped_corner.get_untracked() != Some(c) {
+                snapped_corner.set(Some(c));
+            }
             if !snap_haptic_fired.get_untracked() {
                 snap_haptic_fired.set(true);
                 trigger_haptic(8);
@@ -3739,7 +3757,7 @@ pub fn CamScanner(
                     // 34px hysteresis release radius (`CamScanner.tsx` line 1953)
                     if let Some(lock) = snap_lock.get_untracked() {
                         if ((raw_x - lock.a.x) * rw).hypot((raw_y - lock.a.y) * rh) <= 34.0 {
-                            crop_draft.update(|q| corner_set(q, corner, lock.a));
+                            update_draft((corner, lock.a), None);
                             mark_snapped(corner);
                             return;
                         }
@@ -3753,15 +3771,17 @@ pub fn CamScanner(
                         let d_px = ((raw_x - target.x) * rw).hypot((raw_y - target.y) * rh);
                         if d_px <= 22.0 {
                             snap_lock.set(Some(SnapLock { a: target, b: None }));
-                            crop_draft.update(|q| corner_set(q, corner, target));
+                            update_draft((corner, target), None);
                             mark_snapped(corner);
                             return;
                         }
                     }
                 }
                 snap_lock.set(None);
-                snapped_corner.set(None);
-                crop_draft.update(|q| corner_set(q, corner, Pt2 { x: raw_x, y: raw_y }));
+                if snapped_corner.get_untracked().is_some() {
+                    snapped_corner.set(None);
+                }
+                update_draft((corner, Pt2 { x: raw_x, y: raw_y }), None);
             }
             CropDragState::Edge {
                 edge,
@@ -3794,10 +3814,7 @@ pub fn CamScanner(
                             let da = ((raw_a.x - lock.a.x) * rw).hypot((raw_a.y - lock.a.y) * rh);
                             let db = ((raw_b.x - lb.x) * rw).hypot((raw_b.y - lb.y) * rh);
                             if da.max(db) <= 34.0 {
-                                crop_draft.update(|q| {
-                                    corner_set(q, ca, lock.a);
-                                    corner_set(q, cb, lb);
-                                });
+                                update_draft((ca, lock.a), Some((cb, lb)));
                                 mark_snapped(ca);
                                 return;
                             }
@@ -3813,21 +3830,17 @@ pub fn CamScanner(
                         let db = ((raw_b.x - sb.x) * rw).hypot((raw_b.y - sb.y) * rh);
                         if da.max(db) <= 22.0 {
                             snap_lock.set(Some(SnapLock { a: sa, b: Some(sb) }));
-                            crop_draft.update(|q| {
-                                corner_set(q, ca, sa);
-                                corner_set(q, cb, sb);
-                            });
+                            update_draft((ca, sa), Some((cb, sb)));
                             mark_snapped(ca);
                             return;
                         }
                     }
                 }
                 snap_lock.set(None);
-                snapped_corner.set(None);
-                crop_draft.update(|q| {
-                    corner_set(q, ca, raw_a);
-                    corner_set(q, cb, raw_b);
-                });
+                if snapped_corner.get_untracked().is_some() {
+                    snapped_corner.set(None);
+                }
+                update_draft((ca, raw_a), Some((cb, raw_b)));
             }
         }
     };
@@ -3905,12 +3918,14 @@ pub fn CamScanner(
             hide_erase_ring();
             return None;
         }
-        let layer = erase_layer_ref.get_untracked()?;
         let ring = erase_ring_ref.get_untracked()?;
         let ring_el = ring.dyn_ref::<web_sys::HtmlElement>()?;
-        let rect = layer.get_bounding_client_rect();
-        let lx = client_x - (rect.left() as f32);
-        let ly = client_y - (rect.top() as f32);
+        let (lx, ly) = if zoom_pct.get_untracked() == 1.0 && pan_xy.get_untracked() == (0.0, 0.0) {
+            (x, y)
+        } else {
+            let rect = erase_layer_ref.get_untracked()?.get_bounding_client_rect();
+            (client_x - rect.left() as f32, client_y - rect.top() as f32)
+        };
         let diam = brush_px.get_untracked() * 2;
         let half = (diam as f32) * 0.5;
         let style = ring_el.style();
@@ -4108,6 +4123,15 @@ pub fn CamScanner(
             schedule_fit_canvas_display(&canvas);
         }
     };
+
+    Effect::new(move |_| {
+        feather_popover_open.get();
+        if erase_mode.get_untracked() && uses_scanner_drawer_layout() {
+            if let Some(canvas) = preview_canvas_ref.get_untracked() {
+                schedule_fit_canvas_display(&canvas);
+            }
+        }
+    });
 
     let brush_feather_px = move || -> f32 {
         // 1:1 port of `0.5 + (1 - brushHardness) * 5.0` (`CamScanner.tsx` line 406)
@@ -5989,6 +6013,7 @@ pub fn CamScanner(
                                                         <button
                                                             type="button"
                                                             aria-pressed=move || (cleanup_brush.get() == EraseMode::Erase).to_string()
+                                                            aria-label="Erase"
                                                             title="Erase unwanted marks or dust"
                                                             class=move || if cleanup_brush.get() == EraseMode::Erase { "scanner-brush-btn active" } else { "scanner-brush-btn" }
                                                             on:click=move |_| cleanup_brush.set(EraseMode::Erase)
@@ -5998,6 +6023,7 @@ pub fn CamScanner(
                                                         <button
                                                             type="button"
                                                             aria-pressed=move || (cleanup_brush.get() == EraseMode::Restore).to_string()
+                                                            aria-label="Restore original pixels"
                                                             title="Restore original pixels"
                                                             class=move || if cleanup_brush.get() == EraseMode::Restore { "scanner-brush-btn active" } else { "scanner-brush-btn" }
                                                             on:click=move |_| cleanup_brush.set(EraseMode::Restore)
@@ -6032,6 +6058,7 @@ pub fn CamScanner(
                                                     <button
                                                         type="button"
                                                         aria-expanded=move || feather_popover_open.get().to_string()
+                                                        aria-label=move || format!("Brush hardness: {}%", (brush_hardness.get() * 100.0).round() as u32)
                                                         class=move || if feather_popover_open.get() {
                                                             "btn quiet btn-sm scanner-hardness-btn active"
                                                         } else {
@@ -6086,6 +6113,7 @@ pub fn CamScanner(
                                                             <button
                                                                 type="button"
                                                                 class="btn quiet btn-sm"
+                                                                aria-label="Undo last stroke"
                                                                 title="Undo last stroke"
                                                                 disabled=move || active_page.with(|p| p.as_ref().map(|item| item.eraser.is_empty()).unwrap_or(true))
                                                                 on:click=move |_| undo_erase_action()
@@ -6095,6 +6123,7 @@ pub fn CamScanner(
                                                             <button
                                                                 type="button"
                                                                 class="btn quiet btn-sm"
+                                                                aria-label="Redo stroke"
                                                                 title="Redo stroke"
                                                                 disabled=move || redo_count.get() == 0
                                                                 on:click=move |_| redo_erase_action()
@@ -6104,6 +6133,7 @@ pub fn CamScanner(
                                                             <button
                                                                 type="button"
                                                                 class="btn quiet btn-sm text-danger"
+                                                                aria-label="Clear all strokes on this page"
                                                                 title="Clear all strokes on this page"
                                                                 disabled=move || active_page.with(|p| p.as_ref().map(|item| item.eraser.is_empty()).unwrap_or(true))
                                                                 on:click=clear_erase
@@ -6111,7 +6141,7 @@ pub fn CamScanner(
                                                                 <Icon kind=IconKind::Trash2 size=13 /><span>"Clear"</span>
                                                             </button>
                                                         </div>
-                                                        <button type="button" class="btn primary btn-sm scanner-erase-done" on:click=exit_erase_mode>
+                                                        <button type="button" class="btn primary btn-sm scanner-erase-done" aria-label="Done" title="Done" on:click=exit_erase_mode>
                                                             <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
                                                         </button>
                                                     </div>
