@@ -5869,15 +5869,7 @@ pub fn CamScanner(
                                         let idx = active_page_index.get() + 1;
                                         let tot = pages.with(|p| p.len());
                                         view! {
-                                            <div class="scanner-crop-actions">
-                                                <div class="scanner-crop-confirm-actions" role="group" aria-label="Crop changes">
-                                                    <button type="button" class="btn quiet btn-sm" on:click=move |_| cancel_crop()>
-                                                        <Icon kind=IconKind::X size=16 /><span>"Cancel"</span>
-                                                    </button>
-                                                    <button type="button" class="btn primary btn-sm scanner-crop-done-btn" on:click=apply_crop>
-                                                        <Icon kind=IconKind::Check size=18 /><span>"Apply crop"</span>
-                                                    </button>
-                                                </div>
+                                            <div class="scanner-crop-actions" role="group" aria-label="Crop controls">
                                                 <div class="scanner-crop-tools" role="group" aria-label="Crop tools">
                                                     <button
                                                         type="button"
@@ -5888,11 +5880,7 @@ pub fn CamScanner(
                                                         } else {
                                                             "Edge snapping is OFF"
                                                         }
-                                                        class=move || if edge_snapping.get() {
-                                                            "btn quiet btn-sm scanner-crop-tool-btn active text-emerald-400"
-                                                        } else {
-                                                            "btn quiet btn-sm scanner-crop-tool-btn opacity-70"
-                                                        }
+                                                        class="btn quiet btn-sm scanner-crop-tool-btn"
                                                         on:click=move |_| edge_snapping.update(|v| *v = !*v)
                                                     >
                                                         <Icon kind=IconKind::Magnet size=14 />
@@ -5931,11 +5919,7 @@ pub fn CamScanner(
                                                     <button
                                                         type="button"
                                                         aria-pressed=move || same_quad(&crop_draft.get(), &FULL_IMAGE_QUAD).to_string()
-                                                        class=move || if same_quad(&crop_draft.get(), &FULL_IMAGE_QUAD) {
-                                                            "btn primary btn-sm scanner-crop-tool-btn active"
-                                                        } else {
-                                                            "btn quiet btn-sm scanner-crop-tool-btn"
-                                                        }
+                                                        class="btn quiet btn-sm scanner-crop-tool-btn"
                                                         title="Use the whole image"
                                                         aria-label="Use the whole image"
                                                         on:click=move |_| {
@@ -5984,6 +5968,14 @@ pub fn CamScanner(
                                                         </button>
                                                     </div>
                                                 })}
+                                                <div class="scanner-crop-confirm-actions" role="group" aria-label="Crop changes">
+                                                    <button type="button" class="btn secondary btn-sm" aria-label="Cancel crop" title="Cancel crop" on:click=move |_| cancel_crop()>
+                                                        <Icon kind=IconKind::X size=18 /><span>"Cancel"</span>
+                                                    </button>
+                                                    <button type="button" class="btn primary btn-sm scanner-crop-done-btn" aria-label="Apply crop" title="Apply crop" on:click=apply_crop>
+                                                        <Icon kind=IconKind::Check size=18 /><span>"Apply crop"</span>
+                                                    </button>
+                                                </div>
                                                 <span class="scanner-crop-hint scanner-detection-status">
                                                     "Drag the corners or focus one and use the arrow keys."
                                                 </span>

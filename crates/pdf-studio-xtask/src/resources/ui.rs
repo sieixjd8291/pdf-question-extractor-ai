@@ -4101,6 +4101,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 }
 .scanner-crop-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .scanner-crop-tool-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.scanner-crop-tools .scanner-crop-tool-btn[aria-pressed="true"] {
+  background: var(--accent-soft); color: var(--accent); border-color: currentColor;
+}
 .scanner-crop-done-btn { font-weight: 600; padding: 6px 16px; }
 .scanner-crop-confirm-actions { display: flex; gap: 8px; }
 .scanner-crop-confirm-actions .btn { min-height: 44px; justify-content: center; }
@@ -4545,7 +4548,12 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     min-height: 160px;
     padding: 6px;
   }
-  .scanner-page.editor-mode.crop-active .scanner-canvas-wrap { padding: 22px; }
+  .scanner-page.editor-mode.crop-active .scanner-preview-col { gap: 6px; overflow: visible; }
+  .scanner-page.editor-mode.crop-active .scanner-canvas-wrap {
+    flex: 1 0 0px;
+    min-height: 160px;
+    padding: 22px;
+  }
   .scanner-page.editor-mode .scanner-strip { order: 2; flex-shrink: 0; }
   .scanner-page.editor-mode .scanner-side { order: 3; display: none; }
   .scanner-page.editor-mode .scanner-side.sheet-open { display: flex; flex-direction: column; gap: 4px; }
@@ -4581,35 +4589,33 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   /* Toolbar is icon-only on phones (app-wide .hide-sm applies): the rename
      pencil, Camera, Add and Rearrange icons then fit one serial row. */
 
-  .scanner-crop-actions { justify-content: center; gap: 6px; padding: 6px; }
-  .scanner-crop-actions .scanner-crop-hint { min-height: 0; text-align: center; font-size: 11px; }
-  .scanner-crop-confirm-actions { flex: 1 0 100%; }
-  .scanner-crop-confirm-actions .btn { flex: 1; }
-  .scanner-crop-confirm-actions .scanner-crop-done-btn { flex: 2; }
+  .scanner-crop-actions { justify-content: space-between; gap: 4px; padding: 4px; }
+  .scanner-crop-actions .scanner-crop-hint {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    min-height: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .scanner-crop-confirm-actions { margin-inline-start: auto; gap: 4px; }
+  .scanner-crop-confirm-actions .btn { padding-inline: 8px; }
+  .scanner-crop-tools {
+    flex: 0 0 100%;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+  }
   .scanner-crop-tool-btn > span { display: none; }
-  .scanner-crop-tools { flex: 1 0 100%; justify-content: center; }
-  .scanner-crop-tool-btn {
-    flex: 0 0 44px;
-    max-width: 48px;
-    height: 44px;
+  .scanner-crop-tools .scanner-crop-tool-btn {
     padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--r-sm);
     background: var(--surface);
     border: 1px solid var(--line);
     color: var(--ink);
-    box-shadow: var(--shadow-xs);
   }
-  .scanner-crop-tool-btn:hover { background: var(--hover); }
-  .scanner-crop-tool-btn.active { background: var(--surface); }
-  .scanner-crop-done-btn {
-    min-height: 44px;
-    font-weight: 600;
-    font-size: 14px;
-    justify-content: center;
-    border-radius: var(--r-md);
+  .scanner-crop-tools .scanner-crop-tool-btn:hover:not([aria-pressed="true"]) { background: var(--hover); }
+  @media (max-width: 350px) {
+    .scanner-crop-confirm-actions .btn > span { display: none; }
   }
   /* Mobile erase toolbar: structured 2-row layout with maximized canvas space */
   .scanner-erase-bar {
