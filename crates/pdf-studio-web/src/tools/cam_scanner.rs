@@ -10,7 +10,7 @@ use crate::components::toast::use_toast;
 use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
     close_pdf_document, detect_rgba_orientation_smart, download_bytes,
-    encode_data_url, open_pdf_document, preload_orient_model, render_pdf_page_jpeg_bytes_capped,
+    encode_data_url, open_raster_pdf_document, preload_orient_model, render_pdf_page_jpeg_bytes_capped,
     try_neural_orientation,
 };
 use crate::storage::{next_uid, now_ms};
@@ -30,8 +30,9 @@ use pdf_studio_cv::edge_detector::{detect_camera_crop_rgba, detect_scanner_crop_
 use pdf_studio_cv::eraser::{apply_erase_strokes_rgba, EraseMode, ErasePoint, ScanEraseStroke};
 use pdf_studio_cv::filters::{enhance_rgba_pixels, ScanAdjustments, ScanFilterId};
 use pdf_studio_cv::warp::{is_sane_quad, warp_quad_rgba, Pt2, ScanQuad};
-use pdf_studio_export::pdf_writer::{build_pdf_from_pages, PdfImagePage};
-use pdf_studio_export::zip_writer::ZipBuilder;
+use pdf_studio_export::pdf_writer::{build_pdf_from_owned_pages, build_pdf_from_pages, PdfImagePage};
+use pdf_studio_export::zip_writer::StoredZipWriter;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use wasm_bindgen::closure::Closure;
@@ -847,6 +848,69 @@ fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>,
     enc.encode(&rgb, w, h, ColorType::Rgb8.into())
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
     Ok(out)
+}
+
+fn encode_rgba_jpeg_white_bg(rgba: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, rgba)
+        .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
+    struct OnWhite<'a>(image::ImageBuffer<image::Rgba<u8>, &'a [u8]>);
+    impl image::GenericImageView for OnWhite<'_> {
+        type Pixel = image::Rgb<u8>;
+
+        fn dimensions(&self) -> (u32, u32) {
+            self.0.dimensions()
+        }
+
+        fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+            let [r, g, b, a] = self.0.get_pixel(x, y).0;
+            if a == 255 {
+                return image::Rgb([r, g, b]);
+            }
+            let a = u16::from(a);
+            image::Rgb([r, g, b].map(|channel| {
+                let dark = u16::from(255 - channel) * a;
+                255 - ((dark + 127) / 255) as u8
+            }))
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 100));
+    enc.encode_image(&OnWhite(image))
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(out)
+}
+
+#[test]
+fn scanner_jpeg_matches_legacy_white_compositing() {
+    let (w, h) = (19, 17);
+    let rgba: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let channel = i as u8;
+            [channel, 255 - channel, channel ^ 0x55, channel.wrapping_mul(47)]
+        })
+        .collect();
+    let legacy = PdfImagePage::from_rgba(&rgba, w, h, 1.0, 1.0, 92).unwrap();
+    let scanner = encode_rgba_jpeg_white_bg(&rgba, w, h, 92).unwrap();
+    assert_eq!(scanner, legacy.jpeg_bytes);
+}
+
+fn photo_analysis_rgba(image: &DynamicImage, max_edge: u32) -> RgbaImage {
+    image.thumbnail(max_edge, max_edge).into_rgba8()
+}
+
+#[test]
+fn photo_analysis_thumbnail_preserves_exif_mirroring_and_aspect_ratio() {
+    let left = image::Rgba([32, 64, 96, 255]);
+    let right = image::Rgba([192, 128, 64, 255]);
+    let photo = DynamicImage::ImageRgba8(RgbaImage::from_fn(8, 4, |x, _| {
+        if x < 4 { left } else { right }
+    }));
+    let upright = pdf_studio_orient::apply_exif_orientation(photo, 2);
+    let analysis = photo_analysis_rgba(&upright, 4);
+    assert_eq!(analysis.dimensions(), (4, 2));
+    assert_eq!(*analysis.get_pixel(0, 0), right);
+    assert_eq!(*analysis.get_pixel(3, 1), left);
 }
 
 fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
@@ -1863,9 +1927,7 @@ pub fn CamScanner(
         } else {
             160
         };
-        let mut analysis = img
-            .resize(analysis_edge, analysis_edge, FilterType::Triangle)
-            .into_rgba8();
+        let mut analysis = photo_analysis_rgba(&img, analysis_edge);
         let angle = if auto_orient {
             let neural = try_neural_orientation(
                 analysis.as_raw(),
@@ -1902,9 +1964,7 @@ pub fn CamScanner(
                         if matches!(exif_tag, 2 | 4 | 5 | 7) {
                             img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
                             (w, h) = (img.width(), img.height());
-                            analysis = img
-                                .resize(analysis_edge, analysis_edge, FilterType::Triangle)
-                                .to_rgba8();
+                            analysis = photo_analysis_rgba(&img, analysis_edge);
                             applied_exif_mirror = true;
                             0
                         } else {
@@ -1916,9 +1976,7 @@ pub fn CamScanner(
         } else if matches!(exif_tag, 2 | 4 | 5 | 7) {
             img = pdf_studio_orient::apply_exif_orientation(img, exif_tag);
             (w, h) = (img.width(), img.height());
-            analysis = img
-                .resize(analysis_edge, analysis_edge, FilterType::Triangle)
-                .to_rgba8();
+            analysis = photo_analysis_rgba(&img, analysis_edge);
             applied_exif_mirror = true;
             0
         } else {
@@ -2152,10 +2210,13 @@ pub fn CamScanner(
                 let Ok(ab) = JsFuture::from(file.array_buffer()).await else {
                     continue;
                 };
-                let bytes = js_sys::Uint8Array::new(&ab).to_vec();
+                let bytes = js_sys::Uint8Array::new(&ab);
+                drop(ab);
 
                 if is_zip {
-                    if let Ok(mut entries) = extract_zip_raw_entries(&bytes) {
+                    let entries = extract_zip_raw_entries(&bytes.to_vec());
+                    drop(bytes);
+                    if let Ok(mut entries) = entries {
                         entries.sort_by(|a, b| a.0.cmp(&b.0));
                         let total_z = entries.len().max(1);
                         for (zi, (entry_name, entry_bytes)) in entries.into_iter().enumerate() {
@@ -2167,10 +2228,10 @@ pub fn CamScanner(
                                 .to_string();
                             let pct = 10 + (((zi + 1) * 85) / total_z) as u8;
                             if elower.ends_with(".pdf") {
-                                let opened = open_pdf_document(&entry_bytes).await;
+                                let data = js_sys::Uint8Array::from(entry_bytes.as_slice());
                                 drop(entry_bytes);
-                                if let Ok(info) = opened {
-                                    let num = info.num_pages.max(1);
+                                if let Ok((handle, num_pages)) = open_raster_pdf_document(data).await {
+                                    let num = num_pages.max(1);
                                     let (eff_edge, eff_q) = if num > 20 {
                                         (pdf_max_edge.min(if high_q { 1600 } else { 1440 }), pdf_jpeg_q.min(0.82))
                                     } else {
@@ -2187,7 +2248,7 @@ pub fn CamScanner(
                                         maybe_yield_browser_paint(&mut last_yield).await;
                                         if let Ok(jpg) =
                                             render_pdf_page_jpeg_bytes_capped(
-                                                info.handle,
+                                                handle,
                                                 p,
                                                 pdf_import_scale,
                                                 eff_edge,
@@ -2212,7 +2273,7 @@ pub fn CamScanner(
                                             }
                                         }
                                     }
-                                    close_pdf_document(info.handle);
+                                    close_pdf_document(handle);
                                 }
                             } else if elower.ends_with(".jpg")
                                 || elower.ends_with(".jpeg")
@@ -2247,10 +2308,8 @@ pub fn CamScanner(
                         }
                     }
                 } else if is_pdf {
-                    let opened = open_pdf_document(&bytes).await;
-                    drop(bytes);
-                    if let Ok(info) = opened {
-                        let num = info.num_pages.max(1);
+                    if let Ok((handle, num_pages)) = open_raster_pdf_document(bytes).await {
+                        let num = num_pages.max(1);
                         let (eff_edge, eff_q) = if num > 20 {
                             (pdf_max_edge.min(if high_q { 1600 } else { 1440 }), pdf_jpeg_q.min(0.82))
                         } else {
@@ -2267,7 +2326,7 @@ pub fn CamScanner(
                             }));
                             maybe_yield_browser_paint(&mut last_yield).await;
                             if let Ok(jpg) = render_pdf_page_jpeg_bytes_capped(
-                                info.handle,
+                                handle,
                                 p,
                                 pdf_import_scale,
                                 eff_edge,
@@ -2293,9 +2352,11 @@ pub fn CamScanner(
                                 }
                             }
                         }
-                        close_pdf_document(info.handle);
+                        close_pdf_document(handle);
                     }
                 } else {
+                    let raw_bytes = bytes.to_vec();
+                    drop(bytes);
                     let pct = 12 + (((fi + 1) * 82) / total_files.max(1)) as u8;
                     progress.set(Some(ProgressBubbleState {
                         kind_import: true,
@@ -2310,7 +2371,7 @@ pub fn CamScanner(
                         .map(|(s, _)| s.to_string())
                         .unwrap_or(fname);
                     if let Some(item) =
-                        ingest_raw_page_bytes(bytes, base_name, auto_orient, auto_crop, false).await
+                        ingest_raw_page_bytes(raw_bytes, base_name, auto_orient, auto_crop, false).await
                     {
                         pending_batch.push(item);
                         added_count += 1;
@@ -4467,33 +4528,6 @@ pub fn CamScanner(
             && p.eraser.is_empty()
     }
 
-    fn encode_rgba_jpeg_white_bg(
-        rgba: &[u8],
-        w: u32,
-        h: u32,
-        quality: u8,
-    ) -> Result<Vec<u8>, String> {
-        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-        for px in rgba.chunks_exact(4) {
-            if px[3] == 255 {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            } else {
-                let a = (px[3] as f32) / 255.0;
-                let inv = 255.0 * (1.0 - a);
-                rgb.push(((px[0] as f32) * a + inv).round().clamp(0.0, 255.0) as u8);
-                rgb.push(((px[1] as f32) * a + inv).round().clamp(0.0, 255.0) as u8);
-                rgb.push(((px[2] as f32) * a + inv).round().clamp(0.0, 255.0) as u8);
-            }
-        }
-        let mut out = Vec::new();
-        let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(10, 100));
-        enc.encode(&rgb, w, h, ColorType::Rgb8.into())
-            .map_err(|e| format!("JPEG encode failed: {e}"))?;
-        Ok(out)
-    }
-
     let run_export = move |fmt: ScanExportFormat| {
         let snapshot = pages.get_untracked();
         if snapshot.is_empty() || busy.get_untracked().is_some() {
@@ -4600,15 +4634,21 @@ pub fn CamScanner(
             yield_browser_paint().await;
             let mut last_yield = now_ms();
 
-            let mut raw_pdf_pages: Vec<PdfImagePage> = if fmt == ScanExportFormat::Pdf {
+            let mut raw_pdf_pages: Vec<PdfImagePage<Cow<'_, [u8]>>> = if fmt == ScanExportFormat::Pdf {
                 Vec::with_capacity(n)
             } else {
                 Vec::new()
             };
-            let mut encoded_images: Vec<Vec<u8>> = if fmt != ScanExportFormat::Pdf {
-                Vec::with_capacity(n)
-            } else {
-                Vec::new()
+            let mut single_image = None;
+            let mut image_archive = (fmt != ScanExportFormat::Pdf && n > 1)
+                .then(StoredZipWriter::default);
+            let mut store_image = |i: usize, data: Cow<'_, [u8]>| {
+                if let Some(zip) = image_archive.as_mut() {
+                    let path = format!("{stem}_page_{:03}.{}", i + 1, fmt.ext());
+                    zip.add_file(&path, &data);
+                } else {
+                    single_image = Some(data.into_owned());
+                }
             };
 
             for (i, p) in snapshot.iter().enumerate() {
@@ -4641,7 +4681,7 @@ pub fn CamScanner(
                                 height_pt: 1.0,
                                 pixel_width: info.width,
                                 pixel_height: info.height,
-                                jpeg_bytes: p.jpeg_bytes[..info.trimmed_len].to_vec(),
+                                jpeg_bytes: Cow::Borrowed(&p.jpeg_bytes[..info.trimmed_len]),
                                 draw_rect: None,
                             });
                             continue;
@@ -4666,8 +4706,15 @@ pub fn CamScanner(
                         };
 
                         maybe_yield_browser_paint(&mut last_yield).await;
-                        match PdfImagePage::from_rgba(&out_rgba, ow, oh, 1.0, 1.0, jpeg_q) {
-                            Ok(pdf_page) => raw_pdf_pages.push(pdf_page),
+                        match encode_rgba_jpeg_white_bg(&out_rgba, ow, oh, jpeg_q) {
+                            Ok(jpeg_bytes) => raw_pdf_pages.push(PdfImagePage {
+                                width_pt: 1.0,
+                                height_pt: 1.0,
+                                pixel_width: ow,
+                                pixel_height: oh,
+                                jpeg_bytes: Cow::Owned(jpeg_bytes),
+                                draw_rect: None,
+                            }),
                             Err(e) => {
                                 toast.error(format!("Page {} encode failed: {e}", i + 1));
                                 busy.set(None);
@@ -4680,7 +4727,7 @@ pub fn CamScanner(
                         let is_png = fmt == ScanExportFormat::Png;
                         if !is_png {
                             if let Some(info) = untouched_jpeg {
-                                encoded_images.push(p.jpeg_bytes[..info.trimmed_len].to_vec());
+                                store_image(i, Cow::Borrowed(&p.jpeg_bytes[..info.trimmed_len]));
                                 continue;
                             }
                         }
@@ -4710,7 +4757,7 @@ pub fn CamScanner(
                             encode_rgba_jpeg_white_bg(&out_rgba, ow, oh, jpeg_q)
                         };
                         match encoded_res {
-                            Ok(bytes) => encoded_images.push(bytes),
+                            Ok(bytes) => store_image(i, Cow::Owned(bytes)),
                             Err(e) => {
                                 toast.error(format!("Page {} encode failed: {e}", i + 1));
                                 busy.set(None);
@@ -4764,8 +4811,7 @@ pub fn CamScanner(
                                     .collect(),
                             );
 
-                            let mut pdf_pages = Vec::with_capacity(raw_pdf_pages.len());
-                            for mut pdf_page in raw_pdf_pages {
+                            for pdf_page in &mut raw_pdf_pages {
                                 let w = pdf_page.pixel_width;
                                 let h = pdf_page.pixel_height;
                                 let img_w_pt = ((w as f32) * 0.75).max(20.0);
@@ -4798,34 +4844,24 @@ pub fn CamScanner(
                                 };
                                 pdf_page.width_pt = page_w;
                                 pdf_page.height_pt = page_h;
-                                pdf_pages.push(pdf_page.with_fitted_placement(margin_pt));
+                                pdf_page.fit_placement(margin_pt);
                             }
-                            let pdf_bytes = build_pdf_from_pages(&pdf_pages, &[]);
+                            let pdf_bytes = build_pdf_from_owned_pages(raw_pdf_pages, &[]);
                             Ok((pdf_bytes, "application/pdf", format!("{stem}.pdf")))
                         }
                         ScanExportFormat::Jpg | ScanExportFormat::Png => {
-                            let is_png = fmt == ScanExportFormat::Png;
                             let ext = fmt.ext();
-                            if encoded_images.len() == 1 {
-                                let bytes = encoded_images
-                                    .into_iter()
-                                    .next()
-                                    .ok_or_else(|| "Missing encoded page".to_string())?;
-                                let mime = if is_png { "image/png" } else { "image/jpeg" };
-                                Ok((bytes, mime, format!("{stem}_page_001.{ext}")))
+                            if let Some(zip) = image_archive {
+                                Ok((zip.finish(), "application/zip", format!("{stem}_{ext}.zip")))
                             } else {
-                                let mut zip = ZipBuilder::new();
-                                for (idx, bytes) in encoded_images.into_iter().enumerate() {
-                                    zip.add_file(
-                                        &format!("{stem}_page_{:03}.{ext}", idx + 1),
-                                        bytes,
-                                    );
-                                }
-                                Ok((
-                                    zip.finish(),
-                                    "application/zip",
-                                    format!("{stem}_{ext}.zip"),
-                                ))
+                                let bytes = single_image
+                                    .ok_or_else(|| "Missing encoded page".to_string())?;
+                                let mime = if fmt == ScanExportFormat::Png {
+                                    "image/png"
+                                } else {
+                                    "image/jpeg"
+                                };
+                                Ok((bytes, mime, format!("{stem}_page_001.{ext}")))
                             }
                         }
                     }

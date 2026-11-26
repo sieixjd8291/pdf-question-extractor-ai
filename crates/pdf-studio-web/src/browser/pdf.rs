@@ -84,19 +84,40 @@ async fn outlines(doc: &JsValue, items: &Array, depth: u32, out: &mut Vec<PdfOut
     }
 }
 
+async fn load_document(data: Uint8Array) -> JsResult<JsValue> {
+    let lib = module().await?;
+    let settings = options(&[
+        ("data", &data),
+        ("cMapUrl", &JsValue::from_str(&format!("{CDN_BASE}/cmaps/"))),
+        ("cMapPacked", &JsValue::TRUE),
+        ("standardFontDataUrl", &JsValue::from_str(&format!("{CDN_BASE}/standard_fonts/"))),
+        ("wasmUrl", &JsValue::from_str(&format!("{CDN_BASE}/wasm/"))),
+    ])?;
+    let task = method(&lib, "getDocument")?.call1(&lib, &settings)?;
+    resolve(get(&task, "promise")?).await
+}
+
+fn register_document(doc: JsValue) -> JsResult<(u32, u32)> {
+    let num_pages = number(&doc, "numPages")? as u32;
+    let handle = NEXT_HANDLE.with(|next| {
+        let handle = next.get();
+        next.set(handle.wrapping_add(1));
+        handle
+    });
+    DOCUMENTS.with(|docs| docs.borrow_mut().insert(handle, doc));
+    Ok((handle, num_pages))
+}
+
+pub(in crate::pdf_interop) async fn open_raster_document(
+    data: Uint8Array,
+) -> Result<(u32, u32), String> {
+    let doc = load_document(data).await.map_err(message)?;
+    register_document(doc).map_err(message)
+}
+
 pub(in crate::pdf_interop) async fn open_document(bytes: &[u8]) -> Result<OpenedPdfInfo, String> {
     async fn open(bytes: &[u8]) -> JsResult<OpenedPdfInfo> {
-        let lib = module().await?;
-        let data = Uint8Array::from(bytes);
-        let settings = options(&[
-            ("data", &data),
-            ("cMapUrl", &JsValue::from_str(&format!("{CDN_BASE}/cmaps/"))),
-            ("cMapPacked", &JsValue::TRUE),
-            ("standardFontDataUrl", &JsValue::from_str(&format!("{CDN_BASE}/standard_fonts/"))),
-            ("wasmUrl", &JsValue::from_str(&format!("{CDN_BASE}/wasm/"))),
-        ])?;
-        let task = method(&lib, "getDocument")?.call1(&lib, &settings)?;
-        let doc = resolve(get(&task, "promise")?).await?;
+        let doc = load_document(Uint8Array::from(bytes)).await?;
         let mut entries = Vec::new();
         if let Ok(result) = async { resolve(method(&doc, "getOutline")?.call0(&doc)?).await }.await {
             if let Ok(raw) = result.dyn_into::<Array>() {
@@ -109,13 +130,7 @@ pub(in crate::pdf_interop) async fn open_document(bytes: &[u8]) -> Result<Opened
         }
         .await
         .unwrap_or((612.0, 792.0));
-        let num_pages = number(&doc, "numPages")? as u32;
-        let handle = NEXT_HANDLE.with(|next| {
-            let handle = next.get();
-            next.set(handle.wrapping_add(1));
-            handle
-        });
-        DOCUMENTS.with(|docs| docs.borrow_mut().insert(handle, doc));
+        let (handle, num_pages) = register_document(doc)?;
         Ok(OpenedPdfInfo { handle, num_pages, base_width, base_height, outlines: entries })
     }
     open(bytes).await.map_err(message)

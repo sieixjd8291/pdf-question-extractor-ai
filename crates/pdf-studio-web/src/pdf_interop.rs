@@ -77,6 +77,10 @@ pub async fn open_pdf_document(bytes: &[u8]) -> Result<OpenedPdfInfo, String> {
     browser::pdf::open_document(bytes).await
 }
 
+pub(crate) async fn open_raster_pdf_document(data: js_sys::Uint8Array) -> Result<(u32, u32), String> {
+    browser::pdf::open_raster_document(data).await
+}
+
 pub fn close_pdf_document(handle: u32) {
     browser::pdf::close_document(handle);
 }
