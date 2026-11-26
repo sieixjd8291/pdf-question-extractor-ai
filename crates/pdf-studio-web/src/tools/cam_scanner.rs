@@ -1244,72 +1244,56 @@ fn ScannerProgressBubble(progress: RwSignal<Option<ProgressBubbleState>>) -> imp
 
 #[component]
 fn CropMagnifier(
-    rgba_source: Signal<Option<(Vec<u8>, u32, u32)>>,
+    source_canvas: NodeRef<html::Canvas>,
+    source_ready: Signal<bool>,
     point: Signal<Option<Pt2>>,
 ) -> impl IntoView {
     let mag_canvas_ref = NodeRef::<html::Canvas>::new();
 
     Effect::new(move |_| {
-        let Some(pt) = point.get() else {
+        let (Some(pt), true, Some(source), Some(canvas)) =
+            (point.get(), source_ready.get(), source_canvas.get(), mag_canvas_ref.get())
+        else {
             return;
         };
-        let Some((rgba, w, h)) = rgba_source.get() else {
-            return;
-        };
-        let Some(canvas) = mag_canvas_ref.get() else {
-            return;
-        };
-        if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+        let (w, h) = (f64::from(source.width()), f64::from(source.height()));
+        if w == 0.0 || h == 0.0 {
             return;
         }
-        let patch = ((w.min(h) as f32) / 24.0).clamp(40.0, 100.0);
-        let cx = pt.x * (w as f32);
-        let cy = pt.y * (h as f32);
-        let half = patch * 0.5;
-        let mut out = vec![52u8; 256 * 256 * 4];
-        for oy in 0..256usize {
-            let sy = (cy - half + ((oy as f32) + 0.5) * (patch / 256.0)).round() as isize;
-            for ox in 0..256usize {
-                let sx = (cx - half + ((ox as f32) + 0.5) * (patch / 256.0)).round() as isize;
-                let dst = (oy * 256 + ox) * 4;
-                if sx >= 0 && sy >= 0 && sx < (w as isize) && sy < (h as isize) {
-                    let src = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
-                    out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
-                } else {
-                    out[dst..dst + 4].copy_from_slice(&[52, 52, 59, 255]);
-                }
-            }
-        }
+        let patch = (w.min(h) / 24.0).clamp(40.0, 100.0);
+        let x = f64::from(pt.x) * w - patch * 0.5;
+        let y = f64::from(pt.y) * h - patch * 0.5;
         if let Some(ctx) = canvas
             .get_context("2d")
             .ok()
             .flatten()
             .and_then(|c| c.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
         {
-            if let Ok(img_data) =
-                web_sys::ImageData::new_with_u8_clamped_array_and_sh(Clamped(&out), 256, 256)
-            {
-                let _ = ctx.put_image_data(&img_data, 0.0, 0.0);
-            }
+            ctx.set_image_smoothing_enabled(false);
+            ctx.set_fill_style_str("#34343b");
+            ctx.fill_rect(0.0, 0.0, 256.0, 256.0);
+            let _ = ctx.draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                &source, x, y, patch, patch, 0.0, 0.0, 256.0, 256.0,
+            );
         }
     });
 
     view! {
-        {move || point.get().map(|pt| {
-            let h_pos = if pt.x > 0.5 { "at-left" } else { "at-right" };
-            let v_pos = if pt.y > 0.5 { "at-top" } else { "at-bottom" };
-            view! {
-                <div
-                    class=format!("scanner-crop-magnifier {h_pos} {v_pos}")
-                    role="img"
-                    aria-label="Magnified original page boundary; crosshair marks the selected corner"
-                >
-                    <canvas node_ref=mag_canvas_ref width="256" height="256" aria-hidden="true" />
-                    <span class="scanner-magnifier-crosshair" aria-hidden="true" />
-                    <span class="scanner-magnifier-label">"Precision view"</span>
-                </div>
+        <div
+            class=move || match point.get() {
+                Some(pt) if pt.x > 0.5 && pt.y > 0.5 => "scanner-crop-magnifier at-left at-top",
+                Some(pt) if pt.x > 0.5 => "scanner-crop-magnifier at-left at-bottom",
+                Some(pt) if pt.y > 0.5 => "scanner-crop-magnifier at-right at-top",
+                _ => "scanner-crop-magnifier at-right at-bottom",
             }
-        })}
+            hidden=move || point.get().is_none()
+            role="img"
+            aria-label="Magnified original page boundary; crosshair marks the selected corner"
+        >
+            <canvas node_ref=mag_canvas_ref width="256" height="256" aria-hidden="true" />
+            <span class="scanner-magnifier-crosshair" aria-hidden="true" />
+            <span class="scanner-magnifier-label">"Precision view"</span>
+        </div>
     }
 }
 
@@ -3592,7 +3576,7 @@ pub fn CamScanner(
     };
 
     let on_crop_pointer_down = move |ev: web_sys::PointerEvent| {
-        if !crop_mode.get_untracked() || crop_drag.get_untracked().is_some() {
+        if !ev.is_primary() || !crop_mode.get_untracked() || crop_drag.get_untracked().is_some() {
             return;
         }
         let Some(layer) = crop_layer_ref.get_untracked() else {
@@ -3695,6 +3679,9 @@ pub fn CamScanner(
     };
 
     let on_crop_pointer_move = move |ev: web_sys::PointerEvent| {
+        if !ev.is_primary() {
+            return;
+        }
         let Some(drag) = crop_drag.get_untracked() else {
             return;
         };
@@ -3817,7 +3804,10 @@ pub fn CamScanner(
         }
     };
 
-    let on_crop_pointer_up = move |_: web_sys::PointerEvent| {
+    let on_crop_pointer_up = move |ev: web_sys::PointerEvent| {
+        if !ev.is_primary() || crop_drag.get_untracked().is_none() {
+            return;
+        }
         crop_drag.set(None);
         active_handle.set(None);
         snapped_corner.set(None);
@@ -3875,7 +3865,7 @@ pub fn CamScanner(
        Clean-Up / Stain Eraser Handlers (`CamScanner.tsx` lines 1029–1429)
        ------------------------------------------------------------------ */
 
-    let update_erase_cursor = move |client_x: f32, client_y: f32| -> Option<(f32, f32)> {
+    let update_erase_cursor = move |client_x: f32, client_y: f32| -> Option<ErasePoint> {
         let canvas = preview_canvas_ref.get_untracked()?;
         let el: &web_sys::Element = &canvas;
         let canvas_rect = el.get_bounding_client_rect();
@@ -3896,36 +3886,23 @@ pub fn CamScanner(
         let diam = brush_px.get_untracked() * 2;
         let half = (diam as f32) * 0.5;
         let style = ring_el.style();
-        let _ = style.set_property("left", "0px");
-        let _ = style.set_property("top", "0px");
-        let _ = style.set_property("box-sizing", "border-box");
-        let _ = style.set_property("width", &format!("{diam}px"));
-        let _ = style.set_property("height", &format!("{diam}px"));
+        let _ = style.set_property("--scanner-ring-size", &format!("{diam}px"));
         let _ = style.set_property(
             "transform",
             &format!("translate3d({:.1}px, {:.1}px, 0)", lx - half, ly - half),
         );
         let _ = style.set_property("opacity", "1");
-        Some((x / rw, y / rh))
+        Some(ErasePoint {
+            x: x / rw,
+            y: y / rh,
+            r: (half / rw.min(rh)).max(0.002),
+            feather: None,
+        })
     };
 
-    let flush_pending_erase_dabs = move || {
-        let pending = stroke_pending_pts.with_untracked(|pts| pts.clone());
-        if pending.is_empty() {
-            return;
-        }
-        stroke_pending_pts.update_untracked(|pts| pts.clear());
-
-        let Some(draft) = stroke_draft.get_untracked() else {
-            return;
-        };
+    let paint_erase_dabs = move |pending: Vec<ErasePoint>, draft: &ScanEraseStroke, snap_opt: Option<&[u8]>| {
         let mode = draft.mode.unwrap_or(EraseMode::Erase);
         let draft_feather = draft.feather;
-        let snap_opt = if mode == EraseMode::Restore {
-            pre_stroke_snapshot.get_untracked()
-        } else {
-            None
-        };
 
         cached_live_rgba.update_untracked(|slot| {
             let Some((rgba, pre_erase, w, h)) = slot else {
@@ -3968,8 +3945,9 @@ pub fn CamScanner(
 
             match mode {
                 EraseMode::Erase => {
+                    let dirty = bounds_for(&pending, 6.0);
                     let inc = ScanEraseStroke {
-                        pts: pending.clone(),
+                        pts: pending,
                         mode: Some(EraseMode::Erase),
                         feather: draft_feather,
                     };
@@ -3980,16 +3958,15 @@ pub fn CamScanner(
                         hu,
                         std::slice::from_ref(&inc),
                     );
-                    if let (Some(canvas), Some((rx, ry, rw, rh))) = (
-                        preview_canvas_ref.get_untracked(),
-                        bounds_for(&pending, 6.0),
-                    ) {
+                    if let (Some(canvas), Some((rx, ry, rw, rh))) =
+                        (preview_canvas_ref.get_untracked(), dirty)
+                    {
                         paint_rgba_region_to_canvas(&canvas, rgba, *w, *h, rx, ry, rw, rh);
                     }
                 }
                 EraseMode::Restore => {
                     if let (Some(snap), Some((sx, sy, sw, sh))) =
-                        (snap_opt.as_ref(), bounds_for(&draft.pts, 4.0))
+                        (snap_opt, bounds_for(&draft.pts, 4.0))
                     {
                         if snap.len() == rgba.len() {
                             let stride = wu * 4;
@@ -4006,7 +3983,7 @@ pub fn CamScanner(
                         Some(pre_erase),
                         wu,
                         hu,
-                        std::slice::from_ref(&draft),
+                        std::slice::from_ref(draft),
                     );
                     if let (Some(canvas), Some((rx, ry, rw, rh))) = (
                         preview_canvas_ref.get_untracked(),
@@ -4015,6 +3992,21 @@ pub fn CamScanner(
                         paint_rgba_region_to_canvas(&canvas, rgba, *w, *h, rx, ry, rw, rh);
                     }
                 }
+            }
+        });
+    };
+
+    let flush_pending_erase_dabs = move || {
+        let mut pending = Vec::new();
+        stroke_pending_pts.update_untracked(|pts| std::mem::swap(pts, &mut pending));
+        if pending.is_empty() {
+            return;
+        }
+        stroke_draft.with_untracked(|draft| {
+            if let Some(draft) = draft {
+                pre_stroke_snapshot.with_untracked(|snapshot| {
+                    paint_erase_dabs(pending, draft, snapshot.as_deref());
+                });
             }
         });
     };
@@ -4089,19 +4081,6 @@ pub fn CamScanner(
         }
     };
 
-    // Normalize pointer coordinates against `preview_canvas_ref.getBoundingClientRect()`,
-    // which automatically accounts for zoom & pan CSS transforms (`CamScanner.tsx` line 1109)!
-    // Constant screen-size brush divided by zoomed display size (`CamScanner.tsx` line 1125)
-    let brush_norm_radius = move || -> f32 {
-        let Some(canvas) = preview_canvas_ref.get_untracked() else {
-            return 0.02;
-        };
-        let el: &web_sys::Element = &canvas;
-        let rect = el.get_bounding_client_rect();
-        let min_disp = (rect.width().min(rect.height()) as f32).max(1.0);
-        ((brush_px.get_untracked() as f32) / min_disp).max(0.002)
-    };
-
     let brush_feather_px = move || -> f32 {
         // 1:1 port of `0.5 + (1 - brushHardness) * 5.0` (`CamScanner.tsx` line 406)
         let h = brush_hardness.get_untracked().clamp(0.0, 1.0);
@@ -4174,20 +4153,13 @@ pub fn CamScanner(
             return;
         }
 
-        let Some((nx, ny)) = update_erase_cursor(cx, cy) else {
+        let Some(mut dab_pt) = update_erase_cursor(cx, cy) else {
             return;
         };
         ev.prevent_default();
-        let r_norm = brush_norm_radius();
         let feather = Some(brush_feather_px());
         let mode = Some(cleanup_brush.get_untracked());
-
-        let dab_pt = ErasePoint {
-            x: nx,
-            y: ny,
-            r: r_norm,
-            feather,
-        };
+        dab_pt.feather = feather;
         let single_dab = ScanEraseStroke {
             pts: vec![dab_pt],
             mode,
@@ -4243,26 +4215,20 @@ pub fn CamScanner(
             return;
         }
 
-        let Some((nx, ny)) = update_erase_cursor(cx, cy) else {
+        let Some(mut pt) = update_erase_cursor(cx, cy) else {
             return;
         };
-        let r_norm = brush_norm_radius();
         let mut added_pt = None;
         stroke_draft.update_untracked(|slot| {
             let Some(draft) = slot else {
                 return;
             };
             if let Some(last) = draft.pts.last() {
-                if (nx - last.x).hypot(ny - last.y) < r_norm * 0.35 {
+                if (pt.x - last.x).hypot(pt.y - last.y) < pt.r * 0.35 {
                     return;
                 }
             }
-            let pt = ErasePoint {
-                x: nx,
-                y: ny,
-                r: r_norm,
-                feather: draft.feather,
-            };
+            pt.feather = draft.feather;
             draft.pts.push(pt);
             added_pt = Some(pt);
         });
@@ -5044,14 +5010,7 @@ pub fn CamScanner(
         focused_corner.get().map(|fc| corner_get(&q, fc))
     });
 
-    let magnifier_rgba_source = Signal::derive(move || -> Option<(Vec<u8>, u32, u32)> {
-        if !crop_mode.get() {
-            return None;
-        }
-        cached_live_rgba
-            .get()
-            .map(|(rgba, _, w, h)| (rgba, w, h))
-    });
+    let magnifier_source_ready = Signal::derive(move || cached_live_rgba.with(Option::is_some));
 
     let redo_count = Signal::derive(move || {
         let aid = active_page.get().map(|p| p.id);
@@ -5688,21 +5647,26 @@ pub fn CamScanner(
 
                                         {/* Perspective Crop Overlay */}
                                         {move || crop_mode.get().then(|| {
-                                            let q = crop_draft.get();
-                                            let mask_d = format!(
-                                                "M0 0 H100 V100 H0 Z M{:.3} {:.3} L{:.3} {:.3} L{:.3} {:.3} L{:.3} {:.3} Z",
-                                                q.tl.x * 100.0, q.tl.y * 100.0,
-                                                q.tr.x * 100.0, q.tr.y * 100.0,
-                                                q.br.x * 100.0, q.br.y * 100.0,
-                                                q.bl.x * 100.0, q.bl.y * 100.0,
-                                            );
-                                            let poly_pts = format!(
-                                                "{:.3},{:.3} {:.3},{:.3} {:.3},{:.3} {:.3},{:.3}",
-                                                q.tl.x * 100.0, q.tl.y * 100.0,
-                                                q.tr.x * 100.0, q.tr.y * 100.0,
-                                                q.br.x * 100.0, q.br.y * 100.0,
-                                                q.bl.x * 100.0, q.bl.y * 100.0,
-                                            );
+                                            let mask_d = move || {
+                                                let q = crop_draft.get();
+                                                format!(
+                                                    "M0 0 H100 V100 H0 Z M{:.3} {:.3} L{:.3} {:.3} L{:.3} {:.3} L{:.3} {:.3} Z",
+                                                    q.tl.x * 100.0, q.tl.y * 100.0,
+                                                    q.tr.x * 100.0, q.tr.y * 100.0,
+                                                    q.br.x * 100.0, q.br.y * 100.0,
+                                                    q.bl.x * 100.0, q.bl.y * 100.0,
+                                                )
+                                            };
+                                            let poly_pts = move || {
+                                                let q = crop_draft.get();
+                                                format!(
+                                                    "{:.3},{:.3} {:.3},{:.3} {:.3},{:.3} {:.3},{:.3}",
+                                                    q.tl.x * 100.0, q.tl.y * 100.0,
+                                                    q.tr.x * 100.0, q.tr.y * 100.0,
+                                                    q.br.x * 100.0, q.br.y * 100.0,
+                                                    q.bl.x * 100.0, q.bl.y * 100.0,
+                                                )
+                                            };
                                             view! {
                                                 <div
                                                     node_ref=crop_layer_ref
@@ -5713,11 +5677,13 @@ pub fn CamScanner(
                                                     on:pointermove=on_crop_pointer_move
                                                     on:pointerup=on_crop_pointer_up
                                                     on:pointercancel=on_crop_pointer_up
+                                                    on:lostpointercapture=on_crop_pointer_up
                                                     on:dragstart=move |ev| ev.prevent_default()
                                                     on:contextmenu=move |ev| ev.prevent_default()
                                                 >
                                                     <CropMagnifier
-                                                        rgba_source=magnifier_rgba_source
+                                                        source_canvas=preview_canvas_ref
+                                                        source_ready=magnifier_source_ready
                                                         point=magnifier_point
                                                     />
                                                     <svg class="scanner-crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
@@ -5730,35 +5696,28 @@ pub fn CamScanner(
                                                             stroke-width="0.8"
                                                             vector-effect="non-scaling-stroke"
                                                         />
-                                                        {active_handle.get().is_some().then(|| view! {
-                                                            <g class="scanner-crop-grid" stroke="rgba(255, 255, 255, 0.45)" stroke-width="0.5" stroke-dasharray="1.5 1.5" vector-effect="non-scaling-stroke">
-                                                                <line
-                                                                    x1=((q.tl.x * 2.0 + q.tr.x) / 3.0 * 100.0).to_string()
-                                                                    y1=((q.tl.y * 2.0 + q.tr.y) / 3.0 * 100.0).to_string()
-                                                                    x2=((q.bl.x * 2.0 + q.br.x) / 3.0 * 100.0).to_string()
-                                                                    y2=((q.bl.y * 2.0 + q.br.y) / 3.0 * 100.0).to_string()
-                                                                />
-                                                                <line
-                                                                    x1=((q.tl.x + q.tr.x * 2.0) / 3.0 * 100.0).to_string()
-                                                                    y1=((q.tl.y + q.tr.y * 2.0) / 3.0 * 100.0).to_string()
-                                                                    x2=((q.bl.x + q.br.x * 2.0) / 3.0 * 100.0).to_string()
-                                                                    y2=((q.bl.y + q.br.y * 2.0) / 3.0 * 100.0).to_string()
-                                                                />
-                                                                <line
-                                                                    x1=((q.tl.x * 2.0 + q.bl.x) / 3.0 * 100.0).to_string()
-                                                                    y1=((q.tl.y * 2.0 + q.bl.y) / 3.0 * 100.0).to_string()
-                                                                    x2=((q.tr.x * 2.0 + q.br.x) / 3.0 * 100.0).to_string()
-                                                                    y2=((q.tr.y * 2.0 + q.br.y) / 3.0 * 100.0).to_string()
-                                                                />
-                                                                <line
-                                                                    x1=((q.tl.x + q.bl.x * 2.0) / 3.0 * 100.0).to_string()
-                                                                    y1=((q.tl.y + q.bl.y * 2.0) / 3.0 * 100.0).to_string()
-                                                                    x2=((q.tr.x + q.br.x * 2.0) / 3.0 * 100.0).to_string()
-                                                                    y2=((q.tr.y + q.br.y * 2.0) / 3.0 * 100.0).to_string()
-                                                                />
-                                                            </g>
-                                                        })}
-                                                        {snap_lock.get().map(|lock| view! {
+                                                        <g class="scanner-crop-grid" visibility=move || if active_handle.get().is_some() { "visible" } else { "hidden" } stroke="rgba(255, 255, 255, 0.45)" stroke-width="0.5" stroke-dasharray="1.5 1.5" vector-effect="non-scaling-stroke">
+                                                            {[ (QuadEdge::Top, QuadEdge::Bottom), (QuadEdge::Left, QuadEdge::Right) ]
+                                                                .into_iter().flat_map(|(first, second)| [1.0f32, 2.0].map(|step| (first, second, step)))
+                                                                .map(|(first, second, step)| {
+                                                                    let at = move |edge, axis: fn(Pt2) -> f32| {
+                                                                        let q = crop_draft.get();
+                                                                        let (mut a, mut b) = edge_corners(edge);
+                                                                        if matches!(edge, QuadEdge::Bottom | QuadEdge::Left) {
+                                                                            std::mem::swap(&mut a, &mut b);
+                                                                        }
+                                                                        ((axis(corner_get(&q, a)) * (3.0 - step)
+                                                                            + axis(corner_get(&q, b)) * step) / 3.0 * 100.0).to_string()
+                                                                    };
+                                                                    view! { <line
+                                                                        x1=move || at(first, |p| p.x)
+                                                                        y1=move || at(first, |p| p.y)
+                                                                        x2=move || at(second, |p| p.x)
+                                                                        y2=move || at(second, |p| p.y)
+                                                                    /> }
+                                                                }).collect_view()}
+                                                        </g>
+                                                        {move || snap_lock.get().map(|lock| view! {
                                                             <g class="scanner-snap-reticle" stroke="#10b981" stroke-width="2">
                                                                 {lock.b.map(|b| view! {
                                                                     <line
@@ -5790,18 +5749,17 @@ pub fn CamScanner(
                                                         (QuadCorner::Br, "Bottom right"),
                                                         (QuadCorner::Bl, "Bottom left"),
                                                     ].into_iter().map(|(c, name)| {
-                                                        let pt = corner_get(&q, c);
-                                                        let is_act = active_handle.get() == Some(ActiveCropHandle::Corner(c));
-                                                        let is_snap = snapped_corner.get() == Some(c);
-                                                        let mut cls = String::from("scanner-crop-handle");
-                                                        if is_act { cls.push_str(" active"); }
-                                                        if is_snap { cls.push_str(" snapped"); }
                                                         view! {
                                                             <button
                                                                 type="button"
                                                                 aria-label=format!("{name} crop corner. Arrow keys move one pixel; Shift moves ten.")
-                                                                class=cls
-                                                                style=format!("left: {:.3}%; top: {:.3}%;", pt.x * 100.0, pt.y * 100.0)
+                                                                class="scanner-crop-handle"
+                                                                class:active=move || active_handle.get() == Some(ActiveCropHandle::Corner(c))
+                                                                class:snapped=move || snapped_corner.get() == Some(c)
+                                                                style=move || {
+                                                                    let pt = corner_get(&crop_draft.get(), c);
+                                                                    format!("left: {:.3}%; top: {:.3}%;", pt.x * 100.0, pt.y * 100.0)
+                                                                }
                                                                 on:focus=move |_| focused_corner.set(Some(c))
                                                                 on:blur=move |_| focused_corner.set(None)
                                                                 on:keydown=move |ev| nudge_crop_corner(ev, c)
@@ -5817,13 +5775,16 @@ pub fn CamScanner(
                                                         QuadEdge::Left,
                                                     ].into_iter().map(|edge| {
                                                         let (ca, cb) = edge_corners(edge);
-                                                        let a = corner_get(&q, ca);
-                                                        let b = corner_get(&q, cb);
-                                                        let is_act = active_handle.get() == Some(ActiveCropHandle::Edge(edge));
                                                         view! {
                                                             <span
-                                                                class=if is_act { "scanner-crop-handle mid active" } else { "scanner-crop-handle mid" }
-                                                                style=format!("left: {:.3}%; top: {:.3}%;", (a.x + b.x) * 50.0, (a.y + b.y) * 50.0)
+                                                                class="scanner-crop-handle mid"
+                                                                class:active=move || active_handle.get() == Some(ActiveCropHandle::Edge(edge))
+                                                                style=move || {
+                                                                    let q = crop_draft.get();
+                                                                    let a = corner_get(&q, ca);
+                                                                    let b = corner_get(&q, cb);
+                                                                    format!("left: {:.3}%; top: {:.3}%;", (a.x + b.x) * 50.0, (a.y + b.y) * 50.0)
+                                                                }
                                                             />
                                                         }
                                                     }).collect_view()}
@@ -5913,6 +5874,7 @@ pub fn CamScanner(
                                                 <div class="scanner-crop-tools">
                                                     <button
                                                         type="button"
+                                                        aria-label="Snap to detected edges"
                                                         aria-pressed=move || edge_snapping.get().to_string()
                                                         title=move || if edge_snapping.get() {
                                                             "Edge snapping is ON (aligns to detected crop edges)"

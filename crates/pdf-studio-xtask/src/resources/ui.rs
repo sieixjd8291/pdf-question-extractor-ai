@@ -4144,7 +4144,8 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 /* Manual clean-up eraser (Adobe Scan–style nearest-color brush) */
 .scanner-erase-layer { position: absolute; inset: 0; z-index: 5; touch-action: none; cursor: none; }
 .scanner-erase-ring {
-  position: absolute; left: 0; top: 0; box-sizing: border-box; width: 22px; height: 22px;
+  position: absolute; left: 0; top: 0; box-sizing: border-box;
+  width: var(--scanner-ring-size, 22px); height: var(--scanner-ring-size, 22px);
   border-radius: 50%; border: 1.5px solid rgba(255, 255, 255, 0.95);
   box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.65), inset 0 0 0 1px rgba(15, 23, 42, 0.45);
   transform: translate3d(-200px, -200px, 0); will-change: transform; pointer-events: none; opacity: 0;
@@ -4528,7 +4529,20 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   }
   .scanner-page.editor-mode .scanner-workspace { display: contents; }
   .scanner-page.editor-mode .scanner-preview-col { order: 1; flex: 1 0 auto; }
-  .scanner-page.editor-mode .scanner-canvas-wrap { contain: size; min-height: 150px; }
+  .scanner-page.editor-mode .scanner-canvas-wrap {
+    contain: size;
+    min-height: clamp(200px, calc(100vh - 244px), 640px);
+    min-height: clamp(200px, calc(100svh - 244px), 640px);
+    padding: 6px;
+  }
+  /* Tool rows may grow on narrow phones without resizing the edit surface. */
+  .scanner-page.editor-mode:is(.crop-active, .erase-active) .scanner-canvas-wrap {
+    flex: none;
+    height: clamp(220px, calc(100vh - 220px), 720px);
+    height: clamp(220px, calc(100svh - 220px), 720px);
+    min-height: 0;
+  }
+  .scanner-page.editor-mode.crop-active .scanner-canvas-wrap { padding: 22px; }
   .scanner-page.editor-mode .scanner-strip { order: 2; flex-shrink: 0; }
   .scanner-page.editor-mode .scanner-side { order: 3; display: none; }
   .scanner-page.editor-mode .scanner-side.sheet-open { display: flex; flex-direction: column; gap: 4px; }
@@ -4552,7 +4566,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   /* 44px-class touch targets everywhere */
   .scanner-toolbar { flex-shrink: 0; gap: 8px; }
   .scanner-toolbar > .field-group { min-width: 0; max-width: 100%; }
-  .scanner-toolbar .scanner-mode-status { flex: 1 1 auto; flex-wrap: wrap; }
+  .scanner-toolbar .scanner-mode-status { position: relative; flex: 1 1 auto; flex-wrap: nowrap; }
+  .scanner-toolbar .scanner-snap-status { position: absolute; inset-inline-end: 0; }
+  .scanner-page.crop-active .scanner-mode-status .scanner-mode-chip { margin-inline-end: 84px; }
   .scanner-toolbar .btn,
   .scanner-toolbar .icon-button,
   .scanner-toolbar button.scanner-rename-btn-compact { min-height: 44px; min-width: 44px; }
@@ -4562,28 +4578,21 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   /* Toolbar is icon-only on phones (app-wide .hide-sm applies): the rename
      pencil, Camera, Add and Rearrange icons then fit one serial row. */
 
-  /* Let crop controls wrap before they shrink below their touch target. */
   .scanner-crop-actions {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    justify-content: center;
-    gap: 8px;
-    width: 100%;
+    justify-content: space-between;
+    gap: 4px 6px;
+    flex-shrink: 0;
   }
-  .scanner-crop-actions .scanner-crop-hint { display: block; flex-basis: auto; min-height: 0; text-align: center; font-size: 11px; order: 2; }
-  .scanner-crop-confirm-actions { width: 100%; order: 10; flex-wrap: wrap; }
-  .scanner-crop-confirm-actions .btn { flex: 1 1 auto; }
-  .scanner-crop-actions .scanner-crop-confirm-actions .btn.primary { width: auto; flex: 2 1 auto; order: 0; }
-  .scanner-crop-actions .spacer { display: none; }
+  .scanner-crop-actions .scanner-crop-hint { min-height: 0; text-align: center; font-size: 11px; }
+  .scanner-crop-confirm-actions { gap: 4px; margin-inline-start: auto; }
+  .scanner-crop-actions .spacer,
+  .scanner-crop-tool-btn > span { display: none; }
   .scanner-crop-tools {
-    display: flex;
-    align-items: center;
+    order: -1;
+    flex: 1 0 100%;
     justify-content: center;
-    gap: 6px;
+    gap: 4px;
     flex-wrap: wrap;
-    width: 100%;
-    margin: 0 auto;
   }
   .scanner-crop-tool-btn {
     flex: 0 0 44px;
@@ -4616,80 +4625,44 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   }
 
   .scanner-erase-row-main {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .scanner-brush-switch {
-    order: 1;
-    flex: 0 0 auto;
-    padding: 2px;
-  }
-
-  .scanner-brush-btn {
-    padding: 4px 9px;
-    font-size: 11.5px;
-    min-height: 34px;
-  }
-
-  .scanner-erase-size {
-    order: 2;
-    flex: 0 0 auto;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 4px;
   }
 
-  .scanner-erase-slider {
-    width: 62px;
-    height: 32px;
-  }
-
-  .scanner-hardness-btn {
-    order: 3;
-    flex: 0 0 auto;
-    padding: 4px 8px;
-    min-height: 34px;
-    font-size: 11.5px;
-  }
-
-  .scanner-erase-actions {
-    order: 4;
+  .scanner-erase-row-main > .scanner-erase-sep,
+  .scanner-erase-row-main > .spacer { display: none; }
+  .scanner-brush-switch { padding: 1px; }
+  .scanner-brush-btn { padding: 4px 6px; font-size: 11.5px; }
+  .scanner-erase-size { min-width: 0; gap: 3px; }
+  .scanner-erase-size .scanner-erase-val,
+  .scanner-hardness-drawer .scanner-erase-val { min-width: 32px; }
+  .scanner-erase-slider, .scanner-hardness-drawer .scanner-hardness-slider {
+    flex: 1;
+    min-width: 0;
     width: 100%;
+    height: 44px;
+  }
+  .scanner-hardness-btn { width: 60px; justify-content: center; padding: 4px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .scanner-erase-actions {
+    grid-column: 1 / -1;
     display: flex;
-    align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: 6px;
-    padding-top: 4px;
-    border-top: 1px solid var(--line);
-    margin-top: 2px;
-  }
-
-  .scanner-erase-actions-history {
-    display: flex;
-    align-items: center;
     gap: 4px;
+    border-top: 1px solid var(--line);
   }
+  .scanner-erase-actions .btn { padding: 4px 6px; font-size: 12px; }
+  .scanner-erase-bar .scanner-brush-btn,
+  .scanner-erase-bar .scanner-hardness-btn,
+  .scanner-erase-bar .scanner-erase-actions .btn,
+  .scanner-erase-bar .scanner-hardness-close { min-width: 44px; min-height: 44px; }
+  .scanner-hardness-drawer { padding: 0 4px; gap: 4px; }
 
-  .scanner-erase-actions .btn {
-    min-height: 34px;
-    padding: 4px 8px;
-    font-size: 12px;
-  }
-
-  .scanner-erase-done {
-    min-height: 36px;
-    padding: 6px 18px;
-    font-size: 13px;
-    font-weight: 600;
-  }
-
-  .scanner-hardness-drawer {
-    order: 5;
-    padding: 6px 8px;
-    gap: 6px;
+  @media (max-width: 350px) {
+    .scanner-brush-btn svg,
+    .scanner-erase-label,
+    .scanner-hardness-drawer-title { display: none; }
   }
 
   /* Erase mode mirrors crop mode: hide the bottom bar, keep the actions row. */
