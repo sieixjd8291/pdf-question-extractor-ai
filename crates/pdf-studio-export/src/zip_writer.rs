@@ -62,54 +62,81 @@ impl ZipBuilder {
     }
 
     pub fn finish(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut central_dir = Vec::new();
-
+        let mut writer = StoredZipWriter::default();
         for entry in &self.entries {
-            let name_bytes = entry.path.as_bytes();
-            let crc = crc32_ieee(&entry.data);
-            let size = entry.data.len() as u32;
-            let local_offset = out.len() as u32;
-
-            // Local file header (0x04034b50)
-            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-            out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
-            out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
-            out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORE
-            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            out.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date
-            out.extend_from_slice(&crc.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&size.to_le_bytes());
-            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            out.extend_from_slice(name_bytes);
-            out.extend_from_slice(&entry.data);
-
-            // Central directory header (0x02014b50)
-            central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-            central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
-            central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            central_dir.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
-            central_dir.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORE
-            central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            central_dir.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date
-            central_dir.extend_from_slice(&crc.to_le_bytes());
-            central_dir.extend_from_slice(&size.to_le_bytes());
-            central_dir.extend_from_slice(&size.to_le_bytes());
-            central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
-            central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number
-            central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-            central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-            central_dir.extend_from_slice(&local_offset.to_le_bytes());
-            central_dir.extend_from_slice(name_bytes);
+            writer.write_entry(&entry.path, &entry.data);
         }
+        writer.finish()
+    }
+}
 
+/// Writes stored entries directly into the output without retaining their source buffers.
+#[derive(Default)]
+pub struct StoredZipWriter {
+    out: Vec<u8>,
+    central_dir: Vec<u8>,
+    count: usize,
+}
+
+impl StoredZipWriter {
+    pub fn add_file(&mut self, path: &str, data: &[u8]) {
+        if path.starts_with('/') || path.contains('\\') {
+            self.write_entry(&path.trim_start_matches('/').replace('\\', "/"), data);
+        } else {
+            self.write_entry(path, data);
+        }
+    }
+
+    fn write_entry(&mut self, name: &str, data: &[u8]) {
+        let out = &mut self.out;
+        let central_dir = &mut self.central_dir;
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let local_offset = out.len() as u32;
+
+        // Local file header (0x04034b50)
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORE
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header (0x02014b50)
+        central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central_dir.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORE
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central_dir.extend_from_slice(&0x5821u16.to_le_bytes()); // mod date
+        central_dir.extend_from_slice(&crc.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&size.to_le_bytes());
+        central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central_dir.extend_from_slice(&local_offset.to_le_bytes());
+        central_dir.extend_from_slice(name_bytes);
+        self.count += 1;
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        let Self { mut out, central_dir, count } = self;
         let cd_offset = out.len() as u32;
         let cd_size = central_dir.len() as u32;
-        let count = self.entries.len() as u16;
+        let count = count as u16;
         out.extend_from_slice(&central_dir);
 
         // End of central directory record (0x06054b50)
