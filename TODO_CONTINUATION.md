@@ -11,7 +11,10 @@ Speed up CamScanner large PDF/image imports and exports on mobile. Preserve outp
 - [ ] Task 2: Verify compilation and output parity.
   - [x] Add tests for PDF byte parity, geometry and cross-reference offsets; JPEG white compositing and EXIF mirrored thumbnail geometry; and ZIP method, CRC, order and central directory pointers (`pdf_writer.rs`, `cam_scanner.rs`, `zip_writer.rs`).
   - [x] Prepare isolated stable Rust with `wasm32-unknown-unknown` and pass `cargo check --locked --target wasm32-unknown-unknown -p pdf-studio-web -p pdf-studio-export --tests`.
-  - [ ] Run the focused PDF/ZIP writer and CamScanner JPEG/EXIF regression tests in CI or when explicitly allowed; `cargo check --tests` type-checks them but does not execute them.
+  - [x] Check for existing test results on `97e4ce8`: GitHub lists only Vercel Preview Comments; no Rust regression execution is recorded.
+  - [ ] When test compilation is allowed, run only these native regressions in CI or a Rust-enabled workspace:
+    - `cargo test --locked -p pdf-studio-export --lib -- mixed_jpeg_payloads_match_legacy_pdf_bytes incremental_zip_keeps_stored_headers_and_entry_order`
+    - `cargo test --locked -p pdf-studio-web --lib -- scanner_jpeg_matches_legacy_white_compositing photo_analysis_thumbnail_preserves_exif_mirroring_and_aspect_ratio`
   - [ ] With browser verification explicitly allowed, compare against `rust-branch` using high-res photos with EXIF tags 2, 5, 6, and 8 and an angled document for auto-crop. Check one-page JPEG/PNG, multi-page ZIP names/order, PDF Fit/A4/Letter margins, and direct vs ZIP-embedded PDF import order. Time the same large imports/exports on mobile.
 
 ## Changes & Verification
