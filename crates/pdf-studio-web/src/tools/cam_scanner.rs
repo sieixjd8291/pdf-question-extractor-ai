@@ -21,7 +21,7 @@ use image::imageops::FilterType;
 use image::{ColorType, DynamicImage, ImageEncoder, RgbaImage};
 use leptos::html;
 use leptos::prelude::*;
-use pdf_studio_core::archive_import::extract_zip_raw_entries;
+use pdf_studio_core::archive_import::list_zip_raw_entries;
 use pdf_studio_core::types::{
     ActivityEntry, ActivityStatus, AppMode, ExtractionSettings, ScanMargin, ScanPageSize,
     ScanQualityPreset, ToolMode,
@@ -784,10 +784,12 @@ fn render_scan_page_rgba_export(
         enhance_rgba_pixels(&mut buf, w as usize, h as usize, page.filter, page.adj);
     }
     if !page.eraser.is_empty() {
-        let pre_erase = buf.clone();
+        let pre_erase = page.eraser.iter()
+            .any(|stroke| stroke.mode == Some(EraseMode::Restore) && !stroke.pts.is_empty())
+            .then(|| buf.clone());
         apply_erase_strokes_rgba(
             &mut buf,
-            Some(&pre_erase),
+            pre_erase.as_deref(),
             w as usize,
             h as usize,
             &page.eraser,
@@ -1126,6 +1128,12 @@ fn paint_rgba_region_to_canvas(
 }
 
 /// 1:1 port of `fitCanvasDisplay` (`CamScanner.tsx` lines 265–276).
+fn uses_scanner_drawer_layout() -> bool {
+    web_sys::window()
+        .and_then(|win| win.match_media("(max-width: 720px)").ok().flatten())
+        .is_some_and(|query| query.matches())
+}
+
 fn fit_canvas_display(canvas: &web_sys::HtmlCanvasElement) {
     let cw = canvas.width() as f64;
     let ch = canvas.height() as f64;
@@ -1636,6 +1644,7 @@ pub fn CamScanner(
     let landing_drag_over = RwSignal::new(false);
     let editor_drag_over = RwSignal::new(false);
     let sheet_open = RwSignal::new(false);
+    let drawer_layout = RwSignal::new(uses_scanner_drawer_layout());
 
     // Export & compression
     let export_menu_open = RwSignal::new(false);
@@ -2116,6 +2125,10 @@ pub fn CamScanner(
         if len == 0 {
             return;
         }
+        if is_importing.get_untracked() || busy.get_untracked().is_some() {
+            toast.info("Wait for the current transfer to finish, then add more files.");
+            return;
+        }
         let mut files = Vec::with_capacity(len as usize);
         for i in 0..len {
             if let Some(f) = file_list.get(i) {
@@ -2147,8 +2160,8 @@ pub fn CamScanner(
             }
         }
 
+        is_importing.set(true);
         wasm_bindgen_futures::spawn_local(async move {
-            is_importing.set(true);
             let generation = progress_generation.get_untracked().wrapping_add(1);
             progress_generation.set(generation);
             let total_files = files.len();
@@ -2198,20 +2211,25 @@ pub fn CamScanner(
                 drop(ab);
 
                 if is_zip {
-                    let entries = extract_zip_raw_entries(&bytes.to_vec());
+                    let archive = bytes.to_vec();
                     drop(bytes);
-                    if let Ok(mut entries) = entries {
-                        entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    if let Ok(mut entries) = list_zip_raw_entries(&archive) {
+                        entries.retain(|entry| {
+                            let name = entry.name.to_ascii_lowercase();
+                            [".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp"]
+                                .iter()
+                                .any(|ext| name.ends_with(*ext))
+                        });
+                        entries.sort_by(|a, b| a.name.cmp(&b.name));
                         let total_z = entries.len().max(1);
-                        for (zi, (entry_name, entry_bytes)) in entries.into_iter().enumerate() {
-                            let elower = entry_name.to_ascii_lowercase();
-                            let short = entry_name
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(&entry_name)
-                                .to_string();
+                        for (zi, entry) in entries.into_iter().enumerate() {
+                            maybe_yield_browser_paint(&mut last_yield).await;
+                            let Some(entry_bytes) = entry.read() else {
+                                continue;
+                            };
+                            let short = entry.name.rsplit('/').next().unwrap_or(&entry.name).to_string();
                             let pct = 10 + (((zi + 1) * 85) / total_z) as u8;
-                            if elower.ends_with(".pdf") {
+                            if short.to_ascii_lowercase().ends_with(".pdf") {
                                 let data = js_sys::Uint8Array::from(entry_bytes.as_slice());
                                 drop(entry_bytes);
                                 if let Ok((handle, num_pages)) = open_raster_pdf_document(data).await {
@@ -2259,12 +2277,7 @@ pub fn CamScanner(
                                     }
                                     close_pdf_document(handle);
                                 }
-                            } else if elower.ends_with(".jpg")
-                                || elower.ends_with(".jpeg")
-                                || elower.ends_with(".png")
-                                || elower.ends_with(".webp")
-                                || elower.ends_with(".bmp")
-                            {
+                            } else {
                                 progress.set(Some(ProgressBubbleState {
                                     kind_import: true,
                                     format_label: "ZIP".to_string(),
@@ -2401,14 +2414,21 @@ pub fn CamScanner(
         });
     };
 
-    // 1. Live filter thumbnails effect — ONLY recomputes when `(page.id, page.rotation, quad_key(page.quad))` changes!
     Effect::new(move |_| {
+        if current_screen.get() != ScannerScreen::Editor
+            || crop_mode.get()
+            || erase_mode.get()
+            || is_importing.get()
+            || io_busy.get()
+        {
+            return;
+        }
+        if drawer_layout.get() && !sheet_open.get() {
+            return;
+        }
         let Some(page) = active_page.get() else {
             return;
         };
-        if current_screen.get() != ScannerScreen::Editor || crop_mode.get() {
-            return;
-        }
         let geom_key = format!("{}|{}|{}", page.id, page.rotation, quad_key(page.quad));
         if filter_thumbs_key.get_untracked() == geom_key && !filter_thumbs.get_untracked().is_empty()
         {
@@ -2450,14 +2470,11 @@ pub fn CamScanner(
             720
         };
 
-        // Skip redundant full re-renders when Cleanup strokes/undo/redo/clear already updated the live buffer
-        if last_rendered_sig.get_untracked() == sig
+        let processing_io = is_importing.get() || io_busy.get();
+        let preview_current = last_rendered_sig.get_untracked() == sig
             && canvas.width() > 0
             && (cached_live_max_edge.get_untracked() >= target_edge
-                || page.width.max(page.height) <= 720)
-        {
-            return;
-        }
+                || page.width.max(page.height) <= 720);
 
         // Cancel any pending HQ upgrade timer
         if let Some(win) = web_sys::window() {
@@ -2467,18 +2484,22 @@ pub fn CamScanner(
             }
         }
 
-        // Fast interactive pass (`720px` outside Cleanup, or steady `1200px` inside Cleanup)
-        if let Ok((rgba, pre_erase, w, h)) =
-            render_scan_page_rgba_cached(&page, show_raw, target_edge, decoded_source_cache)
-        {
-            paint_rgba_to_canvas(&canvas, &rgba, w, h);
-            cached_live_rgba.set(Some((rgba, pre_erase, w, h)));
-            cached_live_max_edge.set(target_edge);
-            last_rendered_sig.set(sig.clone());
+        if !preview_current {
+            if let Ok((rgba, pre_erase, w, h)) =
+                render_scan_page_rgba_cached(&page, show_raw, target_edge, decoded_source_cache)
+            {
+                paint_rgba_to_canvas(&canvas, &rgba, w, h);
+                cached_live_rgba.set(Some((rgba, pre_erase, w, h)));
+                cached_live_max_edge.set(target_edge);
+                last_rendered_sig.set(sig.clone());
+            }
         }
 
-        // Schedule crisp 1200px upgrade after 240ms pause when rendered at 720px
-        if target_edge < 1200 && page.width.max(page.height) > 720 {
+        if !processing_io
+            && target_edge < 1200
+            && cached_live_max_edge.get_untracked() < 1200
+            && page.width.max(page.height) > 720
+        {
             if let Some(win) = web_sys::window() {
                 let page_hq = page.clone();
                 let sig_hq = sig;
@@ -2487,7 +2508,10 @@ pub fn CamScanner(
                     if last_rendered_sig.get_untracked() != sig_hq {
                         return;
                     }
-                    if stroke_draft.get_untracked().is_some() {
+                    if stroke_draft.get_untracked().is_some()
+                        || is_importing.get_untracked()
+                        || io_busy.get_untracked()
+                    {
                         return;
                     }
                     if let Some(c) = preview_canvas_ref.get_untracked() {
@@ -3179,6 +3203,10 @@ pub fn CamScanner(
             },
         );
         let on_resize = Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| {
+            let compact = uses_scanner_drawer_layout();
+            if compact != drawer_layout.get_untracked() {
+                drawer_layout.set(compact);
+            }
             if let Some(canvas) = preview_canvas_ref.get_untracked() {
                 fit_canvas_display(&canvas);
             }
@@ -3504,7 +3532,7 @@ pub fn CamScanner(
         };
         let draft = crop_draft.get_untracked();
         if !is_sane_quad(&draft) {
-            toast.error("This selection looks invalid — adjust the crop before switching pages.");
+            toast.error("Adjust the crop corners before applying this selection.");
             return false;
         }
         let next_q = if same_quad(&draft, &FULL_IMAGE_QUAD) {
@@ -4495,6 +4523,10 @@ pub fn CamScanner(
     }
 
     let run_export = move |fmt: ScanExportFormat| {
+        if is_importing.get_untracked() {
+            toast.info("Wait for the import to finish before exporting.");
+            return;
+        }
         let snapshot = pages.get_untracked();
         if snapshot.is_empty() || busy.get_untracked().is_some() {
             return;
@@ -5838,40 +5870,15 @@ pub fn CamScanner(
                                         let tot = pages.with(|p| p.len());
                                         view! {
                                             <div class="scanner-crop-actions">
-                                                <div class="scanner-crop-navigation" role="group" aria-label="Crop page navigation">
-                                                    <button
-                                                        type="button"
-                                                        class="scanner-crop-nav"
-                                                        disabled=tot < 2
-                                                        aria-label="Previous page — edits are applied automatically"
-                                                        title="Apply edits and go to previous page"
-                                                        on:click=move |_| shift_crop_page(-1)
-                                                    >
-                                                        <Icon kind=IconKind::ChevronLeft size=20 />
+                                                <div class="scanner-crop-confirm-actions" role="group" aria-label="Crop changes">
+                                                    <button type="button" class="btn quiet btn-sm" on:click=move |_| cancel_crop()>
+                                                        <Icon kind=IconKind::X size=16 /><span>"Cancel"</span>
                                                     </button>
-                                                    <span class="scanner-crop-pagechip" aria-live="polite">
-                                                        {format!("Page {idx} of {tot}")}
-                                                    </span>
-                                                    <button
-                                                        type="button"
-                                                        class="scanner-crop-nav"
-                                                        disabled=tot < 2
-                                                        aria-label="Next page — edits are applied automatically"
-                                                        title="Apply edits and go to next page"
-                                                        on:click=move |_| shift_crop_page(1)
-                                                    >
-                                                        <Icon kind=IconKind::ChevronRight size=20 />
+                                                    <button type="button" class="btn primary btn-sm scanner-crop-done-btn" on:click=apply_crop>
+                                                        <Icon kind=IconKind::Check size=18 /><span>"Apply crop"</span>
                                                     </button>
                                                 </div>
-                                                <span class="scanner-crop-hint scanner-detection-status" role="status">
-                                                    {move || if crop_manual.get() {
-                                                        "Manual outline · Arrow keys: 1 pixel. Shift + arrow: 10 pixels."
-                                                    } else {
-                                                        "Drag the corners onto the page edges, or focus a corner and use arrow keys."
-                                                    }}
-                                                </span>
-                                                <div class="spacer" />
-                                                <div class="scanner-crop-tools">
+                                                <div class="scanner-crop-tools" role="group" aria-label="Crop tools">
                                                     <button
                                                         type="button"
                                                         aria-label="Snap to detected edges"
@@ -5952,14 +5959,34 @@ pub fn CamScanner(
                                                         <span class="hide-sm">"Auto detect"</span>
                                                     </button>
                                                 </div>
-                                                <div class="scanner-crop-confirm-actions">
-                                                    <button type="button" class="btn quiet btn-sm" on:click=move |_| cancel_crop()>
-                                                        <Icon kind=IconKind::X size=14 /><span>"Cancel"</span>
-                                                    </button>
-                                                    <button type="button" class="btn primary btn-sm scanner-crop-done-btn" on:click=apply_crop>
-                                                        <Icon kind=IconKind::Check size=14 /><span>"Done"</span>
-                                                    </button>
-                                                </div>
+                                                {(tot > 1).then(|| view! {
+                                                    <div class="scanner-crop-navigation" role="group" aria-label="Crop page navigation">
+                                                        <button
+                                                            type="button"
+                                                            class="scanner-crop-nav"
+                                                            aria-label="Apply edits and go to previous page"
+                                                            title="Apply edits and go to previous page"
+                                                            on:click=move |_| shift_crop_page(-1)
+                                                        >
+                                                            <Icon kind=IconKind::ChevronLeft size=20 />
+                                                        </button>
+                                                        <span class="scanner-crop-pagechip" aria-live="polite">
+                                                            {format!("{idx} of {tot}")}
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            class="scanner-crop-nav"
+                                                            aria-label="Apply edits and go to next page"
+                                                            title="Apply edits and go to next page"
+                                                            on:click=move |_| shift_crop_page(1)
+                                                        >
+                                                            <Icon kind=IconKind::ChevronRight size=20 />
+                                                        </button>
+                                                    </div>
+                                                })}
+                                                <span class="scanner-crop-hint scanner-detection-status">
+                                                    "Drag the corners or focus one and use the arrow keys."
+                                                </span>
                                             </div>
                                         }.into_any()
                                     } else if erase_mode.get() {

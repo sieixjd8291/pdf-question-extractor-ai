@@ -4094,12 +4094,16 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     .scanner-toolbar-editing > .field-group { gap: 6px; }
   }
 @media (max-width: 720px) { .scanner-crop-magnifier { width: 100px; height: 100px; } }
-.scanner-crop-actions, .scanner-page-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.scanner-crop-actions .spacer, .scanner-page-actions .spacer { flex: 1; }
-.scanner-crop-tools { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.scanner-crop-actions, .scanner-page-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
+.scanner-page-actions .spacer { flex: 1; }
+.scanner-crop-actions {
+  padding: 8px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface);
+}
+.scanner-crop-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .scanner-crop-tool-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .scanner-crop-done-btn { font-weight: 600; padding: 6px 16px; }
-.scanner-crop-confirm-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.scanner-crop-confirm-actions { display: flex; gap: 8px; }
+.scanner-crop-confirm-actions .btn { min-height: 44px; justify-content: center; }
 .scanner-crop-hint { font-size: 12.5px; }
 
 
@@ -4496,6 +4500,12 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .scanner-arrange-preview-frame, .scanner-arrange-preview-frame img { max-height: 55vh; }
 }
 
+@media (max-height: 480px) and (min-width: 721px) {
+  .scanner-page.editor-mode.crop-active { overflow-y: auto; }
+  .scanner-page.editor-mode.crop-active .scanner-workspace { flex: 1 0 auto; }
+  .scanner-page.editor-mode.crop-active .scanner-canvas-wrap { min-height: 120px; contain: size; }
+}
+
 /* --------------------------------------------------------------------------
    Cam Scanner — touch & mobile ergonomics
    -------------------------------------------------------------------------- */
@@ -4531,16 +4541,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .scanner-page.editor-mode .scanner-preview-col { order: 1; flex: 1 0 auto; }
   .scanner-page.editor-mode .scanner-canvas-wrap {
     contain: size;
-    min-height: clamp(200px, calc(100vh - 244px), 640px);
-    min-height: clamp(200px, calc(100svh - 244px), 640px);
+    flex: 1 0 160px;
+    min-height: 160px;
     padding: 6px;
-  }
-  /* Tool rows may grow on narrow phones without resizing the edit surface. */
-  .scanner-page.editor-mode:is(.crop-active, .erase-active) .scanner-canvas-wrap {
-    flex: none;
-    height: clamp(220px, calc(100vh - 220px), 720px);
-    height: clamp(220px, calc(100svh - 220px), 720px);
-    min-height: 0;
   }
   .scanner-page.editor-mode.crop-active .scanner-canvas-wrap { padding: 22px; }
   .scanner-page.editor-mode .scanner-strip { order: 2; flex-shrink: 0; }
@@ -4578,22 +4581,13 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   /* Toolbar is icon-only on phones (app-wide .hide-sm applies): the rename
      pencil, Camera, Add and Rearrange icons then fit one serial row. */
 
-  .scanner-crop-actions {
-    justify-content: space-between;
-    gap: 4px 6px;
-    flex-shrink: 0;
-  }
+  .scanner-crop-actions { justify-content: center; gap: 6px; padding: 6px; }
   .scanner-crop-actions .scanner-crop-hint { min-height: 0; text-align: center; font-size: 11px; }
-  .scanner-crop-confirm-actions { gap: 4px; margin-inline-start: auto; }
-  .scanner-crop-actions .spacer,
+  .scanner-crop-confirm-actions { flex: 1 0 100%; }
+  .scanner-crop-confirm-actions .btn { flex: 1; }
+  .scanner-crop-confirm-actions .scanner-crop-done-btn { flex: 2; }
   .scanner-crop-tool-btn > span { display: none; }
-  .scanner-crop-tools {
-    order: -1;
-    flex: 1 0 100%;
-    justify-content: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
+  .scanner-crop-tools { flex: 1 0 100%; justify-content: center; }
   .scanner-crop-tool-btn {
     flex: 0 0 44px;
     max-width: 48px;
