@@ -4548,11 +4548,18 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     min-height: 160px;
     padding: 6px;
   }
-  .scanner-page.editor-mode.crop-active .scanner-preview-col { gap: 6px; overflow: visible; }
-  .scanner-page.editor-mode.crop-active .scanner-canvas-wrap {
+  .scanner-page.editor-mode:is(.crop-active, .erase-active) .scanner-preview-col {
+    flex: 1 0 auto;
+    gap: 4px;
+    overflow: visible;
+  }
+  .scanner-page.editor-mode:is(.crop-active, .erase-active) .scanner-canvas-wrap {
     flex: 1 0 0px;
-    min-height: 160px;
-    padding: 22px;
+    min-height: clamp(108px, 24dvh, 160px);
+  }
+  .scanner-page.editor-mode.crop-active .scanner-canvas-wrap {
+    padding: 16px;
+    overflow: visible;
   }
   .scanner-page.editor-mode .scanner-strip { order: 2; flex-shrink: 0; }
   .scanner-page.editor-mode .scanner-side { order: 3; display: none; }
@@ -4589,7 +4596,13 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   /* Toolbar is icon-only on phones (app-wide .hide-sm applies): the rename
      pencil, Camera, Add and Rearrange icons then fit one serial row. */
 
-  .scanner-crop-actions { justify-content: space-between; gap: 4px; padding: 4px; }
+  .scanner-crop-actions {
+    justify-content: space-between;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
   .scanner-crop-actions .scanner-crop-hint {
     position: absolute;
     width: 1px;
@@ -4599,14 +4612,44 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  .scanner-crop-confirm-actions { margin-inline-start: auto; gap: 4px; }
-  .scanner-crop-confirm-actions .btn { padding-inline: 8px; }
-  .scanner-crop-tools {
-    flex: 0 0 100%;
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+  .scanner-page.editor-mode { --scanner-edit-target: 44px; }
+  .scanner-toolbar-editing .scanner-rename-btn-compact,
+  .scanner-crop-confirm-actions .btn,
+  .scanner-erase-bar .scanner-brush-btn,
+  .scanner-erase-bar .scanner-hardness-btn,
+  .scanner-erase-bar .scanner-erase-actions .btn,
+  .scanner-erase-bar .scanner-hardness-close {
+    inline-size: var(--scanner-edit-target);
+    block-size: var(--scanner-edit-target);
+    min-inline-size: var(--scanner-edit-target);
+    min-block-size: var(--scanner-edit-target);
+    box-sizing: border-box;
+    justify-content: center;
+    padding: 0;
   }
-  .scanner-crop-tool-btn > span { display: none; }
+  .scanner-crop-confirm-actions { margin-inline-start: auto; gap: 4px; }
+  .scanner-crop-tools {
+    order: 1;
+    flex: 0 0 100%;
+    box-sizing: border-box;
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    justify-items: center;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--surface);
+  }
+  .scanner-crop-tools .scanner-crop-tool-btn {
+    inline-size: min(100%, var(--scanner-edit-target));
+    min-inline-size: 0;
+    block-size: var(--scanner-edit-target);
+  }
+  .scanner-crop-tool-btn > span,
+  .scanner-crop-confirm-actions .btn > span,
+  .scanner-erase-bar .scanner-brush-btn > span,
+  .scanner-erase-actions .btn > span { display: none; }
   .scanner-crop-tools .scanner-crop-tool-btn {
     padding: 0;
     background: var(--surface);
@@ -4614,13 +4657,10 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     color: var(--ink);
   }
   .scanner-crop-tools .scanner-crop-tool-btn:hover:not([aria-pressed="true"]) { background: var(--hover); }
-  @media (max-width: 350px) {
-    .scanner-crop-confirm-actions .btn > span { display: none; }
-  }
-  /* Mobile erase toolbar: structured 2-row layout with maximized canvas space */
+  /* Brush settings and history stay in two stable rows. */
   .scanner-erase-bar {
-    padding: 6px 8px;
-    gap: 6px;
+    padding: 2px 4px;
+    gap: 4px;
     border-radius: var(--r-md);
   }
 
@@ -4633,8 +4673,8 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .scanner-erase-row-main > .scanner-erase-sep,
   .scanner-erase-row-main > .spacer { display: none; }
   .scanner-brush-switch { padding: 1px; }
-  .scanner-brush-btn { padding: 4px 6px; font-size: 11.5px; }
   .scanner-erase-size { min-width: 0; gap: 3px; }
+  .scanner-erase-size .scanner-erase-slider { margin-inline: 0; }
   .scanner-erase-size .scanner-erase-val,
   .scanner-hardness-drawer .scanner-erase-val { min-width: 32px; }
   .scanner-erase-slider, .scanner-hardness-drawer .scanner-hardness-slider {
@@ -4643,7 +4683,8 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     width: 100%;
     height: 44px;
   }
-  .scanner-hardness-btn { width: 60px; justify-content: center; padding: 4px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .scanner-erase-bar .scanner-hardness-btn { gap: 2px; font-size: 10px; font-variant-numeric: tabular-nums; }
+  .scanner-hardness-btn svg { flex-shrink: 0; }
   .scanner-erase-actions {
     grid-column: 1 / -1;
     display: flex;
@@ -4652,15 +4693,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     gap: 4px;
     border-top: 1px solid var(--line);
   }
-  .scanner-erase-actions .btn { padding: 4px 6px; font-size: 12px; }
-  .scanner-erase-bar .scanner-brush-btn,
-  .scanner-erase-bar .scanner-hardness-btn,
-  .scanner-erase-bar .scanner-erase-actions .btn,
-  .scanner-erase-bar .scanner-hardness-close { min-width: 44px; min-height: 44px; }
   .scanner-hardness-drawer { padding: 0 4px; gap: 4px; }
 
   @media (max-width: 350px) {
-    .scanner-brush-btn svg,
     .scanner-erase-label,
     .scanner-hardness-drawer-title { display: none; }
   }
@@ -4669,10 +4704,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .scanner-page.erase-active .scanner-mobile-bar { display: none; }
 
   .scanner-canvas-wrap { padding: 6px; min-height: 150px; }
-  .scanner-crop-handle { width: 30px; height: 30px; }
-  .scanner-crop-handle.mid { width: 38px; height: 20px; }
+  .scanner-crop-handle { width: 24px; height: 24px; }
+  .scanner-crop-handle.mid { width: 28px; height: 16px; }
   .scanner-crop-navigation { justify-content: center; }
-  .scanner-crop-nav { width: 44px; height: 44px; }
 
   .scanner-slider { grid-template-columns: 88px 1fr; }
   .scanner-slider input[type="range"] { height: 32px; }
