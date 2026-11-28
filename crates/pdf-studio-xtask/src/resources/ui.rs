@@ -2080,7 +2080,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   display: block;
   flex-shrink: 0;
 }
-.latex-toolbar button > span:not(.latex-switcher-label) {
+.latex-toolbar button:where(:not(.latex-switcher-item)) > span:not(.latex-switcher-label) {
   display: inline-flex;
   align-items: center;
   line-height: 1;
@@ -3780,13 +3780,15 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   padding: 3px 8px;
   font-size: 10.5px;
   font-weight: 700;
+  text-align: start;
   text-transform: uppercase;
   letter-spacing: 0.05em;
   color: var(--secondary);
 }
-.latex-switcher-item {
+.latex-switcher-menu .latex-switcher-item {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 7px;
   width: 100%;
   padding: 6px 8px;
@@ -3795,7 +3797,8 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   background: transparent;
   color: var(--ink);
   font-size: 12.5px;
-  text-align: left;
+  line-height: 1.25;
+  text-align: start;
   cursor: pointer;
 }
 .latex-switcher-item:hover { background: var(--muted); }
