@@ -334,6 +334,12 @@ pub fn preload_orient_model() {
     browser::orientation::preload();
 }
 
+/// Yields control back to the browser event loop / paint cycle so heavy synchronous
+/// Rust WASM loops (CV, handwriting rendering, PDF/ZIP export) keep the UI responsive.
+pub async fn yield_to_ui() {
+    browser::yield_to_main().await;
+}
+
 pub(crate) async fn try_neural_orientation(rgba: &[u8], width: u32, height: u32) -> Option<(u16, f64)> {
     browser::orientation::detect(rgba, width, height).await
 }
@@ -365,6 +371,7 @@ pub async fn detect_rgba_orientation_smart(
 /// orientation detection on a <=768px RGBA copy, and rotates the full-resolution image
 /// clockwise when correction is needed.
 pub async fn auto_orient_image_bytes_smart(bytes: &[u8]) -> (Vec<u8>, u32, u32, u16, String) {
+    yield_to_ui().await;
     let working_bytes = match normalize_exif_image_bytes(bytes) {
         Some((out, _, _)) => out,
         None => bytes.to_vec(),
@@ -383,6 +390,7 @@ pub async fn auto_orient_image_bytes_smart(bytes: &[u8]) -> (Vec<u8>, u32, u32, 
     };
     let rgba = analysis_img.to_rgba8();
     let (aw, ah) = rgba.dimensions();
+    yield_to_ui().await;
     let (angle, reason, _used_neural) =
         detect_rgba_orientation_smart(rgba.as_raw(), aw, ah).await;
 
@@ -391,6 +399,7 @@ pub async fn auto_orient_image_bytes_smart(bytes: &[u8]) -> (Vec<u8>, u32, u32, 
         return (working_bytes, orig_w, orig_h, 0, reason);
     }
 
+    yield_to_ui().await;
     let rotated = match angle {
         90 => img.rotate90(),
         180 => img.rotate180(),

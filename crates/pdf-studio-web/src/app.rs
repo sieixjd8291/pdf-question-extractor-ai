@@ -15,7 +15,7 @@ use crate::icons::{Icon, IconKind};
 use crate::pdf_interop::{
     auto_orient_image_bytes_smart, close_pdf_document, crop_question_from_page_bytes,
     detect_questions_hybrid, encode_data_url, extract_pdf_page_text, open_pdf_document,
-    preload_orient_model, render_pdf_page_jpeg_bytes, run_book_mapping_on_pdf,
+    preload_orient_model, render_pdf_page_jpeg_bytes, run_book_mapping_on_pdf, yield_to_ui,
 };
 use crate::storage::{detect_in_app_browser, load_local_workspace, load_settings, next_uid, now_ms};
 use crate::supabase::{
@@ -376,6 +376,7 @@ pub fn App() -> impl IntoView {
                     "Analyzing page {pnum} of {tot_p} for questions & diagrams…"
                 ));
                 progress_pct.set(42.0 + ((idx as f64) / (tot_p as f64)) * 54.0);
+                yield_to_ui().await;
 
                 let det = detect_questions_hybrid(pnum, w, h, &items, &jpg).await;
                 let mut page_qs = Vec::new();

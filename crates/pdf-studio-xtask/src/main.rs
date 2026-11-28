@@ -322,6 +322,10 @@ fn collect_dist_urls(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<
         let rel = format!("{prefix}/{name}");
         let path = entry.path();
         if path.is_dir() {
+            // Skip heavy static directories from upfront SW precache; they are cached lazily via cacheFirst on demand.
+            if matches!(rel.as_str(), "/fonts" | "/papers" | "/models") {
+                continue;
+            }
             collect_dist_urls(&path, &rel, out)?;
         } else if !rel.ends_with(".map") && rel != "/index.html" && rel != "/sw.js" {
             out.push(rel.replace(' ', "%20"));
