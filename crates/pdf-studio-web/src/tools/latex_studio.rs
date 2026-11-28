@@ -1259,6 +1259,13 @@ enum NameMode {
     NewFile,
     NewSubfolder,
     RenameNode,
+    RenameToolbar,
+}
+
+fn focus_left_control(ev: &web_sys::FocusEvent) -> bool {
+    let control = ev.current_target().and_then(|el| el.dyn_into::<web_sys::Node>().ok());
+    let next = ev.related_target().and_then(|el| el.dyn_into::<web_sys::Node>().ok());
+    matches!((control, next), (Some(control), Some(next)) if !control.contains(Some(&next)))
 }
 
 #[derive(Debug, Clone)]
@@ -1328,6 +1335,14 @@ fn LaTeXProjectEditor(
     let collapsed_dirs = RwSignal::new(HashSet::<String>::new());
     let selected_file_ids = RwSignal::new(HashSet::<String>::new());
     let project_switcher_open = RwSignal::new(false);
+    let file_actions_open = RwSignal::new(false);
+    let file_actions_trigger = NodeRef::<leptos::html::Button>::new();
+    let close_file_actions = move || {
+        if let Some(trigger) = file_actions_trigger.get_untracked() {
+            let _ = trigger.focus();
+        }
+        file_actions_open.set(false);
+    };
 
     let auto_compile = RwSignal::new(get_latex_autocompile());
     let auto_compile_gen = RwSignal::new(0u64);
@@ -1955,6 +1970,42 @@ fn LaTeXProjectEditor(
         },
     );
 
+    let download_source = move || {
+        if let Some((_, file)) = active_location.get_untracked() {
+            let _ = download_bytes(file.content.as_bytes(), "text/x-tex", &file.name);
+        }
+    };
+    let no_active_file = move || active_location.with(Option::is_none);
+    let cannot_clear_source = move || {
+        active_location.with(|location| location.as_ref().is_none_or(|(_, file)| file.content.is_empty()))
+    };
+
+    let rename_trigger_ref = NodeRef::<leptos::html::Button>::new();
+    let rename_input_ref = NodeRef::<leptos::html::Input>::new();
+    let rename_toolbar_open = move || name_prompt.with(|prompt| {
+        prompt.as_ref().is_some_and(|prompt| prompt.mode == NameMode::RenameToolbar)
+    });
+    let focus_rename_trigger = move || {
+        if let Some(trigger) = rename_trigger_ref.get_untracked() {
+            let _ = trigger.focus();
+        }
+    };
+    Effect::new(move |_| {
+        if rename_toolbar_open() {
+            if let Some(input) = rename_input_ref.get() {
+                let _ = input.focus();
+                input.select();
+            }
+        }
+    });
+    let rename_label = move || {
+        active_location.with(|location| match location {
+            Some((_, file)) => format!("Rename file: {}", file.name),
+            None => "Rename file".to_string(),
+        })
+    };
+    let rename_valid = move || name_input.with(|name| !name.trim().is_empty() && !sanitize_file_name(name).is_empty());
+
     let open_name_prompt = move |mode: NameMode, target_id: Option<String>, initial: &str| {
         name_input.set(initial.to_string());
         name_prompt.set(Some(NamePrompt { mode, target_id }));
@@ -2002,7 +2053,7 @@ fn LaTeXProjectEditor(
                     }
                 }
             }
-            NameMode::RenameNode => {
+            NameMode::RenameNode | NameMode::RenameToolbar => {
                 if let Some(tid) = prompt.target_id {
                     let is_file = find_file_location(&ws.tree, &tid).is_some();
                     let clean = if is_file {
@@ -2272,17 +2323,32 @@ fn LaTeXProjectEditor(
             on:pointerup=move |_| drag_divider.set(None)
         >
             {/* Top Studio Toolbar */}
-            <div class="latex-toolbar">
-                <div class="field-group latex-toolbar-files">
+            <div class="latex-toolbar" role="group" aria-label="Workspace controls">
+                <div class="latex-toolbar-context">
                     <button
                         type="button"
-                        class=move || if side_open.get() { "icon-button latex-tool-icon on" } else { "icon-button latex-tool-icon" }
+                        class="icon-button latex-toolbar-icon latex-sidebar-toggle"
                         aria-pressed=move || side_open.get().to_string()
                         aria-label="Toggle project sidebar"
-                        on:click=move |_| side_open.update(|v| *v = !*v)
+                        title="Toggle project sidebar"
+                        on:click=move |_| {
+                            if mobile_pane.get_untracked() == "files" {
+                                mobile_pane.set("editor");
+                            }
+                            side_open.update(|open| *open = !*open);
+                        }
                     >
-                        <Icon kind=IconKind::PanelLeft size=16 />
-                        <span class="latex-file-caption">"Sidebar"</span>
+                        <Icon kind=IconKind::PanelLeft size=15 />
+                    </button>
+                    <button
+                        type="button"
+                        class="icon-button latex-toolbar-icon latex-mobile-files-toggle"
+                        aria-pressed=move || (mobile_pane.get() == "files").to_string()
+                        aria-label="Toggle Files pane"
+                        title="Toggle Files pane"
+                        on:click=move |_| mobile_pane.update(|pane| *pane = if *pane == "files" { "editor" } else { "files" })
+                    >
+                        <Icon kind=IconKind::PanelLeft size=15 />
                     </button>
 
                     {/* Projects Breadcrumb & Switcher */}
@@ -2291,6 +2357,7 @@ fn LaTeXProjectEditor(
                             type="button"
                             class="btn quiet btn-sm latex-breadcrumb-back"
                             title="Back to Projects Hub"
+                            aria-label="Back to Projects Hub"
                             on:click=move |_| {
                                 project_switcher_open.set(false);
                                 opened_project_id.set(None);
@@ -2309,8 +2376,10 @@ fn LaTeXProjectEditor(
                             folder_name.map(|fname| {
                                 let fname_title = fname.clone();
                                 view! {
-                                    <span class="latex-breadcrumb-sep" aria-hidden="true">"/"</span>
-                                    <span class="latex-breadcrumb-folder" title=fname_title>{fname}</span>
+                                    <span class="latex-breadcrumb-parent">
+                                        <span class="latex-breadcrumb-sep" aria-hidden="true">"/"</span>
+                                        <span class="latex-breadcrumb-folder" title=fname_title>{fname}</span>
+                                    </span>
                                 }
                             })
                         }}
@@ -2320,7 +2389,12 @@ fn LaTeXProjectEditor(
                                 type="button"
                                 class="latex-switcher-btn"
                                 aria-expanded=move || project_switcher_open.get().to_string()
-                                title="Switch project"
+                                title=move || active_project.with(|project| {
+                                    project.as_ref().map_or_else(|| "Switch project".to_string(), |p| format!("Switch project: {}", p.name))
+                                })
+                                aria-label=move || active_project.with(|project| {
+                                    project.as_ref().map_or_else(|| "Switch project".to_string(), |p| format!("Switch project: {}", p.name))
+                                })
                                 on:click=move |_| project_switcher_open.update(|v| *v = !*v)
                             >
                                 <span class="latex-switcher-label">
@@ -2397,63 +2471,170 @@ fn LaTeXProjectEditor(
                         </div>
                     </nav>
 
-                    <button
-                        type="button"
-                        class="latex-doc"
-                        style="background: transparent; border: none; padding: 2px 6px; border-radius: var(--r-sm); display: inline-flex; align-items: center; gap: 6px; color: inherit; font: inherit;"
-                        disabled=move || active_location.get().is_none()
-                        on:click=move |_| {
-                            if let Some((_, f)) = active_location.get_untracked() {
-                                open_name_prompt(NameMode::RenameNode, Some(f.id), &f.name);
+                    <div
+                        class="latex-toolbar-rename"
+                        on:focusout=move |ev| {
+                            if rename_toolbar_open() && focus_left_control(&ev) {
+                                name_prompt.set(None);
+                            }
+                        }
+                        on:keydown=move |ev| {
+                            if ev.is_composing() || ev.key_code() == 229 { return; }
+                            if ev.key() == "Escape" && rename_toolbar_open() {
+                                ev.stop_propagation();
+                                focus_rename_trigger();
+                                name_prompt.set(None);
                             }
                         }
                     >
-                        <Icon kind=IconKind::Pencil size=14 />
-                        <span class="latex-filename-caption">
-                            {move || active_location.get().map(|(_, f)| f.name).unwrap_or_else(|| "No file open".to_string())}
-                        </span>
-                    </button>
+                        <button
+                            node_ref=rename_trigger_ref
+                            type="button"
+                            class="icon-button latex-toolbar-icon"
+                            title=rename_label
+                            aria-label=rename_label
+                            aria-expanded=move || rename_toolbar_open().to_string()
+                            disabled=move || active_location.get().is_none()
+                            on:click=move |_| {
+                                if rename_toolbar_open() {
+                                    focus_rename_trigger();
+                                    name_prompt.set(None);
+                                } else if let Some((_, f)) = active_location.get_untracked() {
+                                    project_switcher_open.set(false);
+                                    open_name_prompt(NameMode::RenameToolbar, Some(f.id), &f.name);
+                                }
+                            }
+                        >
+                            <Icon kind=IconKind::Pencil size=14 />
+                        </button>
+                        <Show when=rename_toolbar_open>
+                            <div class="latex-rename-popover" role="group" aria-label="Rename file">
+                                <label for="latex-rename-path">"File name or relative path"</label>
+                                <div class="latex-rename-field">
+                                    <input
+                                        node_ref=rename_input_ref
+                                        id="latex-rename-path"
+                                        type="text"
+                                        prop:value=move || name_input.get()
+                                        on:input=move |ev| name_input.set(event_target_value(&ev))
+                                        on:keydown=move |ev| {
+                                            if ev.is_composing() || ev.key_code() == 229 { return; }
+                                            if ev.key() == "Enter" {
+                                                ev.prevent_default();
+                                                if rename_valid() {
+                                                    focus_rename_trigger();
+                                                    submit_name_prompt();
+                                                }
+                                            }
+                                        }
+                                    />
+                                    <button
+                                        type="button"
+                                        class="btn primary btn-sm"
+                                        disabled=move || !rename_valid()
+                                        on:click=move |_| {
+                                            focus_rename_trigger();
+                                            submit_name_prompt();
+                                        }
+                                    >"Rename"</button>
+                                    <button
+                                        type="button"
+                                        class="icon-button latex-toolbar-icon"
+                                        aria-label="Cancel rename"
+                                        title="Cancel rename"
+                                        on:click=move |_| {
+                                            focus_rename_trigger();
+                                            name_prompt.set(None);
+                                        }
+                                    ><Icon kind=IconKind::X size=14 /></button>
+                                </div>
+                            </div>
+                        </Show>
+                    </div>
 
+                </div>
+
+                <div class="latex-toolbar-file-actions" role="group" aria-label="File actions">
                     <button
                         id="btn-import-workspace"
                         type="button"
-                        class="btn secondary btn-sm"
+                        class="btn secondary btn-sm latex-toolbar-import"
+                        aria-label="Import files"
                         title="Import .zip, .tar, .tgz, folders, or code files"
                         on:click=move |_| import_modal_open.set(true)
                     >
                         <Icon kind=IconKind::FolderArchive size=14 />
-                        <span>"Import"</span>
+                        <span class="latex-toolbar-label">"Import"</span>
                     </button>
-
                     <button
                         type="button"
-                        class="btn quiet btn-sm"
-                        disabled=move || active_location.get().is_none()
+                        class="btn quiet btn-sm latex-toolbar-secondary"
+                        disabled=no_active_file
+                        aria-label="Download source file"
                         title="Download the open source file"
-                        on:click=move |_| {
-                            if let Some((_, f)) = active_location.get_untracked() {
-                                let _ = download_bytes(f.content.as_bytes(), "text/x-tex", &f.name);
-                            }
-                        }
+                        on:click=move |_| download_source()
                     >
                         <Icon kind=IconKind::Download size=14 />
-                        <span>
-                            <span class="latex-desktop-caption">".tex"</span>
-                            <span class="latex-mobile-caption">"Download"</span>
-                        </span>
+                        <span>".tex"</span>
                     </button>
-
                     <button
                         type="button"
-                        class="btn quiet btn-sm"
-                        disabled=move || active_location.get().map(|(_, f)| f.content.is_empty()).unwrap_or(true)
+                        class="btn quiet btn-sm latex-toolbar-secondary"
+                        disabled=cannot_clear_source
                         title="Clear the open file"
                         on:click=move |_| confirm_clear.set(true)
                     >
                         <Icon kind=IconKind::Eraser size=14 />
                         <span>"Clear"</span>
                     </button>
+                    <div
+                        class="latex-toolbar-more"
+                        on:focusout=move |ev| {
+                            if file_actions_open.get_untracked() && focus_left_control(&ev) {
+                                file_actions_open.set(false);
+                            }
+                        }
+                        on:keydown=move |ev| {
+                            if ev.key() == "Escape" && file_actions_open.get_untracked() {
+                                ev.stop_propagation();
+                                close_file_actions();
+                            }
+                        }
+                    >
+                        <button
+                            node_ref=file_actions_trigger
+                            type="button"
+                            class="icon-button latex-toolbar-icon"
+                            aria-label="More file actions"
+                            title="More file actions"
+                            aria-expanded=move || file_actions_open.get().to_string()
+                            on:click=move |_| {
+                                if let Some(trigger) = file_actions_trigger.get_untracked() {
+                                    let _ = trigger.focus();
+                                }
+                                file_actions_open.update(|open| *open = !*open);
+                            }
+                        ><span class="latex-overflow-icon" aria-hidden="true">"⋯"</span></button>
+                        <Show when=move || file_actions_open.get()>
+                            <div class="latex-file-actions-popover" role="group" aria-label="More file actions">
+                                <button type="button" class="btn quiet btn-sm latex-overflow-import" on:click=move |_| {
+                                    close_file_actions();
+                                    import_modal_open.set(true);
+                                }><Icon kind=IconKind::FolderArchive size=14 />"Import files"</button>
+                                <button type="button" class="btn quiet btn-sm" disabled=no_active_file on:click=move |_| {
+                                    close_file_actions();
+                                    download_source();
+                                }><Icon kind=IconKind::Download size=14 />"Download source"</button>
+                                <button type="button" class="btn quiet btn-sm" disabled=cannot_clear_source on:click=move |_| {
+                                    close_file_actions();
+                                    confirm_clear.set(true);
+                                }><Icon kind=IconKind::Eraser size=14 />"Clear open file"</button>
+                            </div>
+                        </Show>
+                    </div>
+                </div>
 
+                <div class="latex-toolbar-tools" role="group" aria-label="Workspace tools">
                     {move || match auth.user.get() {
                         Some(user) => {
                             let initial = user
@@ -2469,11 +2650,13 @@ fn LaTeXProjectEditor(
                                 .and_then(|e| validate_official_email(e).provider_name)
                                 .unwrap_or_else(|| "Official Account".to_string());
                             view! {
-                                <div style="position: relative;">
+                                <div class="latex-toolbar-account">
                                     <button
                                         id="btn-account-profile"
                                         type="button"
-                                        class="icon-button latex-account-profile"
+                                        class="icon-button latex-toolbar-icon latex-account-profile"
+                                        aria-label="Workspace account and sync settings"
+                                        title="Workspace account and sync settings"
                                         aria-expanded=move || account_menu_open.get().to_string()
                                         on:click=move |_| account_menu_open.update(|v| *v = !*v)
                                     >
@@ -2543,57 +2726,63 @@ fn LaTeXProjectEditor(
                                     type="button"
                                     id="btn-signin-latex"
                                     class="btn quiet btn-sm"
+                                    aria-label="Log in"
+                                    title="Log in"
                                     on:click=move |_| {
                                         auth_modal_mode.set(AuthMode::SignIn);
                                         auth_modal_open.set(true);
                                     }
                                 >
                                     <Icon kind=IconKind::LogIn size=13 />
-                                    <span>"Log In"</span>
+                                    <span class="latex-toolbar-label">"Log In"</span>
                                 </button>
                                 <button
                                     type="button"
                                     id="btn-signup-latex"
                                     class="btn secondary btn-sm"
+                                    aria-label="Sign up"
+                                    title="Sign up"
                                     on:click=move |_| {
                                         auth_modal_mode.set(AuthMode::SignUp);
                                         auth_modal_open.set(true);
                                     }
                                 >
                                     <Icon kind=IconKind::UserPlus size=13 />
-                                    <span>"Sign Up"</span>
+                                    <span class="latex-toolbar-label">"Sign Up"</span>
                                 </button>
                             </div>
                         }.into_any(),
                     }}
-                </div>
-
-                <div class="field-group latex-toolbar-actions">
+                    <span class="latex-toolbar-status" role="status">
+                        {move || if compiling.get() { "Compiling PDF…" } else if repairing.get() { "Repairing source…" } else { "" }}
+                    </span>
                     <button
                         id="btn-compile"
                         type="button"
                         class="btn primary btn-sm"
-                        disabled=move || compiling.get() || repairing.get() || active_location.get().is_none()
-                        title="Compile to PDF (Ctrl+Enter)"
+                        disabled=move || compiling.get() || repairing.get() || no_active_file()
+                        aria-label=move || if compiling.get() { "Compiling PDF" } else if repairing.get() { "Repairing source" } else { "Compile to PDF" }
+                        title=move || if compiling.get() { "Compiling PDF…" } else if repairing.get() { "Repairing source…" } else { "Compile to PDF (Ctrl+Enter)" }
                         on:click=move |_| run_compile()
                     >
-                        {move || if compiling.get() {
-                            view! { <><Icon kind=IconKind::RefreshCcw size=15 class="spinner" /><span>"Compiling…"</span></> }.into_any()
+                        {move || if compiling.get() || repairing.get() {
+                            view! { <Icon kind=IconKind::RefreshCcw size=15 class="spinner" /> }.into_any()
                         } else {
-                            view! { <><Icon kind=IconKind::Play size=15 /><span>"Compile"</span></> }.into_any()
+                            view! { <Icon kind=IconKind::Play size=15 /> }.into_any()
                         }}
+                        <span class="latex-toolbar-label">{move || if compiling.get() { "Compiling…" } else if repairing.get() { "Repairing…" } else { "Compile" }}</span>
                     </button>
                     <button
                         type="button"
                         class=move || if assistant_open.get() { "btn secondary btn-sm on" } else { "btn secondary btn-sm" }
                         aria-pressed=move || assistant_open.get().to_string()
-                        disabled=move || active_location.get().is_none()
-                        on:click=move |_| {
-                            assistant_open.update(|v| *v = !*v);
-                        }
+                        aria-label="Assistant"
+                        title="Assistant"
+                        disabled=no_active_file
+                        on:click=move |_| assistant_open.update(|open| *open = !*open)
                     >
                         <Icon kind=IconKind::Sparkles size=14 />
-                        <span>"Assistant"</span>
+                        <span class="latex-toolbar-label">"Assistant"</span>
                     </button>
                 </div>
             </div>
@@ -3434,7 +3623,7 @@ fn LaTeXProjectEditor(
             </div>
 
             {/* Name Prompt Dialog */}
-            {move || name_prompt.get().map(|np| {
+            {move || name_prompt.get().and_then(|np| {
                 let (title, label, confirm_lbl) = match np.mode {
                     NameMode::NewFile => (
                         "New file",
@@ -3447,8 +3636,9 @@ fn LaTeXProjectEditor(
                         "Create",
                     ),
                     NameMode::RenameNode => ("Rename", "New name or relative path", "Rename"),
+                    NameMode::RenameToolbar => return None,
                 };
-                view! {
+                Some(view! {
                     <div
                         class="modal-backdrop"
                         style="z-index: 70;"
@@ -3490,7 +3680,7 @@ fn LaTeXProjectEditor(
                             </footer>
                         </div>
                     </div>
-                }
+                })
             })}
 
             {/* Move File Dialog */}

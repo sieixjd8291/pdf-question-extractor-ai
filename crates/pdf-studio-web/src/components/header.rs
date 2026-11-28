@@ -53,8 +53,8 @@ pub fn Header(
                     <span class="brand-icon">
                         <Icon kind=IconKind::FileText size=16 />
                     </span>
-                    <div>
-                        "PDF "<strong>"Studio"</strong>
+                    <div class="brand-copy">
+                        <span>"PDF "<strong>"Studio"</strong></span>
                         <small>"Chapter mapper & question extractor"</small>
                     </div>
                 </div>
@@ -63,11 +63,12 @@ pub fn Header(
                         type="button"
                         disabled=move || is_processing.get()
                         aria-current=move || if app_mode.get() == AppMode::Dashboard { Some("page") } else { None }
+                        aria-label="Dashboard"
+                        title="Dashboard"
                         on:click=move |_| on_change_mode.run(AppMode::Dashboard)
                     >
                         <Icon kind=IconKind::LayoutDashboard size=15 />
-                        <span class="hide-sm">"Dashboard"</span>
-                        <span class="show-sm">"Home"</span>
+                        <span class="header-nav-label">"Dashboard"</span>
                     </button>
                 </nav>
                 <div class="header-actions">
@@ -123,6 +124,7 @@ pub fn Header(
                         disabled=move || is_processing.get()
                         on:click=move |_| on_open_settings.run(())
                         aria-label="Open settings"
+                        title="Open settings"
                     >
                         <Icon kind=IconKind::Settings2 size=16 />
                     </button>
