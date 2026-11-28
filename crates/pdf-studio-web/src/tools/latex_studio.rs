@@ -1335,14 +1335,6 @@ fn LaTeXProjectEditor(
     let collapsed_dirs = RwSignal::new(HashSet::<String>::new());
     let selected_file_ids = RwSignal::new(HashSet::<String>::new());
     let project_switcher_open = RwSignal::new(false);
-    let file_actions_open = RwSignal::new(false);
-    let file_actions_trigger = NodeRef::<leptos::html::Button>::new();
-    let close_file_actions = move || {
-        if let Some(trigger) = file_actions_trigger.get_untracked() {
-            let _ = trigger.focus();
-        }
-        file_actions_open.set(false);
-    };
 
     let auto_compile = RwSignal::new(get_latex_autocompile());
     let auto_compile_gen = RwSignal::new(0u64);
@@ -2554,86 +2546,17 @@ fn LaTeXProjectEditor(
 
                 </div>
 
-                <div class="latex-toolbar-file-actions" role="group" aria-label="File actions">
-                    <button
-                        id="btn-import-workspace"
-                        type="button"
-                        class="btn secondary btn-sm latex-toolbar-import"
-                        aria-label="Import files"
-                        title="Import .zip, .tar, .tgz, folders, or code files"
-                        on:click=move |_| import_modal_open.set(true)
-                    >
-                        <Icon kind=IconKind::FolderArchive size=14 />
-                        <span class="latex-toolbar-label">"Import"</span>
-                    </button>
-                    <button
-                        type="button"
-                        class="btn quiet btn-sm latex-toolbar-secondary"
-                        disabled=no_active_file
-                        aria-label="Download source file"
-                        title="Download the open source file"
-                        on:click=move |_| download_source()
-                    >
-                        <Icon kind=IconKind::Download size=14 />
-                        <span>".tex"</span>
-                    </button>
-                    <button
-                        type="button"
-                        class="btn quiet btn-sm latex-toolbar-secondary latex-toolbar-clear"
-                        disabled=cannot_clear_source
-                        aria-label="Clear the open file"
-                        title="Clear the open file"
-                        on:click=move |_| confirm_clear.set(true)
-                    >
-                        <Icon kind=IconKind::Eraser size=14 />
-                        <span>"Clear"</span>
-                    </button>
-                    <div
-                        class="latex-toolbar-more"
-                        on:focusout=move |ev| {
-                            if file_actions_open.get_untracked() && focus_left_control(&ev) {
-                                file_actions_open.set(false);
-                            }
-                        }
-                        on:keydown=move |ev| {
-                            if ev.key() == "Escape" && file_actions_open.get_untracked() {
-                                ev.stop_propagation();
-                                close_file_actions();
-                            }
-                        }
-                    >
-                        <button
-                            node_ref=file_actions_trigger
-                            type="button"
-                            class="icon-button latex-toolbar-icon"
-                            aria-label="More file actions"
-                            title="More file actions"
-                            aria-expanded=move || file_actions_open.get().to_string()
-                            on:click=move |_| {
-                                if let Some(trigger) = file_actions_trigger.get_untracked() {
-                                    let _ = trigger.focus();
-                                }
-                                file_actions_open.update(|open| *open = !*open);
-                            }
-                        ><svg class="latex-overflow-icon" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="19" cy="12" r="1.8" /></svg></button>
-                        <Show when=move || file_actions_open.get()>
-                            <div class="latex-file-actions-popover" role="group" aria-label="More file actions">
-                                <button type="button" class="btn quiet btn-sm latex-overflow-import" on:click=move |_| {
-                                    close_file_actions();
-                                    import_modal_open.set(true);
-                                }><Icon kind=IconKind::FolderArchive size=14 />"Import files"</button>
-                                <button type="button" class="btn quiet btn-sm" disabled=no_active_file on:click=move |_| {
-                                    close_file_actions();
-                                    download_source();
-                                }><Icon kind=IconKind::Download size=14 />"Download source"</button>
-                                <button type="button" class="btn quiet btn-sm" disabled=cannot_clear_source on:click=move |_| {
-                                    close_file_actions();
-                                    confirm_clear.set(true);
-                                }><Icon kind=IconKind::Eraser size=14 />"Clear open file"</button>
-                            </div>
-                        </Show>
-                    </div>
-                </div>
+                <button
+                    id="btn-import-workspace"
+                    type="button"
+                    class="btn secondary btn-sm latex-toolbar-import"
+                    aria-label="Import files"
+                    title="Import .zip, .tar, .tgz, folders, or code files"
+                    on:click=move |_| import_modal_open.set(true)
+                >
+                    <Icon kind=IconKind::FolderArchive size=14 />
+                    <span class="latex-toolbar-label">"Import"</span>
+                </button>
 
                 <div class="latex-toolbar-tools" role="group" aria-label="Workspace tools">
                     {move || match auth.user.get() {
@@ -3133,15 +3056,15 @@ fn LaTeXProjectEditor(
 
                 {/* Source Editor Pane */}
                 <section class="latex-pane latex-editor-pane" aria-label="LaTeX source editor">
-                    <div class="latex-pane-head">
-                        <div style="display: inline-flex; align-items: center; gap: 8px; min-width: 0;">
+                    <div class="latex-pane-head latex-source-head">
+                        <div class="latex-source-title">
                             <span>"Source"</span>
                             {move || {
                                 let active_id = active_location.get().map(|(_, f)| f.id);
                                 let target = compile_target_location.get().map(|(_, f)| (f.id, f.name));
                                 match (active_id, target) {
                                     (Some(aid), Some((tid, tname))) if aid != tid => Some(view! {
-                                        <span class="latex-entry-pill" title="Compile always targets the project Main file">
+                                        <span class="latex-entry-pill" title=format!("Compile always targets the project Main file: {tname}")>
                                             {format!("Compiles {tname}")}
                                         </span>
                                     }),
@@ -3156,7 +3079,7 @@ fn LaTeXProjectEditor(
                             } else {
                                 "no file open".to_string()
                             }}
-                            <span class="latex-pane-meta">
+                            <span class="latex-source-cloud-meta">
                                 {move || active_location.get().is_some().then(|| {
                                     let sync_lbl = if auth.user.get().is_some() {
                                         match cloud_status.get() {
@@ -3171,6 +3094,30 @@ fn LaTeXProjectEditor(
                                 })}
                             </span>
                         </span>
+                        <div class="latex-source-actions" role="group" aria-label="Source file actions">
+                            <button
+                                type="button"
+                                class="btn secondary btn-sm latex-source-action"
+                                disabled=no_active_file
+                                aria-label="Download source file (.tex)"
+                                title="Download the open source file"
+                                on:click=move |_| download_source()
+                            >
+                                <Icon kind=IconKind::Download size=14 />
+                                <span>".tex"</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="btn secondary btn-sm latex-source-action latex-source-clear"
+                                disabled=cannot_clear_source
+                                aria-label="Clear the open file"
+                                title="Clear the open file"
+                                on:click=move |_| confirm_clear.set(true)
+                            >
+                                <Icon kind=IconKind::Eraser size=14 />
+                                <span>"Clear"</span>
+                            </button>
+                        </div>
                     </div>
 
                     <div class="latex-editor-wrap">
