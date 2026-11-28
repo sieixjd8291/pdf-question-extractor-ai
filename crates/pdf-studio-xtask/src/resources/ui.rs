@@ -2000,17 +2000,21 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 
 .latex-toolbar {
   --latex-control: 30px;
-  --latex-toolbar-gap: 6px;
+  --latex-toolbar-gap: 8px;
   position: relative;
   display: flex;
   flex: 0 0 auto;
   align-items: center;
+  justify-content: space-between;
   gap: var(--latex-toolbar-gap);
+  width: 100%;
   min-width: 0;
-  padding: 3px 6px;
+  min-height: 40px;
+  padding: 4px 8px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--r-md);
+  box-shadow: var(--shadow-xs);
 }
 .latex-toolbar-context,
 .latex-toolbar-file-actions,
@@ -2020,23 +2024,110 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   align-items: center;
   gap: 4px;
 }
-.latex-toolbar-context { min-width: 0; }
+.latex-toolbar-context {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 .latex-toolbar-context > :not(.latex-breadcrumb),
 .latex-toolbar-file-actions,
 .latex-toolbar-tools { flex-shrink: 0; }
-.latex-toolbar-file-actions,
-.latex-toolbar-tools {
-  border-inline-start: 1px solid var(--line);
-  padding-inline-start: var(--latex-toolbar-gap);
+.latex-toolbar-context .latex-breadcrumb {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding-inline-start: 8px;
+  margin-inline-start: 2px;
 }
-.latex-toolbar-tools { margin-inline-start: auto; }
+.latex-toolbar-context .latex-breadcrumb::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+}
+/* Center segmented pill for Document / File Actions (Import, .tex, Clear) */
+.latex-toolbar-file-actions {
+  gap: 2px;
+  padding: 2px;
+  background: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.latex-toolbar-tools {
+  margin-inline-start: auto;
+  gap: 6px;
+}
+/* Strict internal vertical middle alignment across every toolbar control */
+.latex-toolbar button,
+.latex-toolbar .btn-sm,
+.latex-toolbar .latex-toolbar-icon,
+.latex-toolbar .latex-switcher-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  line-height: 1;
+  box-sizing: border-box;
+  border-radius: 7px;
+}
+.latex-toolbar button > svg,
+.latex-toolbar .latex-switcher-btn > svg {
+  display: block;
+  flex-shrink: 0;
+}
+.latex-toolbar button > span:not(.latex-switcher-label) {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+}
 .latex-toolbar .btn-sm {
   height: var(--latex-control);
   min-height: var(--latex-control);
-  padding: 0 7px;
+  padding: 0 9px;
   gap: 5px;
-  font-size: 12px;
+  font-size: 12.5px;
+  font-weight: 600;
   white-space: nowrap;
+}
+.latex-toolbar .latex-breadcrumb-back {
+  padding: 0 7px;
+  font-weight: 500;
+  color: var(--secondary);
+}
+.latex-toolbar .latex-breadcrumb-back:hover {
+  background: var(--muted);
+  color: var(--ink);
+}
+.latex-toolbar .latex-switcher-btn {
+  height: var(--latex-control);
+  min-height: var(--latex-control);
+  max-width: min(190px, 100%);
+  padding: 0 8px;
+  gap: 5px;
+  border: 1px solid var(--line);
+  background: var(--muted);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: none;
+}
+.latex-toolbar .latex-switcher-btn:hover,
+.latex-toolbar .latex-switcher-btn[aria-expanded="true"] {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-xs);
+}
+.latex-toolbar .latex-switcher-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.2;
 }
 .latex-toolbar .latex-toolbar-icon {
   width: var(--latex-control);
@@ -2044,24 +2135,95 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   height: var(--latex-control);
   min-height: var(--latex-control);
   padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--secondary);
 }
-.latex-toolbar button > svg { flex-shrink: 0; }
-.latex-toolbar-icon[aria-pressed="true"],
-.latex-toolbar-icon[aria-expanded="true"] {
+.latex-toolbar .latex-toolbar-icon:hover {
+  background: var(--muted);
+  color: var(--ink);
+}
+.latex-toolbar .latex-toolbar-icon[aria-pressed="true"],
+.latex-toolbar .latex-toolbar-icon[aria-expanded="true"] {
   background: var(--accent-soft);
   color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
 }
-.latex-toolbar-rename > button { color: var(--accent); }
+.latex-toolbar-rename > button { color: var(--secondary); }
+.latex-toolbar-rename > button:hover {
+  background: var(--muted);
+  color: var(--accent);
+}
+/* Uniform segmented styling inside File Actions pill */
+.latex-toolbar-file-actions > .btn-sm,
+.latex-toolbar-file-actions .latex-toolbar-more > .latex-toolbar-icon {
+  height: calc(var(--latex-control) - 4px);
+  min-height: calc(var(--latex-control) - 4px);
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: none;
+}
+.latex-toolbar-file-actions .latex-toolbar-more > .latex-toolbar-icon {
+  width: calc(var(--latex-control) - 4px);
+  min-width: calc(var(--latex-control) - 4px);
+}
+.latex-toolbar-file-actions > .latex-toolbar-import {
+  color: var(--ink);
+  font-weight: 600;
+}
+.latex-toolbar-file-actions > .btn-sm:hover:not(:disabled),
+.latex-toolbar-file-actions .latex-toolbar-more > .latex-toolbar-icon:hover,
+.latex-toolbar-file-actions .latex-toolbar-more > .latex-toolbar-icon[aria-expanded="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--line) 85%, transparent);
+  box-shadow: var(--shadow-xs);
+}
+.latex-toolbar-file-actions > .latex-toolbar-clear:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: transparent;
+  box-shadow: none;
+}
+.latex-toolbar-tools > .btn.secondary {
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-xs);
+}
+.latex-toolbar-tools > .btn.secondary:hover:not(:disabled) {
+  background: var(--muted);
+  border-color: var(--line-strong);
+}
+.latex-toolbar-tools > .btn.secondary.on {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--accent);
+  box-shadow: none;
+}
 .latex-toolbar .latex-account-profile {
-  border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--line));
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1;
 }
 .latex-toolbar .latex-account-profile:hover,
-.latex-toolbar .latex-account-profile[aria-expanded="true"] { border-color: var(--accent); }
+.latex-toolbar .latex-account-profile[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.latex-toolbar button:focus:not(:focus-visible) { outline: none; }
+.latex-toolbar button:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+}
 .latex-toolbar-account,
 .latex-toolbar-more { position: relative; }
 .latex-toolbar-more,
@@ -2098,15 +2260,28 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .latex-file-actions-popover { display: grid; gap: 2px; min-width: 164px; padding: 4px; }
 .latex-file-actions-popover .btn { justify-content: flex-start; text-align: start; }
 
+/* Balanced 3-zone desktop layout: Left Context | Center File Actions | Right Build Tools */
+@media (min-width: 1100px) {
+  .latex-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+  }
+  .latex-toolbar-context { justify-self: start; max-width: 100%; }
+  .latex-toolbar-file-actions { justify-self: center; }
+  .latex-toolbar-tools { justify-self: end; margin-inline-start: 0; }
+}
 @media (min-width: 601px) {
-  .latex-toolbar #btn-compile { min-width: 102px; }
+  .latex-toolbar #btn-compile { min-width: 96px; padding: 0 12px; }
+  .latex-toolbar-account { margin-inline-end: 2px; }
 }
 @media (min-width: 901px) {
   .latex-toolbar-rename { position: relative; }
   .latex-rename-popover { width: 340px; }
 }
 @media (max-width: 900px) {
-  .latex-toolbar { --latex-control: 32px; }
+  .latex-toolbar { --latex-control: 32px; gap: 6px; }
   .latex-toolbar .latex-sidebar-toggle,
   .latex-toolbar .latex-toolbar-secondary,
   .latex-toolbar .auth-header-toggle .latex-toolbar-label { display: none; }
@@ -2122,11 +2297,9 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .latex-toolbar {
     --latex-control: 30px;
     --latex-toolbar-gap: 4px;
-    width: 100%;
     min-height: 38px;
     padding: 3px 5px;
     gap: 4px;
-    border-radius: var(--r-md);
     box-shadow: none;
   }
   .latex-toolbar-context {
@@ -2138,41 +2311,49 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
     flex: 0 1 auto;
     min-width: 0;
     gap: 2px;
+    padding-inline-start: 0;
+    margin-inline-start: 0;
   }
+  .latex-toolbar-context .latex-breadcrumb::before { display: none; }
   .latex-toolbar-context .latex-switcher-wrap {
     flex: 0 1 auto;
     min-width: 0;
   }
   .latex-toolbar .latex-switcher-btn {
-    height: var(--latex-control);
-    min-height: var(--latex-control);
     max-width: 100%;
     padding: 0 7px;
     gap: 3px;
-    border-radius: 7px;
-    border-color: var(--line);
-    background: var(--muted);
     font-size: 12px;
-    font-weight: 600;
   }
   .latex-toolbar .latex-toolbar-label,
   .latex-breadcrumb-back > span,
   .latex-toolbar-context .latex-breadcrumb > .latex-breadcrumb-sep { display: none; }
-  .latex-toolbar-file-actions,
-  .latex-toolbar-tools {
-    border-inline-start: none;
-    padding-inline-start: 0;
+  .latex-toolbar-file-actions {
+    background: transparent;
+    border: none;
+    padding: 0;
+    gap: 2px;
   }
-  .latex-toolbar-file-actions { gap: 2px; }
   .latex-toolbar-tools {
     margin-inline-start: auto;
     gap: 4px;
     padding-inline-start: 6px;
-    border-inline-start: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+    position: relative;
+  }
+  .latex-toolbar-tools::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 1px;
+    height: 16px;
+    background: color-mix(in srgb, var(--line) 85%, transparent);
   }
   .latex-toolbar .latex-toolbar-icon,
   .latex-toolbar .latex-breadcrumb-back,
   .latex-toolbar-file-actions > .btn,
+  .latex-toolbar-file-actions .latex-toolbar-more > .latex-toolbar-icon,
   .latex-toolbar-tools > .btn,
   .latex-toolbar .auth-header-toggle .btn {
     width: var(--latex-control);
@@ -2183,39 +2364,8 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
     border-radius: 7px;
     box-shadow: none;
   }
-  .latex-toolbar .latex-toolbar-icon,
-  .latex-toolbar .latex-breadcrumb-back {
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--secondary);
-  }
-  .latex-toolbar .latex-toolbar-icon:hover,
-  .latex-toolbar .latex-breadcrumb-back:hover {
-    background: var(--muted);
-    color: var(--ink);
-  }
-  .latex-toolbar .latex-toolbar-icon[aria-pressed="true"],
-  .latex-toolbar .latex-toolbar-icon[aria-expanded="true"] {
-    background: var(--accent-soft);
-    color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 22%, transparent);
-  }
-  .latex-toolbar .latex-toolbar-rename > button { color: var(--secondary); }
-  .latex-toolbar .latex-toolbar-rename > button:hover { color: var(--accent); }
-  .latex-toolbar .latex-account-profile {
-    border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 12px;
-    font-weight: 700;
-  }
-  .latex-toolbar button:focus:not(:focus-visible) { outline: none; }
-  .latex-toolbar button:focus-visible {
-    outline: 1.5px solid var(--accent);
-    outline-offset: -1px;
-  }
   .latex-toolbar button > svg { width: 14px; height: 14px; }
-  .latex-toolbar-account { position: static; }
+  .latex-toolbar-account { position: static; margin-inline-end: 0; }
   .latex-side,
   .latex-pane {
     border-radius: var(--r-md);

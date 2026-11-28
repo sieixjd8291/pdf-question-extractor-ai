@@ -2579,8 +2579,9 @@ fn LaTeXProjectEditor(
                     </button>
                     <button
                         type="button"
-                        class="btn quiet btn-sm latex-toolbar-secondary"
+                        class="btn quiet btn-sm latex-toolbar-secondary latex-toolbar-clear"
                         disabled=cannot_clear_source
+                        aria-label="Clear the open file"
                         title="Clear the open file"
                         on:click=move |_| confirm_clear.set(true)
                     >
@@ -2766,9 +2767,9 @@ fn LaTeXProjectEditor(
                         on:click=move |_| run_compile()
                     >
                         {move || if compiling.get() || repairing.get() {
-                            view! { <Icon kind=IconKind::RefreshCcw size=15 class="spinner" /> }.into_any()
+                            view! { <Icon kind=IconKind::RefreshCcw size=14 class="spinner" /> }.into_any()
                         } else {
-                            view! { <Icon kind=IconKind::Play size=15 /> }.into_any()
+                            view! { <Icon kind=IconKind::Play size=14 /> }.into_any()
                         }}
                         <span class="latex-toolbar-label">{move || if compiling.get() { "Compiling…" } else if repairing.get() { "Repairing…" } else { "Compile" }}</span>
                     </button>
