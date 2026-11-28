@@ -1620,7 +1620,6 @@ pub fn CamScanner(
 ) -> impl IntoView {
     let toast = use_toast();
     let auth = use_auth();
-    preload_orient_model();
 
     let pages = RwSignal::new(Vec::<ScanPageItem>::new());
     let active_id = RwSignal::new(Option::<String>::None);

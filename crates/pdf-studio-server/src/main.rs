@@ -5,6 +5,7 @@ use pdf_studio_api::build_api_router;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 fn load_dotenv_files() {
@@ -77,6 +78,7 @@ fn main() {
 
         let app = build_api_router()
             .fallback_service(spa_service)
+            .layer(CompressionLayer::new())
             .layer(middleware::from_fn(security_headers));
 
         let addr = SocketAddr::from(([0, 0, 0, 0], port));

@@ -17,6 +17,12 @@ pub fn mount_wasm_app() {
     #[cfg(target_arch = "wasm32")]
     {
         if !WASM_APP_MOUNTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if let Some(shell) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id("boot-shell"))
+            {
+                shell.remove();
+            }
             leptos::mount::mount_to_body(app::App);
         }
     }

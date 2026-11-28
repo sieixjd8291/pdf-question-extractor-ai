@@ -3368,6 +3368,7 @@ pub fn AssignmentMaker() -> impl IntoView {
             let mut rendered_rgba: Vec<(usize, Vec<u8>)> = Vec::with_capacity(pages_list.len());
             for (idx, &pg) in pages_list.iter().enumerate() {
                 export_busy.set(Some(format!("Page {}/{}", idx + 1, pages_list.len())));
+                crate::pdf_interop::yield_to_ui().await;
                 let params = RenderPageParams {
                     doc: &d,
                     composed: &comp,
@@ -3391,7 +3392,9 @@ pub fn AssignmentMaker() -> impl IntoView {
             match format {
                 ExportFormat::Pdf => {
                     let mut pdf_pages = Vec::with_capacity(rendered_rgba.len());
-                    for (_pg, rgba) in &rendered_rgba {
+                    for (idx, (_pg, rgba)) in rendered_rgba.iter().enumerate() {
+                        export_busy.set(Some(format!("Encoding PDF {}/{}", idx + 1, rendered_rgba.len())));
+                        crate::pdf_interop::yield_to_ui().await;
                         if let Ok(p_img) = PdfImagePage::from_rgba(rgba, w, h, pt_w as f32, pt_h as f32, quality) {
                             pdf_pages.push(p_img);
                         }

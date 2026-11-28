@@ -7,10 +7,31 @@ use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
 
-#[wasm_bindgen(inline_js = "export const importBrowserModule = url => import(url);")]
+#[wasm_bindgen(inline_js = r#"
+export const importBrowserModule = url => import(url);
+export const yieldToMain = () => new Promise(resolve => {
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => setTimeout(resolve, 0));
+  } else {
+    setTimeout(resolve, 0);
+  }
+});
+export const isCrossOriginIsolated = () => Boolean(globalThis.crossOriginIsolated);
+export const hardwareConcurrency = () => Math.max(1, Math.min(4, Number(globalThis.navigator?.hardwareConcurrency) || 1));
+"#)]
 extern "C" {
     #[wasm_bindgen(js_name = importBrowserModule)]
     pub(super) fn import_module(url: &str) -> Promise;
+    #[wasm_bindgen(js_name = yieldToMain)]
+    fn yield_to_main_promise() -> Promise;
+    #[wasm_bindgen(js_name = isCrossOriginIsolated)]
+    pub(super) fn is_cross_origin_isolated() -> bool;
+    #[wasm_bindgen(js_name = hardwareConcurrency)]
+    pub(super) fn hardware_concurrency() -> u32;
+}
+
+pub(crate) async fn yield_to_main() {
+    let _ = JsFuture::from(yield_to_main_promise()).await;
 }
 
 type JsResult<T> = Result<T, JsValue>;

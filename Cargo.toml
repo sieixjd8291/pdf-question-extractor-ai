@@ -47,21 +47,18 @@ kamadak-exif = "0.6"
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "process", "fs", "time", "sync", "net", "io-util"] }
 axum = { version = "0.8", features = ["multipart", "json"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["fs", "cors", "limit"] }
+tower-http = { version = "0.6", features = ["fs", "cors", "limit", "compression-br", "compression-gzip"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tempfile = "3.16"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2 = "1.1"
 
 [profile.release]
-opt-level = 2
-lto = false
-codegen-units = 16
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
 strip = true
 incremental = false
-
-[profile.release.package."*"]
-opt-level = 1
 
 [profile.release.package.pdf-studio-xtask]
 opt-level = 0

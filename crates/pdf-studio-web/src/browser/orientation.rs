@@ -81,8 +81,13 @@ async fn session() -> JsResult<JsValue> {
         let env = get(&ort, "env")?;
         let wasm = get(&env, "wasm")?;
         set(&wasm, "wasmPaths", &JsValue::from_str(&format!("{ORT_CDN}/")))?;
-        set(&wasm, "numThreads", &JsValue::from(1))?;
-        set(&wasm, "proxy", &JsValue::FALSE)?;
+        let threads = if is_cross_origin_isolated() {
+            hardware_concurrency()
+        } else {
+            1
+        };
+        set(&wasm, "numThreads", &JsValue::from(threads))?;
+        set(&wasm, "proxy", &JsValue::TRUE)?;
         set(&env, "logLevel", &JsValue::from_str("error"))?;
         let ctor = get(&ort, "InferenceSession")?;
         let backends = Array::of1(&JsValue::from_str("wasm"));
@@ -91,7 +96,16 @@ async fn session() -> JsResult<JsValue> {
             ("graphOptimizationLevel", &JsValue::from_str("all")),
         ])?;
         let model = model_data().await?;
-        let session = resolve(method(&ctor, "create")?.call2(&ctor, &model, &config)?).await?;
+        // Prefer worker-proxied WASM inference to keep the UI thread responsive; fall back to
+        // main-thread execution only if the browser blocks cross-origin worker instantiation.
+        let session = match resolve(method(&ctor, "create")?.call2(&ctor, &model, &config)?).await {
+            Ok(session) => session,
+            Err(_) => {
+                set(&wasm, "proxy", &JsValue::FALSE)?;
+                set(&wasm, "numThreads", &JsValue::from(1))?;
+                resolve(method(&ctor, "create")?.call2(&ctor, &model, &config)?).await?
+            }
+        };
         Ok(options(&[("session", &session), ("tensor", &get(&ort, "Tensor")?)])?.into())
     })
     .await
@@ -198,10 +212,18 @@ pub(in crate::pdf_interop) async fn detect(rgba: &[u8], width: u32, height: u32)
         let mut scores = inference.region(0.0, 0.0, w, h).await.ok()?;
         if w > h * 1.15 {
             let half = (w / 2.0).floor();
-            scores = combine([scores, inference.region(0.0, 0.0, half, h).await.ok()?, inference.region(half, 0.0, w - half, h).await.ok()?]);
+            yield_to_main().await;
+            let left = inference.region(0.0, 0.0, half, h).await.ok()?;
+            yield_to_main().await;
+            let right = inference.region(half, 0.0, w - half, h).await.ok()?;
+            scores = combine([scores, left, right]);
         } else if h > w * 1.15 && scores.iter().copied().fold(0.0, f64::max) < 0.72 {
             let half = (h / 2.0).floor();
-            scores = combine([scores, inference.region(0.0, 0.0, w, half).await.ok()?, inference.region(0.0, half, w, h - half).await.ok()?]);
+            yield_to_main().await;
+            let top = inference.region(0.0, 0.0, w, half).await.ok()?;
+            yield_to_main().await;
+            let bottom = inference.region(0.0, half, w, h - half).await.ok()?;
+            scores = combine([scores, top, bottom]);
         }
         let best = (1..4).fold(0, |best, i| if scores[i] > scores[best] { i } else { best });
         Some(([0, 270, 180, 90][best], scores[best]))
