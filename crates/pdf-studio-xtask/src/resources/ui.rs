@@ -1919,33 +1919,55 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .latex-mobile-tabs { display: none; }
 
 @media (max-width: 900px) {
-  .latex-studio { padding: 6px 12px 12px; }
+  .latex-studio { padding: 6px 10px 10px; gap: 6px; }
 
-  /* One pane at a time, switched by the tab bar */
+  /* One pane at a time, switched by a sleek low-profile segmented control */
   .latex-mobile-tabs {
     display: flex;
-    gap: 6px;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    background: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    width: 100%;
+    min-width: 0;
   }
 
   .latex-mobile-tabs button {
     flex: 1;
+    min-width: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 7px;
-    min-height: 42px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-sm);
-    background: var(--surface);
+    gap: 5px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: calc(var(--r-md) - 3px);
+    background: transparent;
     color: var(--secondary);
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
-    box-shadow: var(--shadow-xs);
+    line-height: 1;
+    white-space: nowrap;
+    box-shadow: none;
+    transition: background var(--t), color var(--t), border-color var(--t), box-shadow var(--t);
+  }
+  .latex-mobile-tabs button > svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+  }
+  .latex-mobile-tabs button:hover:not(.active) {
+    color: var(--ink);
   }
   .latex-mobile-tabs button.active {
-    background: var(--accent-soft);
+    background: var(--surface);
     color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+    border-color: color-mix(in srgb, var(--line) 85%, transparent);
+    box-shadow: var(--shadow-xs);
   }
 
   .latex-split,
@@ -2072,7 +2094,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .latex-rename-popover label { font-size: 12px; font-weight: 600; }
 .latex-rename-field { display: flex; align-items: center; gap: 4px; }
 .latex-rename-field input { flex: 1; width: 0; min-width: 0; min-height: 32px; }
-.latex-overflow-icon { font-size: 22px; line-height: 1; }
+.latex-overflow-icon { display: block; width: 15px; height: 15px; flex-shrink: 0; }
 .latex-file-actions-popover { display: grid; gap: 2px; min-width: 164px; padding: 4px; }
 .latex-file-actions-popover .btn { justify-content: flex-start; text-align: start; }
 
@@ -2084,7 +2106,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .latex-rename-popover { width: 340px; }
 }
 @media (max-width: 900px) {
-  .latex-toolbar { --latex-control: 34px; }
+  .latex-toolbar { --latex-control: 32px; }
   .latex-toolbar .latex-sidebar-toggle,
   .latex-toolbar .latex-toolbar-secondary,
   .latex-toolbar .auth-header-toggle .latex-toolbar-label { display: none; }
@@ -2093,35 +2115,152 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 @media (max-width: 600px) {
   .latex-studio {
-    padding: 5px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+    padding: 5px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    gap: 5px;
     overflow: hidden;
   }
-  .latex-toolbar { --latex-control: 32px; --latex-toolbar-gap: 4px; padding: 2px 4px; }
+  .latex-toolbar {
+    --latex-control: 30px;
+    --latex-toolbar-gap: 4px;
+    width: 100%;
+    min-height: 38px;
+    padding: 3px 5px;
+    gap: 4px;
+    border-radius: var(--r-md);
+    box-shadow: none;
+  }
+  .latex-toolbar-context {
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: 2px;
+  }
+  .latex-toolbar-context .latex-breadcrumb {
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: 2px;
+  }
+  .latex-toolbar-context .latex-switcher-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .latex-toolbar .latex-switcher-btn {
+    height: var(--latex-control);
+    min-height: var(--latex-control);
+    max-width: 100%;
+    padding: 0 7px;
+    gap: 3px;
+    border-radius: 7px;
+    border-color: var(--line);
+    background: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+  }
   .latex-toolbar .latex-toolbar-label,
   .latex-breadcrumb-back > span,
   .latex-toolbar-context .latex-breadcrumb > .latex-breadcrumb-sep { display: none; }
+  .latex-toolbar-file-actions,
+  .latex-toolbar-tools {
+    border-inline-start: none;
+    padding-inline-start: 0;
+  }
+  .latex-toolbar-file-actions { gap: 2px; }
+  .latex-toolbar-tools {
+    margin-inline-start: auto;
+    gap: 4px;
+    padding-inline-start: 6px;
+    border-inline-start: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  }
+  .latex-toolbar .latex-toolbar-icon,
   .latex-toolbar .latex-breadcrumb-back,
   .latex-toolbar-file-actions > .btn,
   .latex-toolbar-tools > .btn,
-  .latex-toolbar .auth-header-toggle .btn { width: var(--latex-control); padding: 0; }
+  .latex-toolbar .auth-header-toggle .btn {
+    width: var(--latex-control);
+    min-width: var(--latex-control);
+    height: var(--latex-control);
+    min-height: var(--latex-control);
+    padding: 0;
+    border-radius: 7px;
+    box-shadow: none;
+  }
+  .latex-toolbar .latex-toolbar-icon,
+  .latex-toolbar .latex-breadcrumb-back {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--secondary);
+  }
+  .latex-toolbar .latex-toolbar-icon:hover,
+  .latex-toolbar .latex-breadcrumb-back:hover {
+    background: var(--muted);
+    color: var(--ink);
+  }
+  .latex-toolbar .latex-toolbar-icon[aria-pressed="true"],
+  .latex-toolbar .latex-toolbar-icon[aria-expanded="true"] {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  .latex-toolbar .latex-toolbar-rename > button { color: var(--secondary); }
+  .latex-toolbar .latex-toolbar-rename > button:hover { color: var(--accent); }
+  .latex-toolbar .latex-account-profile {
+    border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .latex-toolbar button:focus:not(:focus-visible) { outline: none; }
+  .latex-toolbar button:focus-visible {
+    outline: 1.5px solid var(--accent);
+    outline-offset: -1px;
+  }
+  .latex-toolbar button > svg { width: 14px; height: 14px; }
   .latex-toolbar-account { position: static; }
+  .latex-side,
+  .latex-pane {
+    border-radius: var(--r-md);
+  }
   .latex-pane-head {
-    min-height: auto;
-    padding: 8px 10px;
+    min-height: 32px;
+    padding: 5px 10px;
     gap: 6px;
+    font-size: 12px;
   }
 }
 @media (max-width: 480px) {
-  .latex-toolbar { --latex-control: 30px; --latex-toolbar-gap: 3px; padding-inline: 3px; }
+  .latex-studio {
+    padding: 4px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+    gap: 4px;
+  }
+  .latex-toolbar {
+    --latex-control: 28px;
+    --latex-toolbar-gap: 3px;
+    min-height: 36px;
+    padding: 3px 4px;
+    gap: 3px;
+  }
   .latex-toolbar-context,
-  .latex-toolbar-tools,
   .latex-toolbar .auth-header-toggle { gap: 2px; }
+  .latex-toolbar-tools {
+    gap: 3px;
+    padding-inline-start: 5px;
+  }
+  .latex-toolbar .latex-switcher-btn { padding: 0 6px; font-size: 12px; }
   .latex-toolbar .latex-toolbar-import { display: none; }
   .latex-file-actions-popover .latex-overflow-import { display: inline-flex; }
   .latex-file-actions-popover { inset-inline-start: 50%; transform: translateX(-50%); }
+  .latex-mobile-tabs { padding: 2px; }
+  .latex-mobile-tabs button {
+    height: 28px;
+    min-height: 28px;
+    padding: 0 6px;
+    gap: 4px;
+    font-size: 12px;
+  }
 }
-@media (max-width: 340px) {
-  .latex-toolbar { --latex-control: 28px; }
+@media (max-width: 360px) {
+  .latex-toolbar { --latex-control: 26px; padding: 3px; }
+  .latex-toolbar-tools { padding-inline-start: 4px; }
 }
 
 /* Import Modal */

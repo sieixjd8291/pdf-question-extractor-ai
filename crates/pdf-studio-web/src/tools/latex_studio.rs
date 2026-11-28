@@ -2614,7 +2614,7 @@ fn LaTeXProjectEditor(
                                 }
                                 file_actions_open.update(|open| *open = !*open);
                             }
-                        ><span class="latex-overflow-icon" aria-hidden="true">"⋯"</span></button>
+                        ><svg class="latex-overflow-icon" viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="19" cy="12" r="1.8" /></svg></button>
                         <Show when=move || file_actions_open.get()>
                             <div class="latex-file-actions-popover" role="group" aria-label="More file actions">
                                 <button type="button" class="btn quiet btn-sm latex-overflow-import" on:click=move |_| {
@@ -2792,28 +2792,31 @@ fn LaTeXProjectEditor(
                 <button
                     type="button"
                     role="tab"
+                    aria-selected=move || (mobile_pane.get() == "files").to_string()
                     class=move || if mobile_pane.get() == "files" { "active" } else { "" }
                     on:click=move |_| mobile_pane.set("files")
                 >
-                    <Icon kind=IconKind::FolderOpen size=14 />
+                    <Icon kind=IconKind::FolderOpen size=13 />
                     "Files"
                 </button>
                 <button
                     type="button"
                     role="tab"
+                    aria-selected=move || (mobile_pane.get() == "editor").to_string()
                     class=move || if mobile_pane.get() == "editor" { "active" } else { "" }
                     on:click=move |_| mobile_pane.set("editor")
                 >
-                    <Icon kind=IconKind::FileCode2 size=14 />
+                    <Icon kind=IconKind::FileCode2 size=13 />
                     "Source"
                 </button>
                 <button
                     type="button"
                     role="tab"
+                    aria-selected=move || (mobile_pane.get() == "preview").to_string()
                     class=move || if mobile_pane.get() == "preview" { "active" } else { "" }
                     on:click=move |_| mobile_pane.set("preview")
                 >
-                    <Icon kind=IconKind::Eye size=14 />
+                    <Icon kind=IconKind::Eye size=13 />
                     "Preview"
                 </button>
             </div>
