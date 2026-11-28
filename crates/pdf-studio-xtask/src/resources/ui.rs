@@ -416,29 +416,44 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 .header-inner {
   max-width: 1440px;
-  min-height: 58px;
-  padding: 8px 24px;
+  min-height: 38px;
+  padding: 2px 20px;
   margin: auto;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  gap: 20px;
+  gap: 12px;
 }
-.brand { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+.brand { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .brand-icon {
   display: grid;
   place-items: center;
-  width: 31px;
-  height: 31px;
-  border-radius: 9px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
   background: linear-gradient(140deg, var(--accent-solid-hover), var(--accent-solid) 55%, var(--accent-deep, var(--accent-solid)));
   color: #fff;
   flex-shrink: 0;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), var(--shadow-sm);
 }
-.brand > div { font-size: 15px; letter-spacing: -0.02em; line-height: 1.25; }
+.brand-copy { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 14px; line-height: 1.2; }
+.brand-copy > span { flex-shrink: 0; white-space: nowrap; }
 .brand strong { font-weight: 700; }
-.brand small { display: block; font-size: 11.5px; font-weight: 500; color: var(--secondary); margin-top: 1px; }
-.header-actions { flex: 1; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.brand small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: 8px;
+  font-size: 11px;
+  color: var(--secondary);
+}
+.header-actions { display: flex; align-items: center; justify-content: flex-end; flex-shrink: 0; gap: 3px; }
+.header-inner .segmented.mode-nav { min-width: 0; padding: 2px; }
+.header-inner .mode-nav button { min-width: 0; min-height: 26px; padding: 0 8px; gap: 5px; font-size: 12px; }
+.header-inner .header-actions .icon-button { width: 30px; min-width: 30px; height: 30px; min-height: 30px; }
+.header-inner .header-actions .btn-sm { height: 30px; min-height: 30px; padding: 0 7px; white-space: nowrap; }
 
 .document-bar {
   padding: 8px 24px;
@@ -1342,10 +1357,18 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
    12. Responsive
    -------------------------------------------------------------------------- */
 @media (max-width: 1100px) {
-  .header-inner { padding: 8px 16px; gap: 12px; }
-  .brand small { display: none; }
+  .header-inner { padding-inline: 14px; }
   .document-bar { padding: 8px 16px; }
   .app-notice { margin: 12px 16px 0; }
+}
+
+@media (max-width: 760px) {
+  .brand small { display: none; }
+}
+
+@media (max-width: 480px) {
+  .header-nav-label { display: none; }
+  .header-inner .mode-nav button { width: 28px; padding: 0; }
 }
 
 @media (max-width: 1023px) {
@@ -1420,23 +1443,15 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 
 @media (max-width: 720px) {
-  .header-inner { min-height: 40px; padding: 4px 10px; flex-wrap: nowrap; row-gap: 4px; column-gap: 6px; }
-  .brand { min-width: 0; overflow: hidden; flex: 1 1 auto; gap: 6px; }
-  .brand > div { font-size: 13.5px; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .brand small { display: none; }
-  .brand-icon { width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0; }
+  .header-inner { display: flex; flex-wrap: nowrap; min-height: 36px; padding: 2px 10px; gap: 6px; }
+  .brand { flex: 1 1 auto; gap: 6px; }
+  .brand-copy { font-size: 13px; }
+  .brand-icon { width: 24px; height: 24px; }
   .brand-icon svg { width: 14px; height: 14px; }
-  .header-actions { flex: 0 0 auto; gap: 2px; }
-  .segmented.mode-nav { width: auto; max-width: none; min-width: 0; flex-shrink: 0; padding: 2px; border-radius: 8px; }
-  .segmented.mode-nav button { min-width: 0; min-height: 28px; height: 28px; gap: 4px; padding: 2px 8px; font-size: 12px; border-radius: 6px; }
-  .header-actions .icon-button { min-width: 30px; min-height: 30px; width: 30px; height: 30px; }
-  .header-actions .btn-sm { min-height: 28px; padding: 2px 8px; font-size: 12px; }
-  .latex-toolbar { row-gap: 8px; }
-  /* Each toolbar group gets its own full-width row and wraps internally
-     instead of squeezing sideways past the screen edge */
-  .latex-toolbar .field-group { flex: 1 1 100%; min-width: 0; row-gap: 6px; }
-  .latex-doc { padding: 0 2px; }
-  .latex-doc > span:last-child { max-width: 96px; }
+  .header-actions { gap: 2px; }
+  .header-inner .segmented.mode-nav { width: auto; flex: 0 0 auto; }
+  .header-actions .offline-pill { padding-inline: 4px; }
+  .header-actions .offline-pill > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   /* Keep the source line count visible while hiding other pane metadata.
      Hide the account name so the avatar still fits in the compile row. */
   .latex-pane-meta { display: none; }
@@ -1498,30 +1513,12 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 20px 16px;
+  gap: 6px;
+  padding: 6px 20px 16px;
   max-width: 1600px;
   width: 100%;
   margin: 0 auto;
 }
-.latex-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.latex-doc {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink);
-  padding: 0 6px;
-}
-.latex-doc svg { color: var(--accent); }
-.latex-doc > span:last-child { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .latex-split {
   flex: 1;
@@ -1600,7 +1597,6 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   box-shadow: var(--shadow-xs);
   overflow: hidden;
 }
-.latex-tool-icon.on { background: var(--accent-soft); color: var(--accent); }
 .latex-side-head {
   display: flex;
   align-items: center;
@@ -1810,16 +1806,8 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   letter-spacing: 0.01em;
   color: var(--secondary);
 }
-.latex-toolbar .field-group,
 .latex-pane-head .field-group { display: flex; align-items: center; gap: 8px; }
-.latex-toolbar .field-group { flex-wrap: wrap; }
-
-/* One uniform control height (32px) across the studio chrome so buttons,
-   chips, selects and meta text all line up on the same baseline box. */
-.latex-toolbar .btn-sm,
 .latex-pane-head .btn-sm { min-height: 32px; }
-.latex-toolbar .chip-btn { height: 32px; }
-.latex-toolbar select { min-height: 32px; padding: 0 8px; max-width: 220px; }
 .latex-icon-btn { width: 32px; min-width: 32px; padding: 0; }
 .latex-pane-meta,
 .latex-source-meta { font-weight: 500; font-size: 12px; white-space: nowrap; line-height: 32px; }
@@ -1931,8 +1919,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .latex-mobile-tabs { display: none; }
 
 @media (max-width: 900px) {
-  .latex-studio { padding: 10px 12px 12px; }
-  .latex-doc > span:last-child { max-width: 120px; }
+  .latex-studio { padding: 6px 12px 12px; }
 
   /* One pane at a time, switched by the tab bar */
   .latex-mobile-tabs {
@@ -1989,133 +1976,152 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .latex-pdf-controls-bar button { min-width: 34px; min-height: 34px; }
 }
 
-.latex-file-caption { display: none; }
-
-.latex-toolbar-files .latex-account-profile {
-  display: inline-flex;
+.latex-toolbar {
+  --latex-control: 30px;
+  --latex-toolbar-gap: 6px;
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
   align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--line));
+  gap: var(--latex-toolbar-gap);
+  min-width: 0;
+  padding: 3px 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
   border-radius: var(--r-md);
+}
+.latex-toolbar-context,
+.latex-toolbar-file-actions,
+.latex-toolbar-tools,
+.latex-toolbar .auth-header-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.latex-toolbar-context { min-width: 0; }
+.latex-toolbar-context > :not(.latex-breadcrumb),
+.latex-toolbar-file-actions,
+.latex-toolbar-tools { flex-shrink: 0; }
+.latex-toolbar-file-actions,
+.latex-toolbar-tools {
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: var(--latex-toolbar-gap);
+}
+.latex-toolbar-tools { margin-inline-start: auto; }
+.latex-toolbar .btn-sm {
+  height: var(--latex-control);
+  min-height: var(--latex-control);
+  padding: 0 7px;
+  gap: 5px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.latex-toolbar .latex-toolbar-icon {
+  width: var(--latex-control);
+  min-width: var(--latex-control);
+  height: var(--latex-control);
+  min-height: var(--latex-control);
+  padding: 0;
+}
+.latex-toolbar button > svg { flex-shrink: 0; }
+.latex-toolbar-icon[aria-pressed="true"],
+.latex-toolbar-icon[aria-expanded="true"] {
   background: var(--accent-soft);
   color: var(--accent);
-  box-shadow: var(--shadow-xs);
-  font-size: 14px;
+}
+.latex-toolbar-rename > button { color: var(--accent); }
+.latex-toolbar .latex-account-profile {
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, var(--line));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 13px;
   font-weight: 700;
   line-height: 1;
-  cursor: pointer;
-  transition: background var(--t), border-color var(--t), box-shadow var(--t);
 }
-.latex-toolbar-files .latex-account-profile:hover,
-.latex-toolbar-files .latex-account-profile[aria-expanded="true"] {
-  background: color-mix(in srgb, var(--accent) 10%, var(--accent-soft));
-  border-color: var(--accent);
-  box-shadow: var(--shadow-sm);
+.latex-toolbar .latex-account-profile:hover,
+.latex-toolbar .latex-account-profile[aria-expanded="true"] { border-color: var(--accent); }
+.latex-toolbar-account,
+.latex-toolbar-more { position: relative; }
+.latex-toolbar-more,
+.latex-toolbar .latex-mobile-files-toggle,
+.latex-file-actions-popover .latex-overflow-import { display: none; }
+.latex-toolbar-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
-.latex-toolbar-files .latex-account-profile:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
+.latex-rename-popover,
+.latex-file-actions-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  inset-inline-start: 0;
+  z-index: 66;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-md);
 }
+.latex-rename-popover {
+  display: grid;
+  gap: 6px;
+  width: min(340px, 100%);
+  padding: 8px;
+}
+.latex-rename-popover label { font-size: 12px; font-weight: 600; }
+.latex-rename-field { display: flex; align-items: center; gap: 4px; }
+.latex-rename-field input { flex: 1; width: 0; min-width: 0; min-height: 32px; }
+.latex-overflow-icon { font-size: 22px; line-height: 1; }
+.latex-file-actions-popover { display: grid; gap: 2px; min-width: 164px; padding: 4px; }
+.latex-file-actions-popover .btn { justify-content: flex-start; text-align: start; }
 
-.latex-rename-caption,
-.latex-mobile-caption { display: none; }
-
+@media (min-width: 601px) {
+  .latex-toolbar #btn-compile { min-width: 102px; }
+}
+@media (min-width: 901px) {
+  .latex-toolbar-rename { position: relative; }
+  .latex-rename-popover { width: 340px; }
+}
+@media (max-width: 900px) {
+  .latex-toolbar { --latex-control: 34px; }
+  .latex-toolbar .latex-sidebar-toggle,
+  .latex-toolbar .latex-toolbar-secondary,
+  .latex-toolbar .auth-header-toggle .latex-toolbar-label { display: none; }
+  .latex-toolbar .latex-mobile-files-toggle { display: inline-flex; }
+  .latex-toolbar-more { display: block; }
+}
 @media (max-width: 600px) {
   .latex-studio {
-    padding: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
-    gap: 8px;
+    padding: 5px 10px calc(10px + env(safe-area-inset-bottom, 0px));
     overflow: hidden;
   }
-  .latex-studio .latex-toolbar {
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: var(--r-md);
-    padding: 8px;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-  }
-  .latex-toolbar > .field-group {
-    width: 100%;
-    min-width: 0;
-  }
-  .latex-toolbar .latex-toolbar-files,
-  .latex-toolbar .latex-toolbar-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    padding-bottom: 0;
-  }
-  .latex-toolbar .latex-toolbar-files {
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--line);
-  }
-  .latex-toolbar-files > .latex-tool-icon { display: none; }
-  .latex-toolbar-actions > *,
-  .latex-toolbar-files > * { flex-shrink: 0; }
-  .latex-toolbar-actions .btn-sm,
-  .latex-toolbar-actions .chip-btn,
-  .latex-toolbar-files > button {
-    position: static;
-    min-height: 36px;
-    height: auto;
-    width: auto;
-    min-width: 0;
-    padding: 6px 10px;
-    border-radius: var(--r-sm);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    font-size: 12px;
-    white-space: nowrap;
-  }
-  .latex-toolbar-files .latex-doc {
-    max-width: 150px;
-    overflow: hidden;
-  }
-  .latex-toolbar-files .latex-doc > span {
-    max-width: 110px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .latex-toolbar-files .auth-header-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    margin-left: auto;
-  }
-  .latex-toolbar-files .auth-header-toggle button {
-    min-height: 34px;
-    height: auto;
-    width: auto;
-    padding: 5px 9px;
-    font-size: 12px;
-    gap: 4px;
-  }
-  .latex-toolbar-files .latex-account-profile {
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
-    border-radius: var(--r-sm);
-  }
-  .latex-toolbar-files > div:has(.latex-account-profile) {
-    margin-left: auto;
-  }
-  .latex-desktop-caption { display: none; }
-  .latex-mobile-caption { display: inline; }
+  .latex-toolbar { --latex-control: 32px; --latex-toolbar-gap: 4px; padding: 2px 4px; }
+  .latex-toolbar .latex-toolbar-label,
+  .latex-breadcrumb-back > span,
+  .latex-toolbar-context .latex-breadcrumb > .latex-breadcrumb-sep { display: none; }
+  .latex-toolbar .latex-breadcrumb-back,
+  .latex-toolbar-file-actions > .btn,
+  .latex-toolbar-tools > .btn,
+  .latex-toolbar .auth-header-toggle .btn { width: var(--latex-control); padding: 0; }
+  .latex-toolbar-account { position: static; }
   .latex-pane-head {
     min-height: auto;
     padding: 8px 10px;
     gap: 6px;
   }
+}
+@media (max-width: 480px) {
+  .latex-toolbar { --latex-control: 30px; --latex-toolbar-gap: 3px; padding-inline: 3px; }
+  .latex-toolbar-context,
+  .latex-toolbar-tools,
+  .latex-toolbar .auth-header-toggle { gap: 2px; }
+  .latex-toolbar .latex-toolbar-import { display: none; }
+  .latex-file-actions-popover .latex-overflow-import { display: inline-flex; }
+  .latex-file-actions-popover { inset-inline-start: 50%; transform: translateX(-50%); }
+}
+@media (max-width: 340px) {
+  .latex-toolbar { --latex-control: 28px; }
 }
 
 /* Import Modal */
@@ -2180,13 +2186,8 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 @media (max-width: 600px) {
   .account-menu-popover {
-    position: fixed;
-    top: 108px;
-    right: 12px;
-    left: auto;
-    transform: none;
-    width: min(290px, calc(100vw - 24px));
-    max-height: calc(100dvh - 130px);
+    width: min(290px, 100%);
+    max-height: calc(100dvh - 100px);
     overflow-y: auto;
     z-index: 140;
   }
@@ -3420,9 +3421,12 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   gap: 4px;
   min-width: 0;
 }
-.latex-breadcrumb-back {
-  padding-inline: 7px;
+.latex-breadcrumb-back { flex-shrink: 0; }
+.latex-breadcrumb-parent {
+  display: inline-flex;
+  align-items: center;
   gap: 4px;
+  min-width: 0;
 }
 .latex-breadcrumb-sep {
   color: var(--line-strong);
@@ -3440,14 +3444,15 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 
 .latex-switcher-wrap {
   position: relative;
+  min-width: 24px;
 }
 .latex-switcher-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 180px;
-  height: 28px;
-  padding: 0 8px;
+  gap: 4px;
+  max-width: min(180px, 100%);
+  height: var(--latex-control, 30px);
+  padding: 0 5px;
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
   background: var(--surface);
@@ -3570,7 +3575,14 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .hub-table-row > :nth-child(3) {
     display: none;
   }
-  .latex-breadcrumb-folder { display: none; }
+}
+
+@media (max-width: 900px) {
+  .latex-breadcrumb-parent { display: none; }
+}
+@media (max-width: 600px) {
+  .latex-switcher-menu { min-width: 0; width: min(260px, calc(100vw - 88px)); }
+  .latex-switcher-label { min-width: 0; }
 }
 
 /* --------------------------------------------------------------------------
