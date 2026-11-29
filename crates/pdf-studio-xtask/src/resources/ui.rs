@@ -5379,11 +5379,159 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
 
   .latex-studio { --latex-mobile-target: 40px; }
   .latex-studio .latex-mobile-tabs button { min-height: var(--latex-mobile-target); }
-  .latex-toolbar { --latex-control: var(--latex-mobile-target); }
-  .latex-toolbar-context .latex-switcher-wrap, .latex-toolbar-context .latex-switcher-btn {
-    min-width: 0;
+
+  /* Ultra-thin single-line workspace toolbar on mobile */
+  .latex-studio .latex-toolbar {
+    --latex-control: 26px;
+    --latex-icon-size: 13px;
+    --latex-control-padding: 5px;
+    --latex-control-font: 11.5px;
+    --latex-control-radius: 6px;
+    --latex-toolbar-gap: 3px;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    padding: 2px 4px;
+    min-height: 32px;
+    box-shadow: none;
   }
-  .latex-studio .latex-preview-head .latex-preview-icon { min-width: 38px; min-height: 38px; }
+  .latex-studio .latex-toolbar-context {
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 3px;
+  }
+  .latex-studio .latex-toolbar .latex-breadcrumb {
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 3px;
+  }
+  .latex-studio .latex-toolbar .latex-breadcrumb-parent {
+    display: none;
+  }
+  .latex-studio .latex-toolbar .latex-switcher-wrap {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: 100%;
+    position: static;
+  }
+  .latex-studio .latex-toolbar .latex-switcher-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+    justify-content: space-between;
+    padding: 0 6px;
+    gap: 3px;
+  }
+  .latex-studio .latex-toolbar .latex-switcher-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: left;
+  }
+  .latex-studio .latex-toolbar .latex-toolbar-tools {
+    flex: 0 0 auto;
+    gap: 3px;
+    padding-inline-start: 4px;
+    border-inline-start: 1px solid var(--line);
+  }
+  .latex-studio .latex-toolbar .latex-toolbar-account {
+    position: static;
+  }
+  .latex-studio .latex-toolbar :is(.latex-breadcrumb-back, .latex-toolbar-import) {
+    width: var(--latex-control);
+    min-width: var(--latex-control);
+    padding: 0;
+  }
+  .latex-studio .latex-toolbar :is(.latex-breadcrumb-back, .latex-toolbar-import) > .latex-toolbar-label {
+    display: none;
+  }
+  .latex-studio .latex-toolbar #btn-compile {
+    min-width: var(--latex-control);
+    padding: 0 7px;
+  }
+
+  /* Compact single-line Preview toolbar on mobile */
+  .latex-studio .latex-preview-pane .latex-preview-head {
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 30px;
+    padding: 3px 6px;
+    gap: 4px;
+    row-gap: 0;
+    overflow: hidden;
+  }
+  .latex-studio .latex-preview-head .latex-preview-title {
+    flex: 0 0 auto;
+    flex-basis: auto;
+    gap: 4px;
+  }
+  .latex-studio .latex-preview-head .latex-section-title {
+    padding: 2px 5px;
+    font-size: 11px;
+    line-height: 1.15;
+    border-radius: 5px;
+  }
+  .latex-studio .latex-preview-head .latex-preview-meta,
+  .latex-studio .latex-preview-head .latex-preview-fit {
+    display: none;
+  }
+  .latex-studio .latex-preview-head .latex-preview-controls {
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: 3px;
+  }
+  .latex-studio .latex-preview-head .latex-preview-ctrl-group {
+    gap: 1px;
+  }
+  .latex-studio .latex-preview-head .latex-preview-sep {
+    height: 12px;
+    margin: 0 1px;
+  }
+  .latex-studio .latex-preview-head .latex-preview-icon {
+    width: 22px;
+    min-width: 22px;
+    height: 22px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 5px;
+  }
+  .latex-studio .latex-preview-head .latex-preview-icon > svg {
+    width: 12px;
+    height: 12px;
+  }
+  .latex-studio .latex-preview-head .latex-preview-page {
+    font-size: 11px;
+    padding: 0 2px;
+  }
+  .latex-studio .latex-preview-head .latex-preview-zoom {
+    height: 22px;
+    min-height: 22px;
+    min-width: 34px;
+    padding: 0 3px;
+    font-size: 11px;
+    border-radius: 5px;
+  }
+  .latex-studio .latex-preview-head .latex-preview-actions {
+    flex: 0 0 auto;
+    gap: 3px;
+  }
+  .latex-studio .latex-preview-head .latex-preview-ext {
+    display: inline-flex;
+  }
+  .latex-studio .latex-preview-head .latex-preview-download {
+    height: 22px;
+    min-height: 22px;
+    padding: 0 6px;
+    gap: 3px;
+    font-size: 11px;
+    border-radius: 5px;
+    margin-inline-start: 0;
+  }
+  .latex-studio .latex-preview-head .latex-preview-download > svg {
+    width: 11px;
+    height: 11px;
+  }
+
   .latex-side-tools, .latex-side-foot { flex-wrap: wrap; }
   .latex-tree-row { min-height: 40px; }
 
@@ -5397,10 +5545,14 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .scanner-strip, .scanner-slider > input { min-width: 0; }
 }
 
-@media (max-width: 480px) {
-  .latex-toolbar { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .latex-toolbar-tools { justify-content: flex-end; padding-inline-start: 0; border-inline-start: 0; }
-  .latex-toolbar-context :is(.latex-breadcrumb, .latex-switcher-wrap) { flex: 1; }
-  .latex-toolbar-context .latex-switcher-btn { flex: 1; max-width: none; }
+@media (max-width: 520px) {
+  .latex-studio .latex-toolbar #btn-compile {
+    width: var(--latex-control);
+    min-width: var(--latex-control);
+    padding: 0;
+  }
+  .latex-studio .latex-toolbar #btn-compile > .latex-toolbar-label {
+    display: none;
+  }
 }
 "##;
