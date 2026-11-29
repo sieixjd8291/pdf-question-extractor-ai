@@ -95,6 +95,7 @@ pub fn BookChapterMapperView(
     let is_table_collapsed = RwSignal::new(false);
     let is_dragging_divider = RwSignal::new(false);
     let mobile_pane = RwSignal::new("pages"); // "pages" | "chapters"
+    let inspector_controls = RwSignal::new(false);
 
     let total_pages = Signal::derive(move || {
         mapping_result
@@ -505,7 +506,7 @@ pub fn BookChapterMapperView(
 
                     <button
                         type="button"
-                        class="btn secondary btn-sm"
+                        class="btn secondary btn-sm ws-panel-toggle"
                         title=move || if is_table_collapsed.get() {
                             "Open the chapter ranges panel"
                         } else {
@@ -550,7 +551,7 @@ pub fn BookChapterMapperView(
                     </button>
 
                     <label
-                        class="btn secondary btn-sm"
+                        class="btn secondary btn-sm ws-import-json"
                         style="cursor: pointer;"
                         title="Import a saved chapter mapping JSON file"
                     >
@@ -559,7 +560,8 @@ pub fn BookChapterMapperView(
                         <input
                             type="file"
                             accept=".json,application/json"
-                            hidden
+                            class="sr-only"
+                            aria-label="Import chapter mapping JSON"
                             on:change=handle_import_json
                         />
                     </label>
@@ -841,7 +843,7 @@ pub fn BookChapterMapperView(
                             </button>
                             <button
                                 type="button"
-                                class="icon-btn-sm"
+                                class="icon-btn-sm ws-panel-toggle"
                                 aria-label="Collapse chapter panel"
                                 title="Collapse chapter panel"
                                 on:click=move |_| is_table_collapsed.set(true)
@@ -1076,9 +1078,13 @@ pub fn BookChapterMapperView(
                         eyebrow=format!("Page {pnum} of {tot}")
                         title="Page inspector"
                         close_label="Close page inspector"
-                        on_close=Callback::new(move |_| inspected_page.set(None))
+                        on_close=Callback::new(move |_| {
+                            inspected_page.set(None);
+                            inspector_controls.set(false);
+                        })
                         width="lg"
                         body_class="inspector-body"
+                        mobile_panes=("Page preview", "Chapter mapping", inspector_controls)
                         header_actions=Box::new(move || view! {
                             <button
                                 type="button"

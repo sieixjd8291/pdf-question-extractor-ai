@@ -300,6 +300,8 @@ fn BoundingBoxEditor(
         });
     };
 
+    let show_crop_controls = RwSignal::new(false);
+
     view! {
         <>
             <Modal
@@ -310,6 +312,7 @@ fn BoundingBoxEditor(
                 width="full"
                 class_name="bounding-box-editor"
                 body_class="editor-body"
+                mobile_panes=("Page canvas", "Crop controls", show_crop_controls)
                 header_actions=Box::new(move || view! {
                     <div class="flex items-center gap-1.5 flex-wrap">
                         <button
@@ -385,6 +388,9 @@ fn BoundingBoxEditor(
                             class=move || if is_drawing_new.get() { "btn danger" } else { "btn bordered" }
                             on:click=move |_| {
                                 is_drawing_new.update(|v| *v = !*v);
+                                if is_drawing_new.get_untracked() {
+                                    show_crop_controls.set(false);
+                                }
                                 draw_start.set(None);
                             }
                         >
@@ -1118,9 +1124,11 @@ pub fn QuestionExtractorView(
         toast.info("Adjust the crop box and click Save.");
     };
 
+    let gallery_options_open = RwSignal::new(false);
+
     view! {
         <div class="question-results animate-fadeIn">
-            <div class="gallery-toolbar">
+            <div class="gallery-toolbar" class:gallery-options-open=move || gallery_options_open.get()>
                 <div class="field-group">
                     <div class="search-field">
                         <Icon kind=IconKind::Search size=15 />
@@ -1167,12 +1175,21 @@ pub fn QuestionExtractorView(
                 <div class="field-group">
                     <button
                         type="button"
-                        class="btn secondary btn-sm"
+                        class="btn secondary btn-sm gallery-add-question"
                         title="Draw and extract an additional question manually"
                         on:click=handle_add_manual_question
                     >
                         <Icon kind=IconKind::Plus size=14 />
                         <span>"Add question"</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="btn secondary btn-sm gallery-options-toggle"
+                        aria-expanded=move || gallery_options_open.get().to_string()
+                        on:click=move |_| gallery_options_open.update(|open| *open = !*open)
+                    >
+                        <Icon kind=IconKind::Sliders size=14 />
+                        <span>"Filters & export"</span>
                     </button>
 
                     {move || {

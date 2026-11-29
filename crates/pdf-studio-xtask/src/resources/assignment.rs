@@ -788,8 +788,15 @@ pub(super) const CSS: &str = r##"/* ============================================
   .am-diagram-tools { top: auto; bottom: -44px; }
   .am-page-actions { opacity: 1; }
   .am-stage-bar { gap: 8px; }
-  .am-root .am-paper-chip { min-height: 30px; }
-  .am-textarea { min-height: 200px; max-height: 46dvh; font-size: 14px; }
+  .am-root .am-paper-chip { min-height: 38px; }
+  .am-root .am-stage, .am-root .am-sidebar { min-width: 0; overscroll-behavior-y: contain; }
+  .am-root .am-stage-bar { flex-wrap: wrap; }
+  .am-root .am-mobile-tabs button { min-height: 42px; }
+  .am-root .am-actionbar { min-width: 0; }
+  .am-root .am-actionbar-icons .icon-button { width: 36px; height: 40px; }
+  .am-root .am-actionbar .btn.btn-sm { min-height: 40px; }
+  .am-root .qb .qb-btn { min-height: 38px; }
+  .am-textarea { min-height: 200px; max-height: 46dvh; font-size: 16px; }
 }
 
 /* Quick toolbar: unified 1-line tool strip */

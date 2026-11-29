@@ -85,6 +85,17 @@ pub fn LatexProjectsHub(
     let auth = use_auth();
 
     let filter = RwSignal::new(HubFilter::AllFolders);
+    let folders_open = RwSignal::new(false);
+    let folders_toggle = NodeRef::<leptos::html::Button>::new();
+    let select_filter = move |next: HubFilter| {
+        filter.set(next);
+        if folders_open.get_untracked() {
+            folders_open.set(false);
+            if let Some(button) = folders_toggle.get_untracked() {
+                let _ = button.focus();
+            }
+        }
+    };
     let sort_by = RwSignal::new(SortBy::UpdatedDesc);
     let query = RwSignal::new(String::new());
     let name_dialog = RwSignal::new(Option::<NameDialogState>::None);
@@ -115,7 +126,7 @@ pub fn LatexProjectsHub(
             NameDialogMode::NewFolder => {
                 if let Some(folder) = create_folder_in_workspace(workspace, user, &raw) {
                     let fname = folder.name.clone();
-                    filter.set(HubFilter::Folder(folder.id));
+                    select_filter(HubFilter::Folder(folder.id));
                     toast.success(format!("Folder “{fname}” created."));
                 }
             }
@@ -176,8 +187,22 @@ pub fn LatexProjectsHub(
     );
 
     view! {
-        <div class="hub-page animate-fadeIn">
-            <aside class="hub-rail" aria-label="Project folders">
+        <div class="hub-page animate-fadeIn" class:hub-folders-open=move || folders_open.get()>
+            <button
+                type="button"
+                class="btn secondary hub-folders-toggle"
+                node_ref=folders_toggle
+                aria-controls="hub-folder-navigation"
+                aria-expanded=move || folders_open.get().to_string()
+                on:click=move |_| folders_open.update(|open| *open = !*open)
+            >
+                {move || if folders_open.get() {
+                    view! { <Icon kind=IconKind::ArrowLeft size=16 /> "Back to workspace" }.into_any()
+                } else {
+                    view! { <Icon kind=IconKind::FolderOpen size=16 /> "Browse folders" }.into_any()
+                }}
+            </button>
+            <aside id="hub-folder-navigation" class="hub-rail" aria-label="Project folders">
                 <div class="hub-rail-group">
                     {move || {
                         let tree = workspace.get().tree;
@@ -201,7 +226,8 @@ pub fn LatexProjectsHub(
                             <button
                                 type="button"
                                 class=if curr == HubFilter::AllFolders { "hub-rail-item active" } else { "hub-rail-item" }
-                                on:click=move |_| filter.set(HubFilter::AllFolders)
+                                aria-pressed=(curr == HubFilter::AllFolders).to_string()
+                                on:click=move |_| select_filter(HubFilter::AllFolders)
                             >
                                 <span class="hub-rail-item-label">
                                     <Icon kind=IconKind::FolderOpen size=15 />
@@ -212,7 +238,8 @@ pub fn LatexProjectsHub(
                             <button
                                 type="button"
                                 class=if curr == HubFilter::All { "hub-rail-item active" } else { "hub-rail-item" }
-                                on:click=move |_| filter.set(HubFilter::All)
+                                aria-pressed=(curr == HubFilter::All).to_string()
+                                on:click=move |_| select_filter(HubFilter::All)
                             >
                                 <span class="hub-rail-item-label">
                                     <Icon kind=IconKind::Layers size=15 />
@@ -223,7 +250,8 @@ pub fn LatexProjectsHub(
                             <button
                                 type="button"
                                 class=if curr == HubFilter::Unfiled { "hub-rail-item active" } else { "hub-rail-item" }
-                                on:click=move |_| filter.set(HubFilter::Unfiled)
+                                aria-pressed=(curr == HubFilter::Unfiled).to_string()
+                                on:click=move |_| select_filter(HubFilter::Unfiled)
                             >
                                 <span class="hub-rail-item-label">
                                     <Icon kind=IconKind::FileCode2 size=15 />
@@ -283,7 +311,8 @@ pub fn LatexProjectsHub(
                                         <button
                                             type="button"
                                             class="hub-rail-folder-btn"
-                                            on:click=move |_| filter.set(HubFilter::Folder(fid_sel.clone()))
+                                            aria-pressed=is_active.to_string()
+                                            on:click=move |_| select_filter(HubFilter::Folder(fid_sel.clone()))
                                         >
                                             <Icon kind=if is_active { IconKind::FolderOpen } else { IconKind::Folder } size=15 />
                                             <span class="hub-rail-folder-name">{folder.name.clone()}</span>
@@ -396,7 +425,7 @@ pub fn LatexProjectsHub(
                         {move || (auth.user.get().is_some() && local_import_available.get()).then(|| view! {
                             <button
                                 type="button"
-                                class="btn quiet btn-sm"
+                                class="btn quiet btn-sm hub-import-local"
                                 title="Merge locally saved projects into your cloud account"
                                 on:click=move |_| {
                                     let local_ws = load_local_workspace();
@@ -538,10 +567,10 @@ pub fn LatexProjectsHub(
                                                 on:click=move |_| filter.set(HubFilter::Folder(fid_open.clone()))
                                             >
                                                 <div class="hub-folder-card-head">
-                                                    <span class="hub-folder-card-title">
+                                                    <button type="button" class="hub-folder-card-title hub-open-button">
                                                         <Icon kind=IconKind::Folder size=17 />
                                                         <span>{folder.name}</span>
-                                                    </span>
+                                                    </button>
                                                     <div class="hub-folder-card-actions" on:click=move |ev| ev.stop_propagation()>
                                                         <button
                                                             type="button"
@@ -733,8 +762,10 @@ pub fn LatexProjectsHub(
                                             on:click=move |_| on_open_project.run(pid_open.clone())
                                         >
                                             <span class="hub-cell-name" role="cell">
-                                                <Icon kind=IconKind::FileCode2 size=16 />
-                                                <span class="hub-project-name">{row.name}</span>
+                                                <button type="button" class="hub-open-button">
+                                                    <Icon kind=IconKind::FileCode2 size=16 />
+                                                    <span class="hub-project-name">{row.name}</span>
+                                                </button>
                                             </span>
                                             <span class="hub-cell-folder" role="cell">
                                                 <span class=if row.folder_name.is_some() { "hub-folder-badge" } else { "hub-folder-badge unfiled" }>
