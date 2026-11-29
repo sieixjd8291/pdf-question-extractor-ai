@@ -48,7 +48,7 @@ pub fn Header(
     };
 
     view! {
-        <header class="studio-header">
+        <header class="studio-header" class:latex-studio-header=move || app_mode.get() == AppMode::LatexStudio>
             <div class="header-inner">
                 <div class="brand">
                     <span class="brand-icon">
