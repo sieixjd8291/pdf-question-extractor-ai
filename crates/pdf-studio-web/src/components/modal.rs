@@ -15,6 +15,7 @@ pub fn Modal(
     #[prop(optional, into)] body_class: String,
     #[prop(optional)] header_actions: Option<Children>,
     #[prop(optional)] footer: Option<Children>,
+    #[prop(optional)] mobile_panes: Option<(&'static str, &'static str, RwSignal<bool>)>,
     children: Children,
 ) -> impl IntoView {
     let width_class = if width == "md" { "" } else { width };
@@ -70,7 +71,26 @@ pub fn Modal(
                         </button>
                     </div>
                 </header>
-                <div class=body_cls>{children()}</div>
+                {mobile_panes.map(|(preview, controls, show_controls)| view! {
+                    <div class="modal-mobile-panes" role="group" aria-label="View">
+                        <button
+                            type="button"
+                            class="btn secondary"
+                            aria-pressed=move || (!show_controls.get()).to_string()
+                            on:click=move |_| show_controls.set(false)
+                        >{preview}</button>
+                        <button
+                            type="button"
+                            class="btn secondary"
+                            aria-pressed=move || show_controls.get().to_string()
+                            on:click=move |_| show_controls.set(true)
+                        >{controls}</button>
+                    </div>
+                })}
+                <div
+                    class=body_cls
+                    class:modal-controls-active=move || mobile_panes.is_some_and(|(_, _, show_controls)| show_controls.get())
+                >{children()}</div>
                 {footer.map(|f| view! { <footer class="modal-footer">{f()}</footer> })}
             </div>
         </div>
