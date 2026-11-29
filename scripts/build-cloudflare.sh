@@ -18,3 +18,11 @@ if command -v rustup >/dev/null 2>&1; then
 fi
 
 cargo run -p pdf-studio-xtask -- build-web
+
+oversized_asset=$(find dist -type f -size +26214400c -print -quit)
+if [[ -n "$oversized_asset" ]]; then
+  printf 'Cloudflare has a 25 MiB limit per static asset; too large: %s\n' "$oversized_asset" >&2
+  exit 1
+fi
+
+install -m 0644 workers/_headers dist/_headers
