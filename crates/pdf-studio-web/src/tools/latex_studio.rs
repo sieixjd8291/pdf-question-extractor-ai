@@ -2284,7 +2284,7 @@ fn LaTeXProjectEditor(
                             }
                         >
                             <Icon kind=IconKind::ArrowLeft size=13 />
-                            <span>"Projects"</span>
+                            <span class="latex-toolbar-label">"Projects"</span>
                         </button>
                         {move || {
                             let ws = workspace.get();
@@ -2388,105 +2388,102 @@ fn LaTeXProjectEditor(
                                     </div>
                                 }
                             })}
-                        </div>
-                    </nav>
-
-                    <div
-                        class="latex-toolbar-rename"
-                        on:focusout=move |ev| {
-                            if rename_toolbar_open() && focus_left_control(&ev) {
-                                name_prompt.set(None);
-                            }
-                        }
-                        on:keydown=move |ev| {
-                            if ev.is_composing() || ev.key_code() == 229 { return; }
-                            if ev.key() == "Escape" && rename_toolbar_open() {
-                                ev.stop_propagation();
-                                focus_rename_trigger();
-                                name_prompt.set(None);
-                            }
-                        }
-                    >
-                        <button
-                            node_ref=rename_trigger_ref
-                            type="button"
-                            class="icon-button latex-toolbar-icon"
-                            title=rename_label
-                            aria-label=rename_label
-                            aria-expanded=move || rename_toolbar_open().to_string()
-                            disabled=move || active_location.get().is_none()
-                            on:click=move |_| {
-                                if rename_toolbar_open() {
-                                    focus_rename_trigger();
-                                    name_prompt.set(None);
-                                } else if let Some((_, f)) = active_location.get_untracked() {
-                                    project_switcher_open.set(false);
-                                    open_name_prompt(NameMode::RenameToolbar, Some(f.id), &f.name);
+                            <div
+                                class="latex-toolbar-rename"
+                                on:focusout=move |ev| {
+                                    if rename_toolbar_open() && focus_left_control(&ev) {
+                                        name_prompt.set(None);
+                                    }
                                 }
-                            }
-                        >
-                            <Icon kind=IconKind::Pencil size=14 />
-                        </button>
-                        <Show when=rename_toolbar_open>
-                            <div class="latex-rename-popover" role="group" aria-label="Rename file">
-                                <label for="latex-rename-path">"File name or relative path"</label>
-                                <div class="latex-rename-field">
-                                    <input
-                                        node_ref=rename_input_ref
-                                        id="latex-rename-path"
-                                        type="text"
-                                        prop:value=move || name_input.get()
-                                        on:input=move |ev| name_input.set(event_target_value(&ev))
-                                        on:keydown=move |ev| {
-                                            if ev.is_composing() || ev.key_code() == 229 { return; }
-                                            if ev.key() == "Enter" {
-                                                ev.prevent_default();
-                                                if rename_valid() {
+                                on:keydown=move |ev| {
+                                    if ev.is_composing() || ev.key_code() == 229 { return; }
+                                    if ev.key() == "Escape" && rename_toolbar_open() {
+                                        ev.stop_propagation();
+                                        focus_rename_trigger();
+                                        name_prompt.set(None);
+                                    }
+                                }
+                            >
+                                <button
+                                    node_ref=rename_trigger_ref
+                                    type="button"
+                                    class="icon-button latex-toolbar-icon"
+                                    title=rename_label
+                                    aria-label=rename_label
+                                    aria-expanded=move || rename_toolbar_open().to_string()
+                                    disabled=move || active_location.get().is_none()
+                                    on:click=move |_| {
+                                        if rename_toolbar_open() {
+                                            focus_rename_trigger();
+                                            name_prompt.set(None);
+                                        } else if let Some((_, f)) = active_location.get_untracked() {
+                                            project_switcher_open.set(false);
+                                            open_name_prompt(NameMode::RenameToolbar, Some(f.id), &f.name);
+                                        }
+                                    }
+                                >
+                                    <Icon kind=IconKind::Pencil size=14 />
+                                </button>
+                                <Show when=rename_toolbar_open>
+                                    <div class="latex-rename-popover" role="group" aria-label="Rename file">
+                                        <label for="latex-rename-path">"File name or relative path"</label>
+                                        <div class="latex-rename-field">
+                                            <input
+                                                node_ref=rename_input_ref
+                                                id="latex-rename-path"
+                                                type="text"
+                                                prop:value=move || name_input.get()
+                                                on:input=move |ev| name_input.set(event_target_value(&ev))
+                                                on:keydown=move |ev| {
+                                                    if ev.is_composing() || ev.key_code() == 229 { return; }
+                                                    if ev.key() == "Enter" {
+                                                        ev.prevent_default();
+                                                        if rename_valid() {
+                                                            focus_rename_trigger();
+                                                            submit_name_prompt();
+                                                        }
+                                                    }
+                                                }
+                                            />
+                                            <button
+                                                type="button"
+                                                class="btn primary btn-sm"
+                                                disabled=move || !rename_valid()
+                                                on:click=move |_| {
                                                     focus_rename_trigger();
                                                     submit_name_prompt();
                                                 }
-                                            }
-                                        }
-                                    />
-                                    <button
-                                        type="button"
-                                        class="btn primary btn-sm"
-                                        disabled=move || !rename_valid()
-                                        on:click=move |_| {
-                                            focus_rename_trigger();
-                                            submit_name_prompt();
-                                        }
-                                    >"Rename"</button>
-                                    <button
-                                        type="button"
-                                        class="icon-button latex-toolbar-icon"
-                                        aria-label="Cancel rename"
-                                        title="Cancel rename"
-                                        on:click=move |_| {
-                                            focus_rename_trigger();
-                                            name_prompt.set(None);
-                                        }
-                                    ><Icon kind=IconKind::X size=14 /></button>
-                                </div>
+                                            >"Rename"</button>
+                                            <button
+                                                type="button"
+                                                class="icon-button latex-toolbar-icon"
+                                                aria-label="Cancel rename"
+                                                title="Cancel rename"
+                                                on:click=move |_| {
+                                                    focus_rename_trigger();
+                                                    name_prompt.set(None);
+                                                }
+                                            ><Icon kind=IconKind::X size=14 /></button>
+                                        </div>
+                                    </div>
+                                </Show>
                             </div>
-                        </Show>
-                    </div>
-
+                        </div>
+                    </nav>
                 </div>
 
-                <button
-                    id="btn-import-workspace"
-                    type="button"
-                    class="btn secondary btn-sm latex-toolbar-import"
-                    aria-label="Import files"
-                    title="Import .zip, .tar, .tgz, folders, or code files"
-                    on:click=move |_| import_modal_open.set(true)
-                >
-                    <Icon kind=IconKind::FolderArchive size=14 />
-                    <span class="latex-toolbar-label">"Import"</span>
-                </button>
-
                 <div class="latex-toolbar-tools" role="group" aria-label="Workspace tools">
+                    <button
+                        id="btn-import-workspace"
+                        type="button"
+                        class="btn secondary btn-sm latex-toolbar-import"
+                        aria-label="Import files"
+                        title="Import .zip, .tar, .tgz, folders, or code files"
+                        on:click=move |_| import_modal_open.set(true)
+                    >
+                        <Icon kind=IconKind::FolderArchive size=14 />
+                        <span class="latex-toolbar-label">"Import"</span>
+                    </button>
                     {move || match auth.user.get() {
                         Some(user) => {
                             let initial = user
