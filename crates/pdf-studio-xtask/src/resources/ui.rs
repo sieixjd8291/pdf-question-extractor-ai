@@ -5378,7 +5378,29 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
   .bounding-box-editor .modal-footer .btn { min-height: 40px; padding-inline: 6px; }
 
   .latex-studio { --latex-mobile-target: 40px; }
-  .latex-studio .latex-mobile-tabs button { min-height: var(--latex-mobile-target); }
+
+  /* Compact Files | Source | Preview tab switcher strip on mobile */
+  .latex-studio .latex-mobile-tabs {
+    width: fit-content;
+    max-width: 100%;
+    align-self: center;
+    padding: 2px;
+    gap: 2px;
+    border-radius: 7px;
+  }
+  .latex-studio .latex-mobile-tabs button {
+    flex: 0 0 auto;
+    height: 26px;
+    min-height: 26px;
+    padding: 0 10px;
+    gap: 4px;
+    font-size: 11.5px;
+    border-radius: 5px;
+  }
+  .latex-studio .latex-mobile-tabs button > svg {
+    width: 12px;
+    height: 12px;
+  }
 
   /* Ultra-thin single-line workspace toolbar on mobile */
   .latex-studio .latex-toolbar {
@@ -5396,12 +5418,12 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     box-shadow: none;
   }
   .latex-studio .latex-toolbar-context {
-    flex: 1 1 0;
+    flex: 1 1 auto;
     min-width: 0;
     gap: 3px;
   }
   .latex-studio .latex-toolbar .latex-breadcrumb {
-    flex: 1 1 0;
+    flex: 0 1 auto;
     min-width: 0;
     gap: 3px;
   }
@@ -5409,21 +5431,21 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     display: none;
   }
   .latex-studio .latex-toolbar .latex-switcher-wrap {
-    flex: 1 1 0;
+    flex: 0 1 auto;
     min-width: 0;
-    max-width: 100%;
+    max-width: min(148px, 100%);
     position: static;
   }
   .latex-studio .latex-toolbar .latex-switcher-btn {
-    flex: 1 1 0;
+    flex: 0 1 auto;
     min-width: 0;
-    max-width: none;
-    justify-content: space-between;
-    padding: 0 6px;
+    max-width: 118px;
+    justify-content: flex-start;
+    padding: 0 5px;
     gap: 3px;
   }
   .latex-studio .latex-toolbar .latex-switcher-label {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     min-width: 0;
     text-align: left;
   }
@@ -5449,7 +5471,9 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     padding: 0 7px;
   }
 
-  /* Compact single-line Preview toolbar on mobile */
+  /* Match Files & Source panel header strips identically to Preview strip on mobile */
+  .latex-studio .latex-side-head,
+  .latex-studio .latex-editor-pane .latex-source-head,
   .latex-studio .latex-preview-pane .latex-preview-head {
     flex-wrap: nowrap;
     align-items: center;
@@ -5460,16 +5484,67 @@ button.scanner-crop-handle:focus-visible { outline: 3px solid #fff; outline-offs
     row-gap: 0;
     overflow: hidden;
   }
-  .latex-studio .latex-preview-head .latex-preview-title {
-    flex: 0 0 auto;
-    flex-basis: auto;
-    gap: 4px;
-  }
-  .latex-studio .latex-preview-head .latex-section-title {
+  .latex-studio :is(.latex-side-head, .latex-source-head, .latex-preview-head) .latex-section-title {
     padding: 2px 5px;
     font-size: 11px;
     line-height: 1.15;
     border-radius: 5px;
+  }
+  .latex-studio .latex-side-head {
+    gap: 3px;
+  }
+  .latex-studio .latex-side-head .latex-tree-action {
+    width: 22px;
+    min-width: 22px;
+    height: 22px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 5px;
+  }
+  .latex-studio .latex-side-head .latex-tree-action > svg {
+    width: 12px;
+    height: 12px;
+  }
+  .latex-studio .latex-source-head .latex-source-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 4px;
+  }
+  .latex-studio .latex-source-head .latex-entry-pill {
+    font-size: 10.5px;
+    padding: 1px 5px;
+    line-height: 1.2;
+  }
+  .latex-studio .latex-source-head .latex-source-meta {
+    font-size: 11px;
+    line-height: 1.15;
+  }
+  .latex-studio .latex-source-head .latex-source-cloud-meta {
+    display: none;
+  }
+  .latex-studio .latex-source-head .latex-source-actions {
+    flex: 0 0 auto;
+    gap: 3px;
+  }
+  .latex-studio .latex-source-head .latex-source-action {
+    height: 22px;
+    min-height: 22px;
+    min-width: 22px;
+    padding: 0 6px;
+    gap: 3px;
+    font-size: 11px;
+    border-radius: 5px;
+  }
+  .latex-studio .latex-source-head .latex-source-action > svg {
+    width: 11px;
+    height: 11px;
+  }
+
+  /* Compact single-line Preview toolbar on mobile */
+  .latex-studio .latex-preview-head .latex-preview-title {
+    flex: 0 0 auto;
+    flex-basis: auto;
+    gap: 4px;
   }
   .latex-studio .latex-preview-head .latex-preview-meta,
   .latex-studio .latex-preview-head .latex-preview-fit {
