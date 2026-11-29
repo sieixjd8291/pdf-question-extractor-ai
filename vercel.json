@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "installCommand": "",
-  "buildCommand": "export CARGO_HOME=\"$PWD/node_modules/.cache/rust-build/cargo\" CARGO_TARGET_DIR=\"$PWD/node_modules/.cache/rust-build/target\" CARGO_INCREMENTAL=0 CARGO_NET_RETRY=3; export PATH=\"$CARGO_HOME/bin:$HOME/.cargo/bin:$PATH\"; if ! command -v cargo >/dev/null 2>&1; then mkdir -p \"$CARGO_HOME\" && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o \"$CARGO_HOME/rustup-init.sh\" && sh \"$CARGO_HOME/rustup-init.sh\" -y --default-toolchain stable --target wasm32-unknown-unknown --profile minimal && rm -f \"$CARGO_HOME/rustup-init.sh\" || exit 1; fi; cargo run -p pdf-studio-xtask -- build-web",
+  "buildCommand": "export CARGO_HOME=\"$PWD/node_modules/.cache/rust-build/cargo\" CARGO_TARGET_DIR=\"$PWD/node_modules/.cache/rust-build/target-v2\" CARGO_INCREMENTAL=0 CARGO_NET_RETRY=3; export PATH=\"$CARGO_HOME/bin:$HOME/.cargo/bin:$PATH\"; if ! command -v cargo >/dev/null 2>&1; then mkdir -p \"$CARGO_HOME\" && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o \"$CARGO_HOME/rustup-init.sh\" && sh \"$CARGO_HOME/rustup-init.sh\" -y --default-toolchain stable --target wasm32-unknown-unknown --profile minimal && rm -f \"$CARGO_HOME/rustup-init.sh\" || exit 1; fi; cargo run --locked -p pdf-studio-xtask -- build-web",
   "outputDirectory": "dist",
   "headers": [
     {
