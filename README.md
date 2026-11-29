@@ -83,7 +83,7 @@ cargo xtask build
 ## Deploy to Vercel
 
 `vercel.json` deploys the repository directly with zero Node/npm dependencies:
-1. **Static WASM Frontend (`dist/`)**: Built via `cargo run --locked -p pdf-studio-xtask -- build-web`. The build uses the committed `Cargo.lock` and generates release WASM without compiling the build helper in release mode.
+1. **Static WASM Frontend (`dist/`)**: `vercel-build.sh` installs Rust if needed, then runs `cargo run --locked -p pdf-studio-xtask -- build-web` to generate the release WASM using the committed `Cargo.lock`.
 2. **Serverless Rust API (`/api/*`)**: Routed to `api/rs_router.rs` compiled by Vercel's Official Rust Runtime (`vercel_runtime` v2 + Axum).
 3. **Optional Environment Variables**:
    - `GEMINI_API_KEY`, `GEMINI_PRIMARY_MODEL`, `GEMINI_FALLBACK_MODEL` (optional server-side fallback; users can also configure their personal key in **Settings → Gemini AI**, sent per-request via `X-Gemini-API-Key`).
