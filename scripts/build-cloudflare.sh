@@ -4,6 +4,7 @@ set -euo pipefail
 export CARGO_INCREMENTAL=0
 export CARGO_NET_RETRY=3
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+export PATH="$HOME/.cargo/bin:$PATH"
 
 if ! command -v cargo >/dev/null 2>&1; then
   rustup_init="${TMPDIR:-/tmp}/rustup-init.sh"
@@ -17,7 +18,7 @@ if command -v rustup >/dev/null 2>&1; then
   rustup target add wasm32-unknown-unknown
 fi
 
-cargo run --locked -p pdf-studio-xtask -- build-web
+cargo run -p pdf-studio-xtask -- build-web
 
 asset_count=$(find dist -type f ! -path 'dist/_headers' -exec printf '.%.0s' {} + | wc -c)
 if (( asset_count > 20000 )); then

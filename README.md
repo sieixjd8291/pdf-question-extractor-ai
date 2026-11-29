@@ -6,7 +6,7 @@ Six integrated browser workflows are included:
 1. **Dashboard & Cloud Workspace** — Overleaf/Prism-style folders & projects browser with Supabase GoTrue Auth, PostgREST manifests, gzipped object storage sync, and offline local persistence.
 2. **Book Chapter Mapper** — TOC, PDF bookmark, and AI-assisted chapter range discovery with PDF-1.4 chapter splitting and batch PKZIP export (`pdf-studio-core::book_pagination` + `pdf-studio-export`).
 3. **Question Extractor** — Hybrid AI + deterministic layout question boundary detection, 4-angle orientation auto-correction (`pdf-studio-orient`), interactive crop & magnifier editor, and PNG / JPG / PDF / PKZIP export.
-4. **LaTeX Studio** — Split-pane `.tex` editor and offline rule-based quick fixes. PDF compilation and compile-verified AI repair require the standalone server until the Cloudflare equivalents are verified.
+4. **LaTeX Studio** — Split-pane `.tex` editor, offline rule-based quick fixes, HTTPS remote PDF compilation (`/api/latex-compile`), and compile-verified AI auto-repair (`/api/latex-repair`).
 5. **Cam Scanner** — Live WebRTC camera capture + image/PDF import, automatic document quad detection, perspective & curved-book-spread warp, flat-field scan filters, chamfer paper-stain eraser (`pdf-studio-cv`), binary-search size compressor, and PDF / JPG / PNG / PKZIP export.
 6. **Assignment Maker** — Realistic multi-page handwriting engine (`rust/handwriting-engine`) with 68+ handwriting fonts, custom `.ttf`/`.otf` font upload, 4 pen physics profiles, procedural & photo paper templates, auto-mistakes, freeform block arrange mode, and PDF / DOCX / JPG / PNG / PKZIP export.
 
@@ -81,11 +81,19 @@ cargo xtask build
 
 ---
 
-## Cloudflare Workers Free staging
+## Deploy on Cloudflare Workers (Free Plan)
 
-1. Connect the migration branch to a separate Workers Free project named `pdf-studio-staging`. In Workers Builds, use `bash scripts/build-cloudflare.sh` as the build command and `npx --yes wrangler@4 deploy --name pdf-studio-staging` as the deploy command. `wrangler.jsonc` serves `dist/` and routes `/api/*` to the Worker.
-2. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` as **build variables**, not Worker secrets. Use only the public anon key, never the service-role key. Add the exact staging callback URL to the existing Supabase redirect allowlist and preserve existing redirect URLs.
-3. Set a personal Gemini key in **Settings → Gemini AI**. The Worker does not use a shared key or Vercel credentials. Confirm the project is on Gemini Free and check its quotas in Google AI Studio. Google may use Free-tier inputs to improve its products; use non-sensitive files for verification.
-4. Before cutover, verify SPA deep links, Supabase login and file sync, the three Gemini endpoints, and Workers Free usage with representative files. `/api/health` confirms the Worker is running, not that every feature has migrated.
+Connect this repository in **Cloudflare Dashboard → Compute (Workers) → Create application → Continue with GitHub**:
 
-Cloudflare LaTeX compilation and AI repair still return HTTP 501. Keep this as a staging migration until a compatible private compiler is verified. The standalone Axum server can compile with installed TeX engines or a trusted `LATEX_COMPILER_URL`; public compiler fallbacks are disabled by default. Do not set `LATEX_ALLOW_PUBLIC_COMPILERS=1` on installations handling private documents.
+1. **Build settings**:
+   - **Build command**: `bash scripts/build-cloudflare.sh`
+   - **Deploy command**: `npx wrangler deploy`
+   - `wrangler.jsonc` automatically serves the compiled Leptos WASM app from `./dist` as Static Assets (SPA fallback + `workers/_headers`) and routes `/api/*` directly to `workers/index.mjs`.
+2. **Build variables** (optional — only needed for Supabase auth & cloud workspace sync):
+   - `VITE_SUPABASE_URL` (or `NEXT_PUBLIC_SUPABASE_URL`)
+   - `VITE_SUPABASE_ANON_KEY` (or `NEXT_PUBLIC_SUPABASE_ANON_KEY`) — use only the public anon key, never the service-role key. Add your `*.workers.dev` or custom domain callback URL to Supabase Auth Redirect URLs.
+3. **Runtime variables & secrets** (Worker Settings → Variables and Secrets):
+   - **Gemini AI** (`/api/analyze-page`, `/api/detect-chapter-title`, `/api/transcribe-handwriting`, `/api/latex-repair`): users can paste their own free Gemini key in **Settings → Gemini AI**, or you can set an optional server-side `GEMINI_API_KEY` secret.
+   - **LaTeX compilation** (`/api/latex-compile` and `/api/latex-repair`):
+     - For private documents, set `LATEX_COMPILER_URL` (HTTPS JSON compile endpoint) and optional `LATEX_COMPILER_TOKEN`.
+     - For public/non-sensitive documents on Free tier without a dedicated compiler, explicitly set `LATEX_ALLOW_PUBLIC_COMPILERS=1` to enable remote compilation via YtoTech / TeXLive.net. Public compilers remain disabled by default so private documents are never sent to a third-party compiler unintentionally.
