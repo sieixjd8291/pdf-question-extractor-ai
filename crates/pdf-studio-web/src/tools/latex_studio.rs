@@ -384,13 +384,13 @@ fn LaTeXPdfViewer(
     sync_scroll_lock: RwSignal<bool>,
     editor_ref: NodeRef<leptos::html::Textarea>,
     gutter_ref: NodeRef<leptos::html::Div>,
+    num_pages: RwSignal<u32>,
+    current_page: RwSignal<u32>,
+    loading: RwSignal<bool>,
+    zoom_scale: RwSignal<f64>,
 ) -> impl IntoView {
     let doc_handle = RwSignal::new(Option::<u32>::None);
-    let num_pages = RwSignal::new(0u32);
-    let current_page = RwSignal::new(1u32);
-    let loading = RwSignal::new(true);
     let error = RwSignal::new(Option::<String>::None);
-    let zoom_scale = RwSignal::new(1.0f64);
     let scroll_area_ref = NodeRef::<leptos::html::Div>::new();
 
     Effect::new(move |_| {
@@ -424,16 +424,6 @@ fn LaTeXPdfViewer(
         }
     });
 
-    let scroll_to = move |target: u32| {
-        let p = target.clamp(1, num_pages.get_untracked().max(1));
-        current_page.set(p);
-        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-            if let Some(el) = doc.get_element_by_id(&format!("latex-pdf-page-{p}")) {
-                el.scroll_into_view();
-            }
-        }
-    };
-
     let scale_sig = Signal::derive(move || zoom_scale.get());
 
     view! {
@@ -442,81 +432,6 @@ fn LaTeXPdfViewer(
             class="latex-in-app-pdf-viewer"
             style="position: absolute; inset: 0; display: flex; flex-direction: column; background: var(--muted); overflow: hidden;"
         >
-            <div
-                id="latex-pdf-controls-bar"
-                class="latex-pdf-controls-bar"
-                style="display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; background: var(--surface); border-bottom: 1px solid var(--line); z-index: 10; gap: 8px; font-size: 12px; flex-shrink: 0;"
-            >
-                <div style="display: flex; align-items: center; gap: 4px;">
-                    <button
-                        type="button"
-                        class="btn quiet btn-sm latex-icon-btn"
-                        disabled=move || current_page.get() <= 1 || loading.get()
-                        aria-label="Previous Page"
-                        on:click=move |_| scroll_to(current_page.get().saturating_sub(1))
-                    >
-                        <Icon kind=IconKind::ChevronUp size=15 />
-                    </button>
-                    <span style="font-size: 11px; color: var(--ink); padding: 0 4px;">
-                        {move || format!("{} / {}", current_page.get(), num_pages.get().max(1))}
-                    </span>
-                    <button
-                        type="button"
-                        class="btn quiet btn-sm latex-icon-btn"
-                        disabled={move || current_page.get() >= num_pages.get() || loading.get()}
-                        aria-label="Next Page"
-                        on:click=move |_| scroll_to(current_page.get() + 1)
-                    >
-                        <Icon kind=IconKind::ChevronDown size=15 />
-                    </button>
-                </div>
-
-                <div style="display: flex; align-items: center; gap: 4px;">
-                    <button
-                        type="button"
-                        class="btn quiet btn-sm latex-icon-btn"
-                        aria-label="Zoom out"
-                        on:click=move |_| zoom_scale.update(|s| *s = (*s / 1.2).max(0.4))
-                    >
-                        <Icon kind=IconKind::ZoomOut size=14 />
-                    </button>
-                    <button
-                        type="button"
-                        class="btn quiet btn-sm"
-                        title="Reset zoom to 100%"
-                        on:click=move |_| zoom_scale.set(1.0)
-                    >
-                        {move || format!("{}%", (zoom_scale.get() * 100.0).round() as i32)}
-                    </button>
-                    <button
-                        type="button"
-                        class="btn quiet btn-sm latex-icon-btn"
-                        aria-label="Zoom in"
-                        on:click=move |_| zoom_scale.update(|s| *s = (*s * 1.2).min(2.8))
-                    >
-                        <Icon kind=IconKind::ZoomIn size=14 />
-                    </button>
-                    <button
-                        type="button"
-                        class="btn quiet btn-sm latex-icon-btn"
-                        title="Fit width"
-                        aria-label="Fit to pane width"
-                        on:click=move |_| zoom_scale.set(0.95)
-                    >
-                        <Icon kind=IconKind::Maximize2 size=13 />
-                    </button>
-                    <button
-                        type="button"
-                        class="btn quiet btn-sm latex-icon-btn"
-                        title="Fit page"
-                        aria-label="Fit whole page"
-                        on:click=move |_| zoom_scale.set(0.75)
-                    >
-                        <Icon kind=IconKind::Minimize2 size=13 />
-                    </button>
-                </div>
-            </div>
-
             <div
                 id="latex-pdf-scroll-area"
                 node_ref=scroll_area_ref
@@ -1425,6 +1340,19 @@ fn LaTeXProjectEditor(
     let repairing = RwSignal::new(false);
     let compiled_pdf = RwSignal::new(Option::<CompiledPdfData>::None);
     let compile_error = RwSignal::new(Option::<CompileDiagnostic>::None);
+    let pdf_num_pages = RwSignal::new(0u32);
+    let pdf_current_page = RwSignal::new(1u32);
+    let pdf_loading = RwSignal::new(true);
+    let pdf_zoom_scale = RwSignal::new(1.0f64);
+    let scroll_pdf_to = move |target: u32| {
+        let p = target.clamp(1, pdf_num_pages.get_untracked().max(1));
+        pdf_current_page.set(p);
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(el) = doc.get_element_by_id(&format!("latex-pdf-page-{p}")) {
+                el.scroll_into_view();
+            }
+        }
+    };
     let show_log = RwSignal::new(false);
     let assistant_open = RwSignal::new(false);
     let cloud_status = RwSignal::new("local"); // "synced" | "syncing" | "error" | "local"
@@ -2355,7 +2283,7 @@ fn LaTeXProjectEditor(
                                 opened_project_id.set(None);
                             }
                         >
-                            <Icon kind=IconKind::ArrowLeft size=14 />
+                            <Icon kind=IconKind::ArrowLeft size=13 />
                             <span>"Projects"</span>
                         </button>
                         {move || {
@@ -2695,18 +2623,6 @@ fn LaTeXProjectEditor(
                             view! { <Icon kind=IconKind::Play size=14 /> }.into_any()
                         }}
                         <span class="latex-toolbar-label">{move || if compiling.get() { "Compiling…" } else if repairing.get() { "Repairing…" } else { "Compile" }}</span>
-                    </button>
-                    <button
-                        type="button"
-                        class=move || if assistant_open.get() { "btn secondary btn-sm on" } else { "btn secondary btn-sm" }
-                        aria-pressed=move || assistant_open.get().to_string()
-                        aria-label="Assistant"
-                        title="Assistant"
-                        disabled=no_active_file
-                        on:click=move |_| assistant_open.update(|open| *open = !*open)
-                    >
-                        <Icon kind=IconKind::Sparkles size=14 />
-                        <span class="latex-toolbar-label">"Assistant"</span>
                     </button>
                 </div>
             </div>
@@ -3309,9 +3225,9 @@ fn LaTeXProjectEditor(
 
                 {/* Compiled PDF Preview Pane */}
                 <section class="latex-pane latex-preview-pane" aria-label="Compiled PDF preview">
-                    <div class="latex-pane-head">
-                        <span>"Preview"</span>
-                        <div class="field-group">
+                    <div class="latex-pane-head latex-preview-head">
+                        <div class="latex-preview-title">
+                            <span>"Preview"</span>
                             {move || {
                                 if compile_error.get().is_none() {
                                     compiled_pdf.get().map(|cp| {
@@ -3320,7 +3236,7 @@ fn LaTeXProjectEditor(
                                         let eng = cp.engine.clone();
                                         view! {
                                             <span
-                                                class="latex-pane-meta"
+                                                class="latex-preview-meta"
                                                 title=format!("Compiled with {eng} via {via}")
                                             >
                                                 {format!("{} · {} ms · {kb} KB", cp.engine, cp.duration_ms)}
@@ -3331,42 +3247,139 @@ fn LaTeXProjectEditor(
                                     None
                                 }
                             }}
-                            <button
-                                type="button"
-                                class="btn quiet btn-sm latex-icon-btn"
-                                disabled=move || compiled_pdf.get().is_none() || compiling.get()
-                                title="Open the PDF in a new browser tab"
-                                aria-label="Open the compiled PDF in a new browser tab"
-                                on:click=move |_| {
-                                    if let (Some(cp), Some(win)) = (compiled_pdf.get_untracked(), web_sys::window()) {
-                                        let _ = win.open_with_url_and_target(&cp.url, "_blank");
+                        </div>
+
+                        <div class="latex-preview-bar-right">
+                            {move || {
+                                let has_pdf = compiled_pdf.get().is_some() && active_location.get().is_some();
+                                let show_controls = has_pdf && match compile_error.get() {
+                                    None => true,
+                                    Some(diag) => {
+                                        let has_log = is_displayable_compiler_log(&diag.log);
+                                        let show_repair_ui = diag.repairable() && has_log;
+                                        diag.kind != CompileDiagnosticKind::NoPages && !show_repair_ui && !has_log && !repairing.get()
                                     }
-                                }
-                            >
-                                <Icon kind=IconKind::ExternalLink size=15 />
-                            </button>
-                            <button
-                                type="button"
-                                class="btn primary btn-sm"
-                                disabled=move || compiled_pdf.get().is_none() || compiling.get()
-                                on:click=move |_| {
-                                    if let Some(cp) = compiled_pdf.get_untracked() {
-                                        let base = compile_target_fname_sig.get_untracked();
-                                        let fname = base
-                                            .rsplit('/')
-                                            .next()
-                                            .unwrap_or(&base)
-                                            .trim_end_matches(".tex")
-                                            .to_string()
-                                            + ".pdf";
-                                        let _ = download_bytes(&cp.bytes, "application/pdf", &fname);
-                                        toast.success("PDF downloaded.");
+                                };
+                                show_controls.then(|| view! {
+                                    <div id="latex-pdf-controls-bar" class="latex-preview-controls" role="group" aria-label="PDF preview controls">
+                                        <div class="latex-preview-ctrl-group">
+                                            <button
+                                                type="button"
+                                                class="btn quiet btn-sm latex-preview-icon"
+                                                disabled=move || pdf_current_page.get() <= 1 || pdf_loading.get()
+                                                title="Previous page"
+                                                aria-label="Previous Page"
+                                                on:click=move |_| scroll_pdf_to(pdf_current_page.get().saturating_sub(1))
+                                            >
+                                                <Icon kind=IconKind::ChevronUp size=13 />
+                                            </button>
+                                            <span class="latex-preview-page" aria-live="polite">
+                                                {move || format!("{} / {}", pdf_current_page.get(), pdf_num_pages.get().max(1))}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                class="btn quiet btn-sm latex-preview-icon"
+                                                disabled=move || pdf_current_page.get() >= pdf_num_pages.get() || pdf_loading.get()
+                                                title="Next page"
+                                                aria-label="Next Page"
+                                                on:click=move |_| scroll_pdf_to(pdf_current_page.get() + 1)
+                                            >
+                                                <Icon kind=IconKind::ChevronDown size=13 />
+                                            </button>
+                                        </div>
+
+                                        <span class="latex-preview-sep" aria-hidden="true"></span>
+
+                                        <div class="latex-preview-ctrl-group">
+                                            <button
+                                                type="button"
+                                                class="btn quiet btn-sm latex-preview-icon"
+                                                title="Zoom out"
+                                                aria-label="Zoom out"
+                                                on:click=move |_| pdf_zoom_scale.update(|s| *s = (*s / 1.2).max(0.4))
+                                            >
+                                                <Icon kind=IconKind::ZoomOut size=13 />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn quiet btn-sm latex-preview-zoom"
+                                                title="Reset zoom to 100%"
+                                                on:click=move |_| pdf_zoom_scale.set(1.0)
+                                            >
+                                                {move || format!("{}%", (pdf_zoom_scale.get() * 100.0).round() as i32)}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn quiet btn-sm latex-preview-icon"
+                                                title="Zoom in"
+                                                aria-label="Zoom in"
+                                                on:click=move |_| pdf_zoom_scale.update(|s| *s = (*s * 1.2).min(2.8))
+                                            >
+                                                <Icon kind=IconKind::ZoomIn size=13 />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn quiet btn-sm latex-preview-icon latex-preview-fit"
+                                                title="Fit width"
+                                                aria-label="Fit to pane width"
+                                                on:click=move |_| pdf_zoom_scale.set(0.95)
+                                            >
+                                                <Icon kind=IconKind::Maximize2 size=12 />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn quiet btn-sm latex-preview-icon latex-preview-fit"
+                                                title="Fit page"
+                                                aria-label="Fit whole page"
+                                                on:click=move |_| pdf_zoom_scale.set(0.75)
+                                            >
+                                                <Icon kind=IconKind::Minimize2 size=12 />
+                                            </button>
+                                        </div>
+
+                                        <span class="latex-preview-sep" aria-hidden="true"></span>
+                                    </div>
+                                })
+                            }}
+
+                            <div class="latex-preview-actions">
+                                <button
+                                    type="button"
+                                    class="btn quiet btn-sm latex-preview-icon"
+                                    disabled=move || compiled_pdf.get().is_none() || compiling.get()
+                                    title="Open the PDF in a new browser tab"
+                                    aria-label="Open the compiled PDF in a new browser tab"
+                                    on:click=move |_| {
+                                        if let (Some(cp), Some(win)) = (compiled_pdf.get_untracked(), web_sys::window()) {
+                                            let _ = win.open_with_url_and_target(&cp.url, "_blank");
+                                        }
                                     }
-                                }
-                            >
-                                <Icon kind=IconKind::Download size=14 />
-                                <span>"PDF"</span>
-                            </button>
+                                >
+                                    <Icon kind=IconKind::ExternalLink size=13 />
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn primary btn-sm latex-preview-download"
+                                    disabled=move || compiled_pdf.get().is_none() || compiling.get()
+                                    on:click=move |_| {
+                                        if let Some(cp) = compiled_pdf.get_untracked() {
+                                            let base = compile_target_fname_sig.get_untracked();
+                                            let fname = base
+                                                .rsplit('/')
+                                                .next()
+                                                .unwrap_or(&base)
+                                                .trim_end_matches(".tex")
+                                                .to_string()
+                                                + ".pdf";
+                                            let _ = download_bytes(&cp.bytes, "application/pdf", &fname);
+                                            toast.success("PDF downloaded.");
+                                        }
+                                    }
+                                >
+                                    <Icon kind=IconKind::Download size=13 />
+                                    <span>"PDF"</span>
+                                </button>
+                            </div>
                         </div>
                     </div>
 
@@ -3446,13 +3459,17 @@ fn LaTeXProjectEditor(
                                                 </div>
                                                 <p>{banner_msg}</p>
                                             </div>
-                                            <div style="flex: 1; min-height: 0;">
+                                            <div style="flex: 1; min-height: 0; position: relative;">
                                                 <LaTeXPdfViewer
                                                     pdf_bytes=pdf_bytes_sig
                                                     sync_mode=sync_mode
                                                     sync_scroll_lock=sync_scroll_lock
                                                     editor_ref=editor_ref
                                                     gutter_ref=gutter_ref
+                                                    num_pages=pdf_num_pages
+                                                    current_page=pdf_current_page
+                                                    loading=pdf_loading
+                                                    zoom_scale=pdf_zoom_scale
                                                 />
                                             </div>
                                         </div>
@@ -3557,6 +3574,10 @@ fn LaTeXProjectEditor(
                                         sync_scroll_lock=sync_scroll_lock
                                         editor_ref=editor_ref
                                         gutter_ref=gutter_ref
+                                        num_pages=pdf_num_pages
+                                        current_page=pdf_current_page
+                                        loading=pdf_loading
+                                        zoom_scale=pdf_zoom_scale
                                     />
                                 }.into_any()
                             } else {
