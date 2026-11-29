@@ -274,8 +274,23 @@ fn install_tool(
     result
 }
 
+fn has_wasm_target(root: &Path, envs: &BTreeMap<String, String>) -> bool {
+    Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .current_dir(root)
+        .envs(envs)
+        .output()
+        .map(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|line| line.trim() == "wasm32-unknown-unknown")
+        })
+        .unwrap_or(false)
+}
+
 fn ensure_wasm_toolchain(root: &Path, envs: &BTreeMap<String, String>) -> Result<(), String> {
-    if has_binary("rustup", envs) {
+    if has_binary("rustup", envs) && !has_wasm_target(root, envs) {
         run_checked("rustup", &["target", "add", "wasm32-unknown-unknown"], root, envs)?;
     }
     let wasm_bindgen = format!("wasm-bindgen-{WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl");
