@@ -88,32 +88,62 @@ struct SupabaseErrorBody {
     error_description: Option<String>,
 }
 
+fn read_env_obj_key(env_obj: &wasm_bindgen::JsValue, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(val) = js_sys::Reflect::get(env_obj, &wasm_bindgen::JsValue::from_str(key)) {
+            if let Some(s) = val.as_string() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_supabase_config() -> (String, String) {
-    let mut url = option_env!("VITE_SUPABASE_URL")
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let mut anon = option_env!("VITE_SUPABASE_ANON_KEY")
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let mut url = [
+        option_env!("VITE_SUPABASE_URL"),
+        option_env!("NEXT_PUBLIC_SUPABASE_URL"),
+        option_env!("SUPABASE_URL"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or("")
+    .to_string();
+    let mut anon = [
+        option_env!("VITE_SUPABASE_ANON_KEY"),
+        option_env!("NEXT_PUBLIC_SUPABASE_ANON_KEY"),
+        option_env!("SUPABASE_ANON_KEY"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or("")
+    .to_string();
 
     if let Some(win) = web_sys::window() {
         if let Ok(env_obj) = js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("__PDF_STUDIO_ENV__")) {
             if env_obj.is_object() {
-                if let Ok(u) = js_sys::Reflect::get(&env_obj, &wasm_bindgen::JsValue::from_str("VITE_SUPABASE_URL")) {
-                    if let Some(s) = u.as_string() {
-                        if !s.trim().is_empty() {
-                            url = s;
-                        }
-                    }
+                if let Some(s) = read_env_obj_key(
+                    &env_obj,
+                    &["VITE_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_URL", "SUPABASE_URL"],
+                ) {
+                    url = s;
                 }
-                if let Ok(k) = js_sys::Reflect::get(&env_obj, &wasm_bindgen::JsValue::from_str("VITE_SUPABASE_ANON_KEY")) {
-                    if let Some(s) = k.as_string() {
-                        if !s.trim().is_empty() {
-                            anon = s;
-                        }
-                    }
+                if let Some(s) = read_env_obj_key(
+                    &env_obj,
+                    &[
+                        "VITE_SUPABASE_ANON_KEY",
+                        "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+                        "SUPABASE_ANON_KEY",
+                    ],
+                ) {
+                    anon = s;
                 }
             }
         }

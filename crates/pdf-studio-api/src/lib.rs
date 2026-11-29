@@ -48,6 +48,45 @@ fn ai_response(result: Result<AiHandlerResult, ApiError>) -> Response {
     }
 }
 
+fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+async fn env_js_route() -> Response {
+    let mut payload = serde_json::Map::new();
+    if let Some(url) = first_non_empty_env(&[
+        "VITE_SUPABASE_URL",
+        "NEXT_PUBLIC_SUPABASE_URL",
+        "SUPABASE_URL",
+    ]) {
+        payload.insert("VITE_SUPABASE_URL".to_string(), Value::String(url));
+    }
+    if let Some(anon) = first_non_empty_env(&[
+        "VITE_SUPABASE_ANON_KEY",
+        "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+        "SUPABASE_ANON_KEY",
+    ]) {
+        payload.insert("VITE_SUPABASE_ANON_KEY".to_string(), Value::String(anon));
+    }
+    let serialized = Value::Object(payload).to_string().replace('<', "\\u003c");
+    let body = format!(
+        "window.__PDF_STUDIO_ENV__=Object.assign({{}},window.__PDF_STUDIO_ENV__,{serialized});\n"
+    );
+    let mut resp = Response::new(axum::body::Body::from(body));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn health_route() -> Json<Value> {
     let has_key = std::env::var("GEMINI_API_KEY")
         .ok()
@@ -142,6 +181,7 @@ async fn api_not_found() -> Response {
 
 pub fn build_api_router() -> Router {
     Router::new()
+        .route("/api/env.js", get(env_js_route))
         .route("/api/health", get(health_route))
         .route("/api/analyze-page", post(analyze_page_route))
         .route("/api/detect-chapter-title", post(detect_chapter_title_route))
