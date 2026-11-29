@@ -2167,17 +2167,19 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 
 .latex-toolbar {
   --latex-control: 28px;
+  --latex-icon-size: 13px;
+  --latex-control-padding: 8px;
+  --latex-control-font: 12px;
+  --latex-control-radius: 6px;
   --latex-toolbar-gap: 8px;
   position: relative;
   display: flex;
   flex: 0 0 auto;
   align-items: center;
-  justify-content: space-between;
   gap: var(--latex-toolbar-gap);
   width: 100%;
   min-width: 0;
-  min-height: 38px;
-  padding: 4px 8px;
+  padding: 3px 6px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--r-md);
@@ -2188,107 +2190,61 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .latex-toolbar .auth-header-toggle {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--latex-toolbar-gap);
 }
 .latex-toolbar-context {
   flex: 1 1 auto;
   min-width: 0;
 }
-.latex-toolbar-context > :not(.latex-breadcrumb),
-.latex-toolbar-import,
-.latex-toolbar-tools { flex-shrink: 0; }
-.latex-toolbar-context .latex-breadcrumb {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  padding-inline-start: 7px;
-  margin-inline-start: 2px;
-}
-.latex-toolbar-context .latex-breadcrumb::before {
-  content: "";
-  position: absolute;
-  inset-inline-start: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 1px;
-  height: 16px;
-  background: var(--line);
-}
+.latex-toolbar-context > button { flex: none; }
 .latex-toolbar-tools {
-  margin-inline-start: auto;
-  gap: 6px;
+  flex: none;
+  padding-inline-start: var(--latex-toolbar-gap);
+  border-inline-start: 1px solid var(--line);
 }
-/* Strict internal vertical middle alignment across every toolbar control */
-.latex-toolbar button,
-.latex-toolbar .btn-sm,
-.latex-toolbar .latex-toolbar-icon,
-.latex-toolbar .latex-switcher-btn {
+.latex-toolbar .auth-header-toggle {
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.latex-toolbar :is(.btn-sm, .latex-toolbar-icon, .latex-switcher-btn),
+.latex-toolbar .auth-header-toggle > .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  vertical-align: middle;
-  line-height: 1;
   box-sizing: border-box;
-  border-radius: 7px;
-}
-.latex-toolbar button > svg,
-.latex-toolbar .latex-switcher-btn > svg {
-  display: block;
-  flex-shrink: 0;
-}
-.latex-toolbar button:where(:not(.latex-switcher-item)) > span:not(.latex-switcher-label) {
-  display: inline-flex;
-  align-items: center;
-  line-height: 1;
-}
-.latex-toolbar .btn-sm {
+  min-width: var(--latex-control);
   height: var(--latex-control);
   min-height: var(--latex-control);
-  padding: 0 9px;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 600;
+  padding: 0 var(--latex-control-padding);
+  gap: 4px;
+  border-radius: var(--latex-control-radius);
+  font-size: var(--latex-control-font);
+  line-height: 1;
   white-space: nowrap;
 }
-.latex-toolbar .latex-breadcrumb-back {
-  height: var(--latex-control);
-  min-height: var(--latex-control);
-  padding: 0 8px;
-  gap: 4px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--secondary);
+.latex-toolbar button > svg { flex-shrink: 0; }
+.latex-toolbar :is(.btn-sm, .latex-toolbar-icon, .latex-switcher-btn) > svg {
+  display: block;
+  width: var(--latex-icon-size);
+  height: var(--latex-icon-size);
 }
-.latex-toolbar .latex-breadcrumb-back:hover {
-  background: var(--muted);
-  border-color: var(--line-strong);
-  color: var(--ink);
-}
+.latex-toolbar .latex-breadcrumb-back { font-weight: 600; }
 .latex-toolbar .latex-switcher-btn {
-  height: var(--latex-control);
-  min-height: var(--latex-control);
-  max-width: min(168px, 100%);
-  padding: 0 8px;
-  gap: 4px;
-  border: 1px solid var(--line);
-  background: var(--surface);
+  max-width: clamp(140px, 22vw, 240px);
+  border: 1px solid transparent;
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+  background: transparent;
   color: var(--ink);
-  font-size: 12px;
   font-weight: 600;
-  box-shadow: none;
+  cursor: pointer;
 }
 .latex-toolbar .latex-switcher-btn:hover,
-.latex-toolbar .latex-switcher-btn[aria-expanded="true"] {
-  background: var(--muted);
-  border-color: var(--line-strong);
-  box-shadow: none;
-}
-.latex-toolbar .latex-switcher-label {
-  display: block;
+.latex-toolbar .latex-switcher-btn[aria-expanded="true"] { background: var(--muted); }
+.latex-switcher-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2296,20 +2252,12 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 .latex-toolbar .latex-toolbar-icon {
   width: var(--latex-control);
-  min-width: var(--latex-control);
-  height: var(--latex-control);
-  min-height: var(--latex-control);
   padding: 0;
   border: 1px solid transparent;
   background: transparent;
   color: var(--secondary);
 }
-.latex-toolbar .latex-toolbar-context > :is(.latex-sidebar-toggle, .latex-mobile-files-toggle) {
-  align-self: center;
-  width: calc(var(--latex-control) - 2px);
-  min-width: calc(var(--latex-control) - 2px);
-}
-.latex-toolbar .latex-toolbar-icon:hover {
+.latex-toolbar .latex-toolbar-icon:hover:not(:disabled) {
   background: var(--muted);
   color: var(--ink);
 }
@@ -2319,34 +2267,18 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 22%, transparent);
 }
-.latex-toolbar-rename > button { color: var(--secondary); }
-.latex-toolbar-rename > button:hover {
-  background: var(--muted);
-  color: var(--accent);
+.latex-toolbar .latex-toolbar-rename > .latex-toolbar-icon {
+  border-inline-start-color: var(--line);
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
 }
-.latex-toolbar-tools > .btn.secondary {
-  border-color: var(--line);
-  background: var(--surface);
-  color: var(--ink);
-  box-shadow: var(--shadow-xs);
-}
-.latex-toolbar-tools > .btn.secondary:hover:not(:disabled) {
-  background: var(--muted);
-  border-color: var(--line-strong);
-}
-.latex-toolbar-tools > .btn.secondary.on {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
-  color: var(--accent);
-  box-shadow: none;
-}
+.latex-toolbar .latex-toolbar-import { box-shadow: none; }
+.latex-toolbar #btn-compile { min-width: 98px; }
 .latex-toolbar .latex-account-profile {
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 12px;
   font-weight: 700;
-  line-height: 1;
 }
 .latex-toolbar .latex-account-profile:hover,
 .latex-toolbar .latex-account-profile[aria-expanded="true"] {
@@ -2359,7 +2291,10 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   outline: 1.5px solid var(--accent);
   outline-offset: -1px;
 }
-.latex-toolbar-account { position: relative; }
+.latex-toolbar-account {
+  position: relative;
+  display: flex;
+}
 .latex-toolbar .latex-mobile-files-toggle { display: none; }
 .latex-toolbar-status {
   position: absolute;
@@ -2379,38 +2314,21 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   box-shadow: var(--shadow-md);
   display: grid;
   gap: 6px;
-  width: min(340px, 100%);
+  width: 340px;
   padding: 8px;
 }
 .latex-rename-popover label { font-size: 12px; font-weight: 600; }
 .latex-rename-field { display: flex; align-items: center; gap: 4px; }
 .latex-rename-field input { flex: 1; width: 0; min-width: 0; min-height: 32px; }
 
-/* Balanced 3-zone desktop layout: Left Context | Center Import | Right Build Tools */
-@media (min-width: 1100px) {
-  .latex-toolbar {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-    align-items: center;
-    gap: 12px;
-  }
-  .latex-toolbar-context { justify-self: start; max-width: 100%; }
-  .latex-toolbar-import { justify-self: center; }
-  .latex-toolbar-tools { justify-self: end; margin-inline-start: 0; }
-}
-@media (min-width: 601px) {
-  .latex-toolbar #btn-compile { min-width: 96px; padding: 0 12px; }
-  .latex-toolbar-account { margin-inline-end: 2px; }
-}
-@media (min-width: 901px) {
-  .latex-toolbar-rename { position: relative; }
-  .latex-rename-popover { width: 340px; }
-}
 @media (max-width: 900px) {
-  .latex-toolbar { --latex-control: 32px; gap: 6px; }
   .latex-toolbar .latex-sidebar-toggle,
   .latex-toolbar .auth-header-toggle .latex-toolbar-label { display: none; }
   .latex-toolbar .latex-mobile-files-toggle { display: inline-flex; }
+  .latex-toolbar .auth-header-toggle > .btn {
+    width: var(--latex-control);
+    padding: 0;
+  }
 }
 @media (max-width: 600px) {
   .latex-studio {
@@ -2419,56 +2337,18 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
     overflow: hidden;
   }
   .latex-toolbar {
-    --latex-control: 40px;
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 6px 8px;
-    padding: 6px 8px;
+    --latex-icon-size: 12px;
+    --latex-control-padding: 6px;
+    --latex-control-font: 11px;
+    --latex-toolbar-gap: 4px;
+    padding: 3px 4px;
     box-shadow: none;
   }
-  .latex-toolbar-context {
-    grid-column: 1 / -1;
-    gap: 6px;
-    padding-block-end: 6px;
-    border-block-end: 1px solid var(--line);
-  }
-  .latex-toolbar-context .latex-breadcrumb {
-    flex: 1 1 0;
-    gap: 5px;
-    padding-inline-start: 0;
-    margin-inline-start: 0;
-  }
-  .latex-toolbar-context .latex-breadcrumb::before { display: none; }
-  .latex-toolbar-context .latex-switcher-wrap {
-    flex: 1 1 0;
-    min-width: 0;
-  }
-  .latex-toolbar .latex-switcher-btn {
-    width: 100%;
-    max-width: none;
-    height: auto;
-    justify-content: space-between;
-    padding: 6px 8px;
-    text-align: start;
-  }
-  .latex-toolbar .latex-switcher-label {
-    min-width: 0;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .latex-toolbar-tools {
-    justify-content: flex-end;
-    flex-wrap: wrap;
-    min-width: 0;
-    margin-inline-start: 0;
-  }
-  .latex-toolbar .auth-header-toggle .btn {
-    width: var(--latex-control);
-    min-width: var(--latex-control);
-    padding: 0;
-  }
-  .latex-toolbar-tools > #btn-compile { min-width: 106px; }
+  .latex-toolbar .latex-breadcrumb { gap: 3px; }
+  .latex-toolbar .latex-switcher-wrap,
   .latex-toolbar-account { position: static; }
+  .latex-rename-popover { width: min(340px, 100%); }
+  .latex-toolbar #btn-compile { min-width: 88px; }
   .latex-side,
   .latex-pane {
     border-radius: var(--r-md);
@@ -3786,26 +3666,22 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 /* ==========================================================================
    LaTeX Studio — Scoped Editor Breadcrumb, Project Switcher & Virtual Tree
    ========================================================================== */
-.latex-breadcrumb {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-.latex-breadcrumb-back { flex-shrink: 0; }
+.latex-breadcrumb,
 .latex-breadcrumb-parent {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
 }
+.latex-breadcrumb-back,
+.latex-breadcrumb-sep { flex: none; }
 .latex-breadcrumb-sep {
   color: var(--line-strong);
   font-size: 12px;
   user-select: none;
 }
 .latex-breadcrumb-folder {
-  max-width: 110px;
+  max-width: clamp(100px, 14vw, 200px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3815,35 +3691,22 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 
 .latex-switcher-wrap {
   position: relative;
-  min-width: 24px;
-}
-.latex-switcher-btn {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  max-width: min(168px, 100%);
-  height: var(--latex-control, 28px);
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background var(--t), border-color var(--t);
+  min-width: calc(2 * var(--latex-control));
+  border-radius: var(--latex-control-radius);
+  background: var(--surface-sunken);
+  box-shadow: inset 0 0 0 1px var(--line);
 }
-.latex-switcher-btn:hover { background: var(--muted); border-color: var(--line-strong); }
-.latex-switcher-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.latex-toolbar-rename {
+  display: flex;
+  flex: none;
 }
 
 .latex-switcher-menu {
   position: absolute;
   top: calc(100% + 4px);
-  left: 0;
+  inset-inline-start: 0;
   z-index: 65;
   min-width: 220px;
   max-width: 300px;
@@ -3951,16 +3814,29 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   }
 }
 
-@media (max-width: 900px) {
-  .latex-breadcrumb-parent { display: none; }
-}
 @media (max-width: 600px) {
+  .latex-breadcrumb-parent { display: none; }
   .latex-switcher-menu {
-    left: auto;
-    right: 0;
     min-width: 0;
-    width: min(260px, calc(100vw - 88px));
+    width: min(280px, 100%);
   }
+}
+@media (max-width: 420px) {
+  .latex-toolbar :is(.latex-breadcrumb-back, .latex-toolbar-import) {
+    width: var(--latex-control);
+    padding: 0;
+  }
+  .latex-toolbar :is(.latex-breadcrumb-back, .latex-toolbar-import) > .latex-toolbar-label {
+    display: none;
+  }
+}
+@media (max-width: 360px) {
+  .latex-toolbar #btn-compile {
+    width: var(--latex-control);
+    min-width: var(--latex-control);
+    padding: 0;
+  }
+  .latex-toolbar #btn-compile > .latex-toolbar-label { display: none; }
 }
 
 /* --------------------------------------------------------------------------
