@@ -23,6 +23,7 @@ pub fn Header(
     on_open_profile: Callback<()>,
 ) -> impl IntoView {
     let auth = use_auth();
+    let _ = on_open_profile;
     let theme = RwSignal::new(get_stored_theme());
 
     // Keep header icon synced when SettingsModal changes theme
@@ -74,38 +75,20 @@ pub fn Header(
                 <div class="header-actions">
                     <OfflineIndicator />
                     {move || {
-                        if app_mode.get() != AppMode::LatexStudio {
+                        if app_mode.get() != AppMode::LatexStudio || auth.user.get().is_some() {
                             return None;
                         }
-                        Some(match auth.user.get() {
-                            Some(u) => {
-                                let email = u.email.unwrap_or_else(|| "Account".to_string());
-                                let initial = email.chars().next().unwrap_or('U').to_ascii_uppercase().to_string();
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="icon-button"
-                                        title=format!("Signed in as {email}")
-                                        aria-label="Open user profile"
-                                        on:click=move |_| on_open_profile.run(())
-                                        style="font-weight: 700; font-size: 12px; color: var(--accent);"
-                                    >
-                                        {initial}
-                                    </button>
-                                }.into_any()
-                            }
-                            None => view! {
-                                <button
-                                    type="button"
-                                    class="btn quiet btn-sm"
-                                    disabled=move || is_processing.get()
-                                    on:click=move |_| on_open_auth.run(())
-                                    aria-label="Sign in to sync projects"
-                                >
-                                    <Icon kind=IconKind::LogIn size=14 />
-                                    <span class="hide-sm">"Sign in"</span>
-                                </button>
-                            }.into_any()
+                        Some(view! {
+                            <button
+                                type="button"
+                                class="btn quiet btn-sm"
+                                disabled=move || is_processing.get()
+                                on:click=move |_| on_open_auth.run(())
+                                aria-label="Sign in to sync projects"
+                            >
+                                <Icon kind=IconKind::LogIn size=14 />
+                                <span class="hide-sm">"Sign in"</span>
+                            </button>
                         })
                     }}
                     <button
