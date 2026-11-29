@@ -434,6 +434,10 @@ fn valid_context_paths(files: &[LatexContextFile]) -> bool {
     })
 }
 
+fn public_compilers_allowed() -> bool {
+    matches!(std::env::var("LATEX_ALLOW_PUBLIC_COMPILERS").as_deref(), Ok("1"))
+}
+
 pub fn compile_remote<'a>(
     tex: &'a str,
     files: &'a [LatexContextFile],
@@ -453,6 +457,14 @@ pub fn compile_remote<'a>(
                 Err(std::env::VarError::NotPresent) => None,
                 Err(_) => return failure(503, "COMPILER_CONFIGURATION", "The dedicated compiler URL is invalid.", ""),
             };
+            if dedicated.is_none() && !public_compilers_allowed() {
+                return failure(
+                    503,
+                    "PRIVATE_COMPILER_REQUIRED",
+                    "No compatible local TeX engine completed this job. Install the required engine or configure a private compiler. The project was not sent to a public compiler.",
+                    "",
+                );
+            }
             let mut previous: Option<CompileOutcome> = None;
             let mut selected = compiler;
             for &provider in provider_order(dedicated.is_some(), is_ytotech_cooling_down()) {
@@ -604,7 +616,11 @@ async fn compile_latex_uncached(tex: &str, files: &[LatexContextFile]) -> Compil
                 return compiled_without_pages(engine, "server");
             }
 
-            if has_definitive_local_syntax_error(&output) {
+            if timed_out_any && !public_compilers_allowed() {
+                return timeout_failure();
+            }
+
+            if has_definitive_local_syntax_error(&output) || !public_compilers_allowed() {
                 return CompileOutcome {
                     status_code: 422,
                     json: Some(json!({

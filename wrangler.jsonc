@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "pdf-studio",
   "main": "workers/index.mjs",
-  "compatibility_date": "2026-11-29",
+  "compatibility_date": "2025-09-01",
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

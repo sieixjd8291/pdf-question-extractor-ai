@@ -1,12 +1,34 @@
 const geminiUrl = "https://generativelanguage.googleapis.com/v1beta/models/"
-const models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+const defaultModels = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite-preview",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
+]
 const maxBodyBytes = 2 * 1024 * 1024
 
-class GeminiError extends Error {
+export class GeminiError extends Error {
   constructor(status, message) {
     super(message)
     this.status = status
   }
+}
+
+export function resolveGeminiKey(request, env) {
+  const fromHeader = request.headers.get("x-gemini-api-key")?.trim()
+  if (fromHeader) return fromHeader
+  const fromEnv = (env?.GEMINI_API_KEY || env?.GOOGLE_GENERATIVE_AI_API_KEY)?.trim()
+  return fromEnv || ""
+}
+
+export function geminiModelChain(env) {
+  const primary = env?.GEMINI_PRIMARY_MODEL?.trim()
+  const chain = []
+  if (primary) chain.push(primary)
+  for (const model of defaultModels) {
+    if (!chain.includes(model)) chain.push(model)
+  }
+  return chain
 }
 
 const string = { type: "STRING" }
@@ -126,11 +148,11 @@ export function hasGeminiRoute(path) {
   return routes.has(path)
 }
 
-async function readBody(request) {
+export async function readJsonBody(request, limitBytes = maxBodyBytes, limitLabel = "2 MiB") {
   const contentType = request.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase()
   if (contentType !== "application/json") throw new GeminiError(415, "Expected an application/json request body.")
-  const tooLarge = () => new GeminiError(413, "Request exceeds 2 MiB. Reduce the image size and try again.")
-  if (Number(request.headers.get("Content-Length")) > maxBodyBytes) throw tooLarge()
+  const tooLarge = () => new GeminiError(413, `Request exceeds ${limitLabel}. Reduce the payload size and try again.`)
+  if (Number(request.headers.get("Content-Length")) > limitBytes) throw tooLarge()
   if (!request.body) throw new GeminiError(400, "Missing JSON request body.")
 
   const reader = request.body.getReader()
@@ -142,7 +164,7 @@ async function readBody(request) {
       const { value, done } = await reader.read()
       if (done) break
       length += value.byteLength
-      if (length > maxBodyBytes) {
+      if (length > limitBytes) {
         void reader.cancel().catch(() => {})
         throw tooLarge()
       }
@@ -159,25 +181,35 @@ async function readBody(request) {
   }
 }
 
-async function generate(apiKey, { parts, schema, config, timeoutMs = 20_000, normalize }) {
-  const body = JSON.stringify({
-    contents: [{ role: "user", parts }],
-    generationConfig: {
+export async function generateGeminiJson(apiKey, env, { parts, schema, config, systemInstruction, timeoutMs = 20_000, normalize, modelOffset = 0 }) {
+  const models = geminiModelChain(env)
+  const startIndex = Math.min(Math.max(0, modelOffset), Math.max(0, models.length - 1))
+  const candidates = models.slice(startIndex)
+  const signal = AbortSignal.timeout(timeoutMs)
+
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i]
+    const generationConfig = {
       responseMimeType: "application/json",
       responseSchema: schema,
-      thinkingConfig: { thinkingLevel: "MINIMAL" },
       maxOutputTokens: 8192,
+      ...(model.startsWith("gemini-3") ? { thinkingConfig: { thinkingLevel: "MINIMAL" } } : {}),
       ...config,
-    },
-  })
-  const signal = AbortSignal.timeout(timeoutMs)
-  for (const model of models) {
+    }
+    const payload = {
+      contents: [{ role: "user", parts }],
+      generationConfig,
+    }
+    if (systemInstruction) {
+      payload.systemInstruction = { parts: [{ text: systemInstruction }] }
+    }
+
     let upstream
     try {
-      upstream = await fetch(`${geminiUrl}${model}:generateContent`, {
+      upstream = await fetch(`${geminiUrl}${encodeURIComponent(model)}:generateContent`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-        body,
+        body: JSON.stringify(payload),
         redirect: "error",
         signal,
       })
@@ -187,8 +219,14 @@ async function generate(apiKey, { parts, schema, config, timeoutMs = 20_000, nor
     }
     if (!upstream.ok) {
       void upstream.body?.cancel().catch(() => {})
-      if (upstream.status === 429) throw new GeminiError(429, "Gemini quota reached. Check the project quota in Google AI Studio or try again later.")
+      if (upstream.status === 429) {
+        if (i + 1 < candidates.length) continue
+        throw new GeminiError(429, "Gemini quota reached. Check the project quota in Google AI Studio or try again later.")
+      }
       if (upstream.status === 404 || upstream.status >= 500) continue
+      if (upstream.status === 401 || upstream.status === 403) {
+        throw new GeminiError(401, "Gemini rejected the API key. Check your key in Settings or Cloudflare Secrets.")
+      }
       throw new GeminiError(502, "Gemini rejected the request. Check the API key and request in Settings.")
     }
     try {
@@ -196,22 +234,35 @@ async function generate(apiKey, { parts, schema, config, timeoutMs = 20_000, nor
       const answer = data?.candidates?.[0]?.content?.parts
         ?.filter((part) => !part.thought && typeof part.text === "string")
         .map((part) => part.text).join("").trim()
-      const parsed = JSON.parse(answer?.replace(/^```(?:json)?\s*|\s*```$/gi, "") ?? "")
+      const cleaned = answer?.replace(/^```(?:json)?\s*|\s*```$/gi, "") ?? ""
+      let parsed = null
+      try {
+        parsed = JSON.parse(cleaned)
+      } catch {
+        const start = cleaned.indexOf("{")
+        const end = cleaned.lastIndexOf("}")
+        if (start >= 0 && end > start) parsed = JSON.parse(cleaned.slice(start, end + 1))
+      }
       const result = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? normalize(parsed) : null
-      if (result) return { body: result, model }
+      if (result) return { body: result, model, modelOffset: startIndex + i }
     } catch {
       if (signal.aborted) throw new GeminiError(504, "Gemini timed out. Try again.")
     }
+    if (i + 1 < candidates.length) continue
     throw new GeminiError(502, "Gemini did not return the expected JSON response.")
   }
   throw new GeminiError(502, "Gemini is unavailable. Try again later.")
 }
 
-export async function handleGemini(request, path) {
+export async function handleGemini(request, path, env) {
   try {
-    const key = request.headers.get("x-gemini-api-key")?.trim()
-    if (!key) throw new GeminiError(401, "Add your Gemini API key in Settings to use this feature.")
-    return await generate(key, routes.get(path)(await readBody(request)))
+    const key = resolveGeminiKey(request, env)
+    if (!key) {
+      throw new GeminiError(401, "Add your Gemini API key in Settings (or set GEMINI_API_KEY in Cloudflare Worker Secrets) to use this feature.")
+    }
+    const spec = routes.get(path)(await readJsonBody(request, maxBodyBytes, "2 MiB"))
+    const { body, model } = await generateGeminiJson(key, env, spec)
+    return { body, status: 200, model }
   } catch (error) {
     if (error instanceof GeminiError) return { body: { error: error.message }, status: error.status }
     throw error
