@@ -17,7 +17,13 @@ if command -v rustup >/dev/null 2>&1; then
   rustup target add wasm32-unknown-unknown
 fi
 
-cargo run -p pdf-studio-xtask -- build-web
+cargo run --locked -p pdf-studio-xtask -- build-web
+
+asset_count=$(find dist -type f ! -path 'dist/_headers' -exec printf '.%.0s' {} + | wc -c)
+if (( asset_count > 20000 )); then
+  printf 'Workers Free permits at most 20,000 static assets; found %s.\n' "$asset_count" >&2
+  exit 1
+fi
 
 oversized_asset=$(find dist -type f -size +26214400c -print -quit)
 if [[ -n "$oversized_asset" ]]; then

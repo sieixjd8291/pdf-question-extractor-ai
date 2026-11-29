@@ -3,7 +3,7 @@ name = "pdf-studio-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust Axum backend API router & handlers for PDF Studio (Vercel Serverless + Standalone HTTP)"
+description = "Pure-Rust Axum backend API router and handlers for the standalone PDF Studio server"
 
 [dependencies]
 pdf-studio-core = { path = "../pdf-studio-core" }

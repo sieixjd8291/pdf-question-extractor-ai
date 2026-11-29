@@ -1,20 +1,3 @@
-[package]
-name = "pdf-studio"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "PDF Studio — 100% Pure-Rust WebApp (Vercel Rust Serverless Function + Leptos WASM)"
-default-run = "rs_router"
-
-[[bin]]
-name = "rs_router"
-path = "api/rs_router.rs"
-
-[dependencies]
-pdf-studio-vercel = { path = "crates/pdf-studio-vercel" }
-tokio.workspace = true
-vercel_runtime = { version = "2", features = ["axum"] }
-
 [workspace]
 resolver = "2"
 members = [
@@ -25,7 +8,6 @@ members = [
   "crates/pdf-studio-export",
   "crates/pdf-studio-api",
   "crates/pdf-studio-server",
-  "crates/pdf-studio-vercel",
   "crates/pdf-studio-web",
   "crates/pdf-studio-xtask",
 ]

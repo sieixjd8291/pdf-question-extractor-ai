@@ -1,5 +1,5 @@
 ## Goal & Requirements
-Prepare a separate, deliberately incomplete Cloudflare Workers Free migration PR for PDF Studio without changing the Vercel deployment. Keep free hosting mandatory; never route private PDFs through a public compiler.
+Complete the Cloudflare Workers Free migration of PDF Studio on a working branch. Remove Vercel-only deployment adapters and dependencies, preserve the native Rust server for local/private use, and leave the existing deployment untouched until verification. Never route private documents through a public compiler.
 
 ## Task Checklist
 - [x] Task 1: Create Cloudflare Workers static-assets config, Rust/WASM build entry point, health endpoint, and explicit not-yet-migrated API responses.
@@ -9,7 +9,9 @@ Prepare a separate, deliberately incomplete Cloudflare Workers Free migration PR
   - [ ] Verify Gemini response contracts and payload size on deployed Workers Free with non-sensitive fixtures. Check the actual project quota in Google AI Studio; do not enable billing for a free-only deployment.
   - [ ] Prototype a self-contained, browser-local TeX engine with locally served format files/packages, then port repair with real compile verification. Review package support, isolation, and asset sizes before enabling either LaTeX route. Do not use a public compiler.
   - [ ] Validate the WASM artifact and Workers Free limits, then allowlist the Cloudflare origin and smoke-test Supabase auth and API behavior before any cutover.
-- [x] Task 3: Push this independent branch and open a draft PR against `rust-branch`.
+- [x] Task 3: Remove Vercel-only entry points, config, adapter, root package, and obsolete lockfile entries; keep standalone Axum and the native compiler.
+- [x] Task 4: Document staging setup and gate production on verification. Enforce Workers Free per-file and asset-count limits in the build script, and disable native public compiler fallback unless explicitly opted in.
+- [ ] Task 5: Open a draft PR from `v0/cloudflare-free-cutover-prep` into `v0/cloudflare-free`; leave existing deployments unchanged.
 
 ## Changes & Verification
 - Added `wrangler.jsonc`, `workers/index.mjs`, and `scripts/build-cloudflare.sh` on branch `v0/cloudflare-free`.
@@ -19,4 +21,5 @@ Prepare a separate, deliberately incomplete Cloudflare Workers Free migration PR
 - `workers/_headers` and `scripts/build-cloudflare.sh` preserve baseline static headers and service-worker revalidation and reject individual assets over 25 MiB. Workers Free also limits each version to 20,000 assets, and each invocation to 10 ms CPU; Cloudflare Containers require Workers Paid.
 - The existing WASM auth client derives redirects from the current browser origin. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in Cloudflare's build environment and allowlist the exact Cloudflare frontend URL in Supabase before auth verification. Do not add production credentials to source or change the existing Vercel redirect setup.
 - `workers/gemini.mjs` implements the three document AI POST routes with per-request Gemini keys from Settings, a 2 MiB JSON limit, fixed Google endpoints, bounded retries, and no key logging or server-key fallback. `workers/index.mjs` preserves the response model header. The two Flash-Lite models support the Gemini Free tier, but quota is per Google project. Google may use Free-tier inputs to improve its products; verify only with non-sensitive content.
-- Verification: the Node module-load syntax check passed for `workers/index.mjs` and its Gemini import. No builds, browser checks, or deployment this turn. Next: verify the three response contracts and 2 MiB limit in a Workers Free staging environment, then prototype a private browser-local TeX engine.
+- Prior verification: the Node module-load syntax check passed for `workers/index.mjs` and its Gemini import. This turn: removed Vercel-only deploy files from the migration branch and disabled the native server’s implicit public compiler fallback. `git diff --check` passed. Cargo and Wrangler are not installed in this workspace; no Rust check, WASM build, or deployment was run.
+- WasmTeX 0.1.1’s upstream manifest lists `busytex.wasm` (27,501,925 bytes), `core.data` (53,619,216 bytes), and `academic.data` (496,587,321 bytes), each above Cloudflare’s 25 MiB per-asset limit. Do not ship that layout directly. Next: verify a same-origin, size-compatible private TeX asset layout and real compile-verified repair; then run staging smoke tests with non-sensitive files.

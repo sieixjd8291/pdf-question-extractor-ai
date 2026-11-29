@@ -1,12 +1,12 @@
-# PDF Studio (100% Pure Rust Web Application)
+# PDF Studio
 
-PDF Studio is a 100% pure-Rust web application combining a **Leptos 0.7 Client-Side Rendered WebAssembly (`wasm32-unknown-unknown`) frontend** (`crates/pdf-studio-web`) with an **Axum backend** (`crates/pdf-studio-api`, `crates/pdf-studio-server`, and Vercel's Official Rust Runtime `api/rs_router.rs` + `crates/pdf-studio-vercel`).
+PDF Studio uses a Leptos WebAssembly frontend, a Cloudflare Worker for the hosted document AI endpoints, and a standalone Axum server for local development and native LaTeX.
 
-Five integrated browser workflows are included:
+Six integrated browser workflows are included:
 1. **Dashboard & Cloud Workspace** — Overleaf/Prism-style folders & projects browser with Supabase GoTrue Auth, PostgREST manifests, gzipped object storage sync, and offline local persistence.
 2. **Book Chapter Mapper** — TOC, PDF bookmark, and AI-assisted chapter range discovery with PDF-1.4 chapter splitting and batch PKZIP export (`pdf-studio-core::book_pagination` + `pdf-studio-export`).
 3. **Question Extractor** — Hybrid AI + deterministic layout question boundary detection, 4-angle orientation auto-correction (`pdf-studio-orient`), interactive crop & magnifier editor, and PNG / JPG / PDF / PKZIP export.
-4. **LaTeX Studio** — Split-pane `.tex` editor, server/fallback PDF compilation (`/api/latex-compile`), offline rule-based quick-fix (`pdf-studio-core::latex_rule_repair`), and SSE multi-provider AI repair assistant (`/api/latex-repair`).
+4. **LaTeX Studio** — Split-pane `.tex` editor and offline rule-based quick fixes. PDF compilation and compile-verified AI repair require the standalone server until the Cloudflare equivalents are verified.
 5. **Cam Scanner** — Live WebRTC camera capture + image/PDF import, automatic document quad detection, perspective & curved-book-spread warp, flat-field scan filters, chamfer paper-stain eraser (`pdf-studio-cv`), binary-search size compressor, and PDF / JPG / PNG / PKZIP export.
 6. **Assignment Maker** — Realistic multi-page handwriting engine (`rust/handwriting-engine`) with 68+ handwriting fonts, custom `.ttf`/`.otf` font upload, 4 pen physics profiles, procedural & photo paper templates, auto-mistakes, freeform block arrange mode, and PDF / DOCX / JPG / PNG / PKZIP export.
 
@@ -15,9 +15,9 @@ Five integrated browser workflows are included:
 ## Pure-Rust Workspace Structure
 
 ```text
-Cargo.toml                       # Root workspace + Vercel Rust Serverless bin (`rs_router`)
+Cargo.toml                       # Rust workspace manifest
 .cargo/config.toml               # Cargo aliases (`cargo dev`, `cargo build-web`, `cargo check-all`, `cargo xtask`)
-api/rs_router.rs                 # Vercel Official Rust Serverless Function (`vercel_runtime` v2 + Axum)
+workers/                         # Cloudflare API routes and static response headers
 crates/
   pdf-studio-core/               # Shared types, workspace tree, archive importer (ZIP/TAR.GZ), pagination, LaTeX rules, question detector
   pdf-studio-orient/             # Pure-Rust 0°/90°/180°/270° EXIF + projection + Sobel orientation engine
@@ -25,13 +25,14 @@ crates/
   pdf-studio-export/             # Pure-Rust PDF-1.4, ECMA-376 DOCX, and PKZIP writers
   pdf-studio-api/                # Pure-Rust Axum router (`/api/health`, Gemini AI routes, LaTeX compile & SSE repair)
   pdf-studio-server/             # Standalone Axum server binary serving `/api/*` + SPA `dist/`
-  pdf-studio-vercel/             # Vercel Serverless adapter crate with baseline security headers
   pdf-studio-web/                # Leptos 0.7 CSR WASM frontend and Trunk config
   pdf-studio-xtask/              # Rust build, generated browser assets, and Supabase provisioning resources
 rust/
   handwriting-engine/            # Pure-Rust procedural paper, glyph layout, RNG, ink texture & photo realism engine
 public/                          # Static fonts (`/fonts/handwriting/*`), paper textures (`/papers/*`), and `/favicon.svg`
-vercel.json                      # Zero-npm Vercel deployment configuration
+workers/_headers                 # Headers copied into the static build
+wrangler.jsonc                   # Cloudflare Worker and static asset configuration
+scripts/build-cloudflare.sh      # WASM build and Workers Free asset checks
 ```
 
 ---
@@ -80,11 +81,11 @@ cargo xtask build
 
 ---
 
-## Deploy to Vercel
+## Cloudflare Workers Free staging
 
-`vercel.json` deploys the repository directly with zero Node/npm dependencies:
-1. **Static WASM Frontend (`dist/`)**: Built via `cargo run -p pdf-studio-xtask -- build-web`. The build generates release WASM without compiling the build helper in release mode.
-2. **Serverless Rust API (`/api/*`)**: Routed to `api/rs_router.rs` compiled by Vercel's Official Rust Runtime (`vercel_runtime` v2 + Axum).
-3. **Optional Environment Variables**:
-   - `GEMINI_API_KEY`, `GEMINI_PRIMARY_MODEL`, `GEMINI_FALLBACK_MODEL` (optional server-side fallback; users can also configure their personal key in **Settings → Gemini AI**, sent per-request via `X-Gemini-API-Key`).
-   - `SUPABASE_URL` / `VITE_SUPABASE_URL` and `SUPABASE_ANON_KEY` / `VITE_SUPABASE_ANON_KEY` for cloud workspace sync.
+1. Connect the migration branch to a separate Workers Free project named `pdf-studio-staging`. In Workers Builds, use `bash scripts/build-cloudflare.sh` as the build command and `npx --yes wrangler@4 deploy --name pdf-studio-staging` as the deploy command. `wrangler.jsonc` serves `dist/` and routes `/api/*` to the Worker.
+2. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` as **build variables**, not Worker secrets. Use only the public anon key, never the service-role key. Add the exact staging callback URL to the existing Supabase redirect allowlist and preserve existing redirect URLs.
+3. Set a personal Gemini key in **Settings → Gemini AI**. The Worker does not use a shared key or Vercel credentials. Confirm the project is on Gemini Free and check its quotas in Google AI Studio. Google may use Free-tier inputs to improve its products; use non-sensitive files for verification.
+4. Before cutover, verify SPA deep links, Supabase login and file sync, the three Gemini endpoints, and Workers Free usage with representative files. `/api/health` confirms the Worker is running, not that every feature has migrated.
+
+Cloudflare LaTeX compilation and AI repair still return HTTP 501. Keep this as a staging migration until a compatible private compiler is verified. The standalone Axum server can compile with installed TeX engines or a trusted `LATEX_COMPILER_URL`; public compiler fallbacks are disabled by default. Do not set `LATEX_ALLOW_PUBLIC_COMPILERS=1` on installations handling private documents.
