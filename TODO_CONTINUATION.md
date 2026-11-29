@@ -11,7 +11,7 @@ Complete the Cloudflare Workers Free migration of PDF Studio on a working branch
   - [ ] Validate the WASM artifact and Workers Free limits, then allowlist the Cloudflare origin and smoke-test Supabase auth and API behavior before any cutover.
 - [x] Task 3: Remove Vercel-only entry points, config, adapter, root package, and obsolete lockfile entries; keep standalone Axum and the native compiler.
 - [x] Task 4: Document staging setup and gate production on verification. Enforce Workers Free per-file and asset-count limits in the build script, and disable native public compiler fallback unless explicitly opted in.
-- [ ] Task 5: Open a draft PR from `v0/cloudflare-free-cutover-prep` into `v0/cloudflare-free`; leave existing deployments unchanged.
+- [x] Task 5: Opened draft PR #159 from `v0/cloudflare-free-cutover-prep` into `v0/cloudflare-free`; existing deployments were not changed.
 
 ## Changes & Verification
 - Added `wrangler.jsonc`, `workers/index.mjs`, and `scripts/build-cloudflare.sh` on branch `v0/cloudflare-free`.
