@@ -28,6 +28,7 @@ pub(crate) const INDEX: &str = r##"<!doctype html>
     <link data-trunk rel="css" href="styles/ui.css" />
     <link data-trunk rel="css" href="styles/latex-repair-assistant.css" />
     <link data-trunk rel="css" href="styles/assignment.css" />
+    <script src="/api/env.js"></script>
     <link data-trunk rel="rust" data-bin="pdf-studio-web" data-wasm-opt="z" />
   </head>
   <body>

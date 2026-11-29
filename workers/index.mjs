@@ -18,7 +18,36 @@ function apiJson(request, body, status = 200, allow, model) {
   return new Response(request.method === "HEAD" ? null : JSON.stringify(body), { status, headers })
 }
 
+function resolvePublicSupabaseEnv(env) {
+  const url = String(
+    env?.VITE_SUPABASE_URL || env?.NEXT_PUBLIC_SUPABASE_URL || env?.SUPABASE_URL || "",
+  ).trim()
+  const anonKey = String(
+    env?.VITE_SUPABASE_ANON_KEY || env?.NEXT_PUBLIC_SUPABASE_ANON_KEY || env?.SUPABASE_ANON_KEY || "",
+  ).trim()
+  return { url, anonKey }
+}
+
+function handleEnvScript(request, env) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return apiJson(request, { error: "Method not allowed." }, 405, "GET, HEAD")
+  }
+  const { url, anonKey } = resolvePublicSupabaseEnv(env)
+  const payload = {}
+  if (url) payload.VITE_SUPABASE_URL = url
+  if (anonKey) payload.VITE_SUPABASE_ANON_KEY = anonKey
+  const serialized = JSON.stringify(payload).replace(/</g, "\\u003c")
+  const body = `window.__PDF_STUDIO_ENV__=Object.assign({},window.__PDF_STUDIO_ENV__,${serialized});\n`
+  const headers = securityHeaders({
+    "Content-Type": "application/javascript; charset=utf-8",
+  })
+  return new Response(request.method === "HEAD" ? null : body, { status: 200, headers })
+}
+
 async function handleApi(request, path, env) {
+  if (path === "/api/env.js") {
+    return handleEnvScript(request, env)
+  }
   if (path === "/api/health") {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return apiJson(request, { error: "Method not allowed." }, 405, "GET, HEAD")
