@@ -10,6 +10,7 @@ import {
   Eraser,
   FileCode2,
   AlertCircle,
+  ArrowLeft,
   ChevronRight,
   ChevronDown,
   Folder,
@@ -241,7 +242,12 @@ function useMediaQuery(query: string): boolean {
   return matches;
 }
 
-export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialProjectId?: string | null; autoRepair?: boolean }) {
+export function LaTeXStudio({ initialProjectId, autoRepair = true, onBackToProjects, onOpenProject }: {
+  initialProjectId?: string | null;
+  autoRepair?: boolean;
+  onBackToProjects: () => void;
+  onOpenProject: (projectId: string) => void;
+}) {
   const autoRepairRef = useRef(autoRepair);
   autoRepairRef.current = autoRepair;
   const toast = useToast();
@@ -1594,7 +1600,7 @@ export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialPr
     <div className="latex-studio animate-fadeIn">
       {/* Toolbar */}
       <div className="latex-toolbar">
-        <div className="field-group latex-toolbar-files">
+        <nav className="field-group latex-toolbar-navigation" aria-label="Project navigation">
           <button
             className={'icon-button latex-tool-icon' + (sideOpen ? ' on' : '')}
             aria-pressed={sideOpen}
@@ -1603,23 +1609,33 @@ export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialPr
             aria-label="Toggle project sidebar"
           >
             <PanelLeft size={16} />
-            <span className="latex-file-caption">Sidebar</span>
           </button>
+          <button type="button" className="btn secondary btn-sm" onClick={onBackToProjects}>
+            <ArrowLeft size={14} aria-hidden="true" />Projects
+          </button>
+          <select
+            className="latex-project-select"
+            aria-label="Open a project"
+            title={scopedProject?.name}
+            value={scopedProject?.id ?? ''}
+            onChange={(event) => {
+              saveWorkspace(wsRef.current);
+              onOpenProject(event.currentTarget.value);
+            }}
+          >
+            <option value="" disabled>Workspace</option>
+            {tree.map((node) => node.kind === 'project' ? (
+              <option key={node.id} value={node.id}>{node.name}</option>
+            ) : node.projects.length > 0 && (
+              <optgroup key={node.id} label={node.name}>
+                {node.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+              </optgroup>
+            ))}
+          </select>
           <button
             type="button"
-            className="latex-doc"
-            style={{
-              background: 'transparent',
-              border: 'none',
-              padding: '2px 6px',
-              borderRadius: 'var(--r-sm)',
-              cursor: activeFile ? 'pointer' : 'default',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              color: 'inherit',
-              font: 'inherit',
-            }}
+            className="btn quiet btn-sm latex-doc"
+            aria-label={activeFile ? `Rename ${activeFile.name}` : 'Rename source file'}
             disabled={!activeFile}
             onClick={() => {
               if (activeFile) {
@@ -1628,9 +1644,11 @@ export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialPr
             }}
             title={activeFile ? `Click to rename ${activeFile.name}` : 'No file open'}
           >
-            <Pencil size={15} />
-            <span title={docName}><span className="latex-filename-caption">{docName}</span></span>
+            <Pencil size={15} aria-hidden="true" />
+            <span>{docName}</span>
           </button>
+        </nav>
+        <div className="field-group latex-toolbar-primary">
           <button
             id="btn-import-workspace"
             className="btn secondary btn-sm"
@@ -1639,12 +1657,6 @@ export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialPr
           >
             <FolderArchive size={14} />
             <span>Import</span>
-          </button>
-          <button className="btn quiet btn-sm" onClick={handleDownloadTex} disabled={!activeFile} title="Download the open source file">
-            <Download size={14} /><span><span className="latex-desktop-caption">.tex</span><span className="latex-mobile-caption">Download</span></span>
-          </button>
-          <button className="btn quiet btn-sm" onClick={() => setConfirmClear(true)} disabled={!activeFile || !activeContent} title="Clear the open file">
-            <Eraser size={14} /><span>Clear</span>
           </button>
 
           {/* Account & Cloud Sync Controls */}
@@ -1788,17 +1800,6 @@ export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialPr
               </button>
             </div>
           )}
-        </div>
-
-        <div className="field-group latex-toolbar-actions">
-          <button
-            className={'chip chip-btn ' + (autoCompile ? 'on' : '')}
-            aria-pressed={autoCompile}
-            onClick={() => setAutoCompile(!autoCompile)}
-            title="Automatically recompile after you stop typing"
-          >
-            <Zap size={13} /><span>Auto</span>
-          </button>
           <button
             id="btn-compile"
             className="btn primary btn-sm"
@@ -1808,6 +1809,23 @@ export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialPr
           >
             {compiling ? <RefreshCw size={15} className="spinner" /> : <Play size={15} />}
             <span>{compiling ? 'Compiling…' : 'Compile'}</span>
+          </button>
+        </div>
+
+        <div className="field-group latex-toolbar-actions">
+          <button className="btn quiet btn-sm" onClick={handleDownloadTex} disabled={!activeFile} title="Download the open source file" aria-label="Download the open source file (.tex)">
+            <Download size={14} /><span>.tex</span>
+          </button>
+          <button className="btn quiet btn-sm" onClick={() => setConfirmClear(true)} disabled={!activeFile || !activeContent} title="Clear the open file">
+            <Eraser size={14} /><span>Clear</span>
+          </button>
+          <button
+            className={'chip chip-btn ' + (autoCompile ? 'on' : '')}
+            aria-pressed={autoCompile}
+            onClick={() => setAutoCompile(!autoCompile)}
+            title="Automatically recompile after you stop typing"
+          >
+            <Zap size={13} /><span>Auto</span>
           </button>
           <button className={'btn secondary btn-sm' + (assistantOpen ? ' on' : '')} aria-pressed={assistantOpen} onClick={() => { setAssistantOpen(!assistantOpen); if (!assistantOpen) setMobilePane('editor'); }} disabled={!activeFile} title="Fix LaTeX compilation errors only">
             <Sparkles size={14} /><span>Assistant</span>
@@ -1880,9 +1898,9 @@ export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialPr
         } as React.CSSProperties}
       >
         {(sideOpen || (isNarrow && mobilePane === 'files')) && (
-          <aside className="latex-side" aria-label="Projects and files">
-            <div className="latex-side-head">
-              <span className="latex-side-title">{scopedProject ? scopedProject.name : 'Workspace'}</span>
+          <aside className="latex-side" aria-labelledby="latex-files-heading">
+            <header className="latex-side-head">
+              <h2 id="latex-files-heading" className="latex-pane-title"><FolderOpen size={14} aria-hidden="true" />Files</h2>
               <button className="latex-tree-action" title="Import archive (.zip / .tar) or folder" aria-label="Import archive or folder"
                 onClick={() => { setDragImportFiles(null); setImportModalOpen(true); }}>
                 <FolderArchive size={14} />
@@ -1917,7 +1935,7 @@ export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialPr
                 )}
               </div>
               )}
-            </div>
+            </header>
 
             <div className="latex-side-tools" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span className="latex-file-count">
@@ -2022,18 +2040,18 @@ export function LaTeXStudio({ initialProjectId, autoRepair = true }: { initialPr
 
         <section
           className="latex-pane latex-editor-pane"
-          aria-label="LaTeX source editor"
+          aria-labelledby="latex-source-heading"
           onDragOver={(e) => e.preventDefault()}
           onDrop={handleDrop}
         >
-          <div className="latex-pane-head">
-            <span>Source</span>
+          <header className="latex-pane-head">
+            <h2 id="latex-source-heading" className="latex-pane-title"><FileCode2 size={14} aria-hidden="true" />Source</h2>
             <span className="latex-pane-meta">
               {activeFile
                 ? `${lineCount} lines · ${user ? (cloudSyncStatus === 'synced' ? 'synced with cloud' : cloudSyncStatus === 'syncing' ? 'syncing…' : 'saved locally') : 'saved locally'}`
                 : 'no file open'}
             </span>
-          </div>
+          </header>
           <div className="latex-editor-wrap">
             <div className="latex-gutter" ref={gutterRef} aria-hidden="true">
               {Array.from({ length: lineCount }, (_, i) => <span key={i}>{i + 1}</span>)}
@@ -2079,9 +2097,9 @@ onComplete={completeAssistantRepair}
 
         {renderDivider('main')}
 
-        <section className="latex-pane latex-preview-pane" aria-label="Compiled PDF preview">
-          <div className="latex-pane-head">
-            <span>Preview</span>
+        <section className="latex-pane latex-preview-pane" aria-labelledby="latex-preview-heading">
+          <header className="latex-pane-head">
+            <h2 id="latex-preview-heading" className="latex-pane-title"><Eye size={14} aria-hidden="true" />Preview</h2>
             <div className="field-group">
               {engine && !compileError && (
                 <span className="latex-pane-meta" title={`Compiled with ${engine} via the ${via === 'server' ? 'app server' : 'online fallback'}`}>
@@ -2101,7 +2119,7 @@ onComplete={completeAssistantRepair}
                 <Download size={14} /><span>PDF</span>
               </button>
             </div>
-          </div>
+          </header>
           <div className="latex-preview-body">
             {!activeFile ? (
               <div className="latex-preview-empty"><FileCode2 size={30} /><p>No files are selected.</p><small>Select a .tex file in the sidebar to see its preview.</small></div>

@@ -765,7 +765,13 @@ export default function App() {
         {appMode === 'dashboard' ? (
           <Dashboard onOpenProject={handleOpenProject} onChangeAppMode={handleModeChangeRequest} />
         ) : appMode === 'latex-studio' ? (
-          <LaTeXStudio initialProjectId={openedProjectId} autoRepair={settings.latexAutoRepair !== false} />
+          <LaTeXStudio
+            key={openedProjectId ?? 'workspace'}
+            initialProjectId={openedProjectId}
+            autoRepair={settings.latexAutoRepair !== false}
+            onBackToProjects={() => handleModeChangeRequest('dashboard')}
+            onOpenProject={handleOpenProject}
+          />
         ) : appMode === 'assignment-maker' ? (
           <AssignmentMaker />
         ) : appMode === 'cam-scanner' ? (

@@ -63,7 +63,7 @@ export function Header(p: HeaderProps) {
             aria-current={p.appMode === 'dashboard' ? 'page' : undefined}
             onClick={() => p.onChangeAppMode('dashboard')}
           >
-            <LayoutDashboard size={15} /><span className="hide-sm">Dashboard</span><span className="show-sm">Home</span>
+            <LayoutDashboard size={15} aria-hidden="true" /><span>Dashboard</span>
           </button>
         </nav>
         <div className="header-actions">

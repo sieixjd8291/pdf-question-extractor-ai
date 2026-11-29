@@ -1420,21 +1420,20 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 }
 
 @media (max-width: 720px) {
-  .header-inner { padding: 8px 12px; flex-wrap: nowrap; gap: 8px; }
-  .brand { min-width: 0; }
-  .brand > div { font-size: 14.5px; white-space: nowrap; }
-  .brand small { display: none; }
-  .brand-icon { width: 28px; height: 28px; }
-  .header-actions { flex: initial; }
-  .mode-nav { width: auto; max-width: none; min-width: 0; margin-left: auto; }
-  .mode-nav button { min-width: 0; min-height: 32px; gap: 5px; padding: 0 10px; font-size: 12.5px; }
-  .header-actions .icon-button { min-width: 34px; min-height: 34px; width: 34px; height: 34px; }
-  .latex-toolbar { row-gap: 8px; }
-  /* Each toolbar group gets its own full-width row and wraps internally
-     instead of squeezing sideways past the screen edge */
-  .latex-toolbar .field-group { flex: 1 1 100%; min-width: 0; row-gap: 6px; }
-  .latex-doc { padding: 0 2px; }
-  .latex-doc > span:last-child { max-width: 96px; }
+  .header-inner {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    padding: 6px 10px;
+    gap: 6px;
+  }
+  .brand { gap: 6px; }
+  .brand > div { font-size: 14px; white-space: nowrap; }
+  .brand-icon { width: 26px; height: 26px; }
+  .header-actions { justify-self: end; gap: 4px; }
+  .mode-nav button { min-height: 36px; gap: 5px; padding: 0 8px; font-size: 12.5px; }
+  .header-actions .icon-button { min-width: 34px; min-height: 36px; width: 34px; height: 36px; }
+  .header-actions .offline-pill { gap: 0; padding-inline: 4px; }
+  .header-actions .offline-pill > span { font-size: 0; }
   /* Non-essential chrome on phones: pane meta lines and the account name
      (the avatar chip itself stays — this keeps the compile row inside the
      screen so the account button can't be pushed off-edge) */
@@ -1476,6 +1475,13 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
      placement needed here. */
 }
 
+@media (max-width: 360px) {
+  .mode-nav button svg { display: none; }
+  .brand > div { font-size: 13px; }
+  .brand-icon { width: 24px; height: 24px; }
+  .header-actions { gap: 2px; }
+}
+
 /* Touch keyboards: iOS Safari zooms the page when a focused control's font
    is under 16px. Bump form controls on touch devices (the code editor is
    excluded — its metrics must stay in sync with the line-number gutter). */
@@ -1510,17 +1516,18 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   flex-wrap: wrap;
   gap: 10px;
 }
-.latex-doc {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink);
-  padding: 0 6px;
+.latex-toolbar > .field-group { min-width: 0; }
+.latex-toolbar .latex-toolbar-navigation { flex-wrap: nowrap; }
+.latex-toolbar .latex-project-select {
+  width: clamp(110px, 15vw, 210px);
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 8px;
+  text-overflow: ellipsis;
 }
-.latex-doc svg { color: var(--accent); }
-.latex-doc > span:last-child { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.latex-doc { min-width: 0; }
+.latex-doc svg { flex-shrink: 0; color: var(--accent); }
+.latex-doc > span { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .latex-split {
   flex: 1;
@@ -1600,15 +1607,8 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   overflow: hidden;
 }
 .latex-tool-icon.on { background: var(--accent-soft); color: var(--accent); }
-.latex-side-head {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 8px;
-  border-bottom: 1px solid var(--line);
-  background: var(--muted);
-}
-.latex-side-title { flex: 1; font-size: 12.5px; font-weight: 600; letter-spacing: 0.01em; color: var(--secondary); padding-left: 4px; }
+.latex-side-head .latex-pane-title { margin-inline-end: auto; }
+.latex-side-head .latex-tree-action { flex-shrink: 0; }
 .latex-side-head select {
   flex: 1;
   min-width: 0;
@@ -1792,33 +1792,50 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   box-shadow: var(--shadow-xs);
   overflow: hidden;
 }
+.latex-side-head,
 .latex-pane-head {
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   min-height: 50px;
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--line);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-strong);
   background: var(--muted);
-  font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
   color: var(--secondary);
 }
+.latex-side-head { gap: 4px; }
+.latex-pane-head { flex-wrap: wrap; row-gap: 4px; }
+.latex-pane-title {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+.latex-pane-title svg { color: var(--accent); }
 .latex-toolbar .field-group,
-.latex-pane-head .field-group { display: flex; align-items: center; gap: 8px; }
-.latex-toolbar .field-group { flex-wrap: wrap; }
+.latex-pane-head .field-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.latex-pane-head .field-group { min-width: 0; }
 
 /* One uniform control height (32px) across the studio chrome so buttons,
-   chips, selects and meta text all line up on the same baseline box. */
+   chips and selects line up on the same baseline box. */
 .latex-toolbar .btn-sm,
 .latex-pane-head .btn-sm { min-height: 32px; }
 .latex-toolbar .chip-btn { height: 32px; }
-.latex-toolbar select { min-height: 32px; padding: 0 8px; max-width: 220px; }
 .latex-icon-btn { width: 32px; min-width: 32px; padding: 0; }
-.latex-pane-meta { font-weight: 500; font-size: 12px; white-space: nowrap; line-height: 32px; }
+.latex-pane-meta { font-weight: 500; font-size: 12px; line-height: 1.4; }
 
 .latex-editor-wrap {
   flex: 1;
@@ -1927,8 +1944,34 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
 .latex-mobile-tabs { display: none; }
 
 @media (max-width: 900px) {
-  .latex-studio { padding: 10px 12px 12px; }
-  .latex-doc > span:last-child { max-width: 120px; }
+  .latex-studio { padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); }
+  .latex-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--surface);
+  }
+  .latex-toolbar-navigation > .latex-tool-icon { display: none; }
+  .latex-toolbar .latex-project-select { flex: 1 1 0; width: 0; }
+  .latex-toolbar .latex-doc { flex: none; width: 40px; padding: 0; }
+  .latex-toolbar .latex-doc > span { display: none; }
+  .latex-toolbar-navigation > .btn-sm,
+  .latex-toolbar .latex-project-select,
+  .latex-toolbar-primary > .btn-sm,
+  .latex-toolbar-primary .auth-header-toggle .btn,
+  .latex-toolbar-primary .latex-account-profile { min-height: 40px; }
+  .latex-toolbar-primary .latex-account-profile { min-width: 40px; }
+  #btn-import-workspace { margin-inline-end: auto; }
+  .latex-toolbar .latex-toolbar-actions {
+    gap: 4px 6px;
+    padding-top: 4px;
+    border-top: 1px solid var(--line);
+  }
+  .latex-toolbar-actions .btn-sm,
+  .latex-toolbar-actions .chip-btn { min-height: 34px; padding-inline: 8px; }
 
   /* One pane at a time, switched by the tab bar */
   .latex-mobile-tabs {
@@ -1975,19 +2018,13 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .latex-split.mobile-pane-editor .latex-editor-pane { display: flex; }
   .latex-split.mobile-pane-preview .latex-preview-pane { display: flex; }
 
-  /* Pane headers: meta text + buttons must wrap, not run past the screen edge */
-  .latex-pane-head { flex-wrap: wrap; row-gap: 4px; }
-  .latex-pane-head .field-group { flex-wrap: wrap; min-width: 0; row-gap: 4px; }
-
   /* PDF viewer control bar: wrap into rows and enlarge the 26px icon
      buttons to touchable size (min-* beats their inline fixed sizes) */
   .latex-pdf-controls-bar { flex-wrap: wrap; row-gap: 6px; padding: 6px 8px; }
   .latex-pdf-controls-bar button { min-width: 34px; min-height: 34px; }
 }
 
-.latex-file-caption { display: none; }
-
-.latex-toolbar-files .latex-account-profile {
+.latex-toolbar-primary .latex-account-profile {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2006,179 +2043,15 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   cursor: pointer;
   transition: background var(--t), border-color var(--t), box-shadow var(--t);
 }
-.latex-toolbar-files .latex-account-profile:hover,
-.latex-toolbar-files .latex-account-profile[aria-expanded="true"] {
+.latex-toolbar-primary .latex-account-profile:hover,
+.latex-toolbar-primary .latex-account-profile[aria-expanded="true"] {
   background: color-mix(in srgb, var(--accent) 10%, var(--accent-soft));
   border-color: var(--accent);
   box-shadow: var(--shadow-sm);
 }
-.latex-toolbar-files .latex-account-profile:focus-visible {
+.latex-toolbar-primary .latex-account-profile:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
-}
-
-@media (max-width: 600px) {
-  .latex-toolbar > .field-group { width: 100%; min-width: 0; }
-  .latex-toolbar .latex-toolbar-actions,
-  .latex-toolbar .latex-toolbar-files {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    justify-items: center;
-    align-items: start;
-    gap: 4px;
-    padding-bottom: 20px;
-  }
-  .latex-toolbar-actions > *,
-  .latex-toolbar-files .auth-header-toggle { flex-shrink: 0; }
-  .latex-toolbar .latex-toolbar-files .auth-header-toggle {
-    display: contents;
-  }
-  .latex-toolbar-actions .btn-sm,
-  .latex-toolbar-actions .chip-btn,
-  .latex-toolbar-files .auth-header-toggle button,
-  .latex-toolbar-files .latex-account-profile,
-  .latex-toolbar-files > button {
-    min-height: 44px;
-    height: 44px;
-    min-width: 44px;
-    width: 44px;
-    position: relative;
-    margin-inline: 0;
-    padding: 0;
-    border-radius: 14px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0;
-    font-size: 12px;
-    white-space: nowrap;
-  }
-  .latex-toolbar .latex-toolbar-files .auth-header-toggle button {
-    border-radius: 14px;
-    background: var(--surface);
-    border: 1px solid var(--line);
-  }
-  .latex-toolbar-actions > button > svg,
-  .latex-toolbar-files .auth-header-toggle button > svg,
-  .latex-toolbar-files > button > svg {
-    display: block;
-    width: 18px;
-    height: 18px;
-  }
-  .latex-toolbar-actions > button > span,
-  .latex-toolbar-files .auth-header-toggle button > span,
-  .latex-toolbar-files > button > span {
-    display: block;
-    position: absolute;
-    top: calc(100% + 5px);
-    left: 50%;
-    transform: translateX(-50%);
-    color: var(--ink);
-    font-size: 10px;
-    font-weight: 500;
-    line-height: 14px;
-    white-space: nowrap;
-  }
-}
-
-@media (max-width: 600px) {
-  .latex-toolbar .latex-toolbar-files {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    justify-items: center;
-    align-items: start;
-    gap: 4px;
-    padding-bottom: 20px;
-  }
-  .latex-toolbar-files > button {
-    flex-shrink: 0;
-    background: var(--surface);
-    border: 1px solid var(--line);
-    position: relative;
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    min-height: 44px;
-    margin-inline: 0;
-    padding: 0;
-    border-radius: 14px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0;
-  }
-  .latex-toolbar-files > button > svg { width: 18px; height: 18px; }
-  .latex-toolbar-files > button > span {
-    display: block;
-    position: absolute;
-    top: calc(100% + 5px);
-    left: 50%;
-    transform: translateX(-50%);
-    color: var(--ink);
-    font-size: 10px;
-    font-weight: 500;
-    line-height: 14px;
-    white-space: nowrap;
-  }
-  .latex-toolbar-files .latex-doc {
-    padding: 0 !important;
-    border-radius: 14px !important;
-    gap: 0 !important;
-    background: var(--surface) !important;
-    border: 1px solid var(--line) !important;
-  }
-  .latex-toolbar-files .latex-doc > svg:last-child { display: none; }
-  .latex-toolbar-files .latex-doc > span {
-    max-width: 54px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-}
-
-.latex-rename-caption,
-.latex-mobile-caption { display: none; }
-
-@media (max-width: 600px) {
-  .latex-studio .latex-toolbar {
-    background: var(--surface);
-    padding: 10px 8px 8px;
-    gap: 8px;
-  }
-  .latex-toolbar .latex-toolbar-files,
-  .latex-toolbar .latex-toolbar-actions {
-    grid-template-columns: repeat(5, 54px);
-    justify-content: start;
-    column-gap: 6px;
-  }
-  .latex-toolbar .latex-toolbar-files:has(.auth-header-toggle) {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    column-gap: 4px;
-  }
-  .latex-toolbar-files > .latex-tool-icon { display: none; }
-  .latex-toolbar .latex-toolbar-files {
-    padding-bottom: 20px;
-    border-bottom: 1px solid var(--line);
-  }
-  .latex-toolbar .latex-toolbar-actions { padding-bottom: 20px; }
-  .latex-toolbar-files .latex-doc > span {
-    max-width: 54px;
-    overflow: visible;
-  }
-  .latex-filename-caption {
-    display: block;
-    max-width: 54px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .latex-rename-caption {
-    display: block;
-    font-size: 10px;
-    line-height: 14px;
-    color: var(--ink);
-    font-weight: 500;
-  }
-  .latex-desktop-caption { display: none; }
-  .latex-mobile-caption { display: inline; }
 }
 
 /* Import Modal */
