@@ -23,7 +23,6 @@ use crate::supabase::{
 };
 use crate::workspace_actions::{
     duplicate_file_in_project, export_project_zip, find_project_with_folder,
-    set_main_file_in_project,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -39,9 +38,9 @@ use pdf_studio_core::latex_repair::{
 use pdf_studio_core::types::{ActivityEntry, ActivityStatus, ToolMode};
 use pdf_studio_core::workspace::{
     add_file, find_file_location, find_project, first_file_id, move_file, remove_tree_node,
-    rename_tree_node, resolve_main_file_id, sanitize_file_name, sanitize_folder_name, unique_name,
-    update_file_content, LatexFileNode, LatexProjectNode, LatexRootNode, LatexWorkspaceState,
-    DEFAULT_BLANK_LATEX,
+    rename_tree_node, resolve_main_file_id, sanitize_file_name, sanitize_folder_name,
+    set_project_main_file, unique_name, update_file_content, LatexFileNode, LatexProjectNode,
+    LatexRootNode, LatexWorkspaceState, DEFAULT_BLANK_LATEX,
 };
 use pdf_studio_export::zip_writer::ZipBuilder;
 use serde::Deserialize;
@@ -922,13 +921,11 @@ fn collect_virtual_dir_paths(dir: &VirtualDir, out: &mut Vec<String>) {
 fn render_virtual_dir(
     dir: VirtualDir,
     depth: usize,
-    main_file_id: Option<String>,
-    workspace: RwSignal<LatexWorkspaceState>,
+    main_file_id: Memo<Option<String>>,
     collapsed_dirs: RwSignal<HashSet<String>>,
     selected_file_ids: RwSignal<HashSet<String>>,
     on_open_file: Callback<String>,
     on_new_file_in_dir: Callback<String>,
-    on_set_main: Callback<String>,
     on_duplicate: Callback<String>,
     on_move_file: Callback<String>,
     on_rename_file: Callback<(String, String)>,
@@ -946,7 +943,6 @@ fn render_virtual_dir(
             let sub_path_body = sub.path.clone();
             let sub_name = sub.name.clone();
             let sub_for_children = sub.clone();
-            let main_for_children = main_file_id.clone();
             view! {
                 <div>
                     <div
@@ -1002,13 +998,11 @@ fn render_virtual_dir(
                             render_virtual_dir(
                                 sub_for_children.clone(),
                                 depth + 1,
-                                main_for_children.clone(),
-                                workspace,
+                                main_file_id,
                                 collapsed_dirs,
                                 selected_file_ids,
                                 on_open_file,
                                 on_new_file_in_dir,
-                                on_set_main,
                                 on_duplicate,
                                 on_move_file,
                                 on_rename_file,
@@ -1045,13 +1039,11 @@ fn render_virtual_dir(
                 .next()
                 .unwrap_or(&file.name)
                 .to_string();
-            let is_main = main_file_id.as_deref() == Some(file.id.as_str());
-            let is_tex = file.name.to_ascii_lowercase().ends_with(".tex");
 
             view! {
                 <div
                     class=move || {
-                        if workspace.get().active_file_id.as_deref() == Some(fid.as_str()) {
+                        if main_file_id.get().as_deref() == Some(fid.as_str()) {
                             "latex-tree-row file active"
                         } else {
                             "latex-tree-row file"
@@ -1085,26 +1077,12 @@ fn render_virtual_dir(
                     />
                     <Icon kind=IconKind::FileCode2 size=14 class="latex-tree-icon" />
                     <span class="latex-tree-name">{display_name}</span>
-                    {is_main.then(|| view! {
-                        <span class="latex-main-badge" title="Compile entry file">"Main"</span>
-                    })}
+                    {move || {
+                        (main_file_id.get().as_deref() == Some(fid_main.as_str())).then(|| view! {
+                            <span class="latex-main-badge" title="Compile entry file">"Main"</span>
+                        })
+                    }}
                     <span class="latex-tree-actions">
-                        {(!is_main && is_tex).then(|| {
-                            let id_m = fid_main.clone();
-                            view! {
-                                <button
-                                    type="button"
-                                    class="latex-tree-action"
-                                    title="Set as Main compile file"
-                                    on:click=move |ev| {
-                                        ev.stop_propagation();
-                                        on_set_main.run(id_m.clone());
-                                    }
-                                >
-                                    <Icon kind=IconKind::CheckCircle2 size=12 />
-                                </button>
-                            }
-                        })}
                         <button
                             type="button"
                             class="latex-tree-action"
@@ -1540,25 +1518,7 @@ fn LaTeXProjectEditor(
         Some((proj.clone(), file.clone()))
     });
 
-    let compile_target_location = Signal::derive(move || {
-        let (proj, active_file) = active_location.get()?;
-        let pinned_main = proj
-            .main_file_id
-            .as_deref()
-            .and_then(|mid| proj.files.iter().find(|f| f.id == mid).cloned());
-        let active_is_standalone = active_file.name.to_ascii_lowercase().ends_with(".tex")
-            && active_file.content.contains("\\documentclass");
-        let target = if let Some(main) = pinned_main {
-            main
-        } else if active_is_standalone {
-            active_file
-        } else {
-            resolve_main_file_id(&proj)
-                .and_then(|mid| proj.files.iter().find(|f| f.id == mid).cloned())
-                .unwrap_or(active_file)
-        };
-        Some((proj, target))
-    });
+    let compile_target_location = Signal::derive(move || active_location.get());
 
     let compile_target_file_id =
         Memo::new(move |_| compile_target_location.get().map(|(_, file)| file.id));
@@ -1860,31 +1820,36 @@ fn LaTeXProjectEditor(
             let auto_on = auto_compile.get();
 
             let next = (pid.clone(), active_fid, target_fid.clone(), auto_on);
-            if pid.is_some() && target_fid.is_some() && auto_on {
-                let target_changed = prev
-                    .as_ref()
-                    .map(|(p_pid, _, p_target, _)| p_pid != &pid || p_target != &target_fid)
-                    .unwrap_or(true);
-                let selection_changed = prev.as_ref() != Some(&next);
+            let target_changed = prev
+                .as_ref()
+                .map(|(p_pid, _, p_target, _)| p_pid != &pid || p_target != &target_fid)
+                .unwrap_or(true);
+            let selection_changed = prev.as_ref() != Some(&next);
 
-                if target_changed {
-                    cancel_auto_compile_timer();
-                    if compiling.get_untracked() {
-                        compile_seq.update(|s| *s = s.wrapping_add(1));
-                        let _ = compile_abort_ctrl.try_update_value(|slot| {
-                            if let Some(c) = slot.take() {
-                                c.abort();
-                            }
-                        });
-                        compiling.set(false);
-                    }
-                    last_compiled_sig.set(None);
-                    compile_error.set(None);
-                    run_compile_quiet();
-                } else if selection_changed && compiled_pdf.get_untracked().is_none() {
-                    cancel_auto_compile_timer();
+            if target_changed {
+                cancel_auto_compile_timer();
+                if compiling.get_untracked() {
+                    compile_seq.update(|s| *s = s.wrapping_add(1));
+                    let _ = compile_abort_ctrl.try_update_value(|slot| {
+                        if let Some(c) = slot.take() {
+                            c.abort();
+                        }
+                    });
+                    compiling.set(false);
+                }
+                last_compiled_sig.set(None);
+                compile_error.set(None);
+                if pid.is_some() && target_fid.is_some() && auto_on {
                     run_compile_quiet();
                 }
+            } else if pid.is_some()
+                && target_fid.is_some()
+                && auto_on
+                && selection_changed
+                && compiled_pdf.get_untracked().is_none()
+            {
+                cancel_auto_compile_timer();
+                run_compile_quiet();
             }
             next
         },
@@ -1962,6 +1927,7 @@ fn LaTeXProjectEditor(
                             None,
                             now,
                         );
+                        let next_tree = set_project_main_file(&next_tree, &pid, &file.id, now);
                         persist_ws(
                             LatexWorkspaceState {
                                 tree: next_tree,
@@ -2002,19 +1968,21 @@ fn LaTeXProjectEditor(
         // Updating the workspace can rebuild the row and drop its active DOM listener.
         wasm_bindgen_futures::spawn_local(async move {
             let Some(mut next_ws) = workspace.try_get_untracked() else { return };
-            if find_file_location(&next_ws.tree, &file_id).is_none() {
+            let Some(proj_id) =
+                find_file_location(&next_ws.tree, &file_id).map(|(proj, _)| proj.id.clone())
+            else {
                 return;
-            }
+            };
             mobile_pane.set("editor");
-            if next_ws.active_file_id.as_deref() == Some(file_id.as_str()) {
-                if auto_compile.get_untracked()
-                    && compiled_pdf.get_untracked().is_none()
-                    && !compiling.get_untracked()
-                {
-                    run_compile_quiet();
-                }
+            let already_active = active_location
+                .get_untracked()
+                .is_some_and(|(_, f)| f.id == file_id);
+            let already_main =
+                compile_target_file_id.get_untracked().as_deref() == Some(file_id.as_str());
+            if already_active && already_main {
                 return;
             }
+            next_ws.tree = set_project_main_file(&next_ws.tree, &proj_id, &file_id, now_ms());
             next_ws.active_file_id = Some(file_id);
             if cloud_save_timer.get_untracked().is_some() {
                 persist_ws(next_ws, HashSet::new());
@@ -2029,18 +1997,6 @@ fn LaTeXProjectEditor(
     let on_new_file_in_dir = Callback::new(move |initial: String| {
         if let Some(pid) = opened_project_id.get_untracked() {
             open_name_prompt(NameMode::NewFile, Some(pid), &initial);
-        }
-    });
-    let on_set_main = Callback::new(move |fid: String| {
-        if let Some(pid) = opened_project_id.get_untracked() {
-            let prev_target = compile_target_file_id.get_untracked();
-            set_main_file_in_project(workspace, auth.user.get_untracked(), &pid, &fid);
-            last_compiled_sig.set(None);
-            compile_error.set(None);
-            toast.success("Updated main compile file.");
-            if auto_compile.get_untracked() && prev_target.as_deref() == Some(fid.as_str()) {
-                run_compile_quiet();
-            }
         }
     });
     let on_duplicate = Callback::new(move |fid: String| {
@@ -2834,17 +2790,14 @@ fn LaTeXProjectEditor(
                                     }.into_any()
                                 } else {
                                     let vtree = build_virtual_tree(&proj.files);
-                                    let main_id = resolve_main_file_id(&proj);
                                     render_virtual_dir(
                                         vtree,
                                         0,
-                                        main_id,
-                                        workspace,
+                                        compile_target_file_id,
                                         collapsed_dirs,
                                         selected_file_ids,
                                         on_open_file,
                                         on_new_file_in_dir,
-                                        on_set_main,
                                         on_duplicate,
                                         on_move_file,
                                         on_rename_file,
@@ -2973,16 +2926,14 @@ fn LaTeXProjectEditor(
                         <div class="latex-source-title">
                             <h2 class="latex-section-title">"Source"</h2>
                             {move || {
-                                let active_id = active_location.get().map(|(_, f)| f.id);
-                                let target = compile_target_location.get().map(|(_, f)| (f.id, f.name));
-                                match (active_id, target) {
-                                    (Some(aid), Some((tid, tname))) if aid != tid => Some(view! {
-                                        <span class="latex-entry-pill" title=format!("Compile always targets the project Main file: {tname}")>
+                                compile_target_location.get().map(|(_, file)| {
+                                    let tname = file.name;
+                                    view! {
+                                        <span class="latex-entry-pill" title=format!("Compile target (Main file): {tname}")>
                                             {format!("Compiles {tname}")}
                                         </span>
-                                    }),
-                                    _ => None,
-                                }
+                                    }
+                                })
                             }}
                         </div>
                         <span class="latex-source-meta">
@@ -3761,7 +3712,8 @@ fn LaTeXProjectEditor(
                         let ws_curr = workspace.get_untracked();
                         let prev_active = ws_curr.active_file_id.clone();
                         let now = now_ms();
-                        let (next_tree, next_active, removed_ids) = if dp.kind == "selection" {
+                        let opened_pid = opened_project_id.get_untracked();
+                        let (mut next_tree, next_active, removed_ids) = if dp.kind == "selection" {
                             let mut tree = ws_curr.tree;
                             let mut removed_all = HashSet::new();
                             for fid in selected_file_ids.get_untracked() {
@@ -3772,6 +3724,12 @@ fn LaTeXProjectEditor(
                             let next_active = ws_curr
                                 .active_file_id
                                 .filter(|a| !removed_all.contains(a))
+                                .or_else(|| {
+                                    opened_pid
+                                        .as_deref()
+                                        .and_then(|pid| find_project(&tree, pid))
+                                        .and_then(|p| p.files.first().map(|f| f.id.clone()))
+                                })
                                 .or_else(|| first_file_id(&tree));
                             selected_file_ids.set(HashSet::new());
                             (tree, next_active, removed_all)
@@ -3780,13 +3738,32 @@ fn LaTeXProjectEditor(
                             let next_active = ws_curr
                                 .active_file_id
                                 .filter(|a| !rem.contains(a))
+                                .or_else(|| {
+                                    opened_pid
+                                        .as_deref()
+                                        .and_then(|pid| find_project(&tree, pid))
+                                        .and_then(|p| p.files.first().map(|f| f.id.clone()))
+                                })
                                 .or_else(|| first_file_id(&tree));
                             (tree, next_active, rem)
                         };
-                        if prev_active != next_active {
+                        let opened_proj_active = opened_pid
+                            .as_deref()
+                            .and_then(|pid| find_project(&next_tree, pid))
+                            .and_then(|p| {
+                                next_active
+                                    .as_deref()
+                                    .and_then(|fid| p.files.iter().find(|f| f.id == fid))
+                                    .or_else(|| p.files.first())
+                                    .map(|f| (p.id.clone(), f.id.clone()))
+                            });
+                        if let Some((pid, fid)) = opened_proj_active.as_ref() {
+                            next_tree = set_project_main_file(&next_tree, pid, fid, now);
+                        }
+                        if prev_active != next_active || opened_proj_active.is_none() {
                             compile_error.set(None);
                             last_compiled_sig.set(None);
-                            if next_active.is_none() {
+                            if next_active.is_none() || opened_proj_active.is_none() {
                                 if let Some(old) = compiled_pdf.get_untracked() {
                                     revoke_blob_url(&old.url);
                                 }
