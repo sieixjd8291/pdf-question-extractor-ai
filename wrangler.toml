@@ -1,0 +1,26 @@
+# Cloudflare Workers with Static Assets configuration for PDF Studio
+# Build command in Cloudflare Workers Builds:
+#   cargo run -p pdf-studio-xtask -- build-web
+# Deploy command:
+#   npx wrangler deploy
+#
+# Optional secrets/vars (configure in Cloudflare Dashboard -> Settings -> Variables and Secrets):
+#   GEMINI_API_KEY
+#   GEMINI_PRIMARY_MODEL
+#   AI_GATEWAY_API_KEY
+#   LATEX_REPAIR_DISABLE_GATEWAY
+#   LATEX_COMPILER_URL
+#   LATEX_COMPILER_TOKEN
+
+name = "pdf-question-extractor-ai"
+main = "api/worker.js"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[observability]
+enabled = true
