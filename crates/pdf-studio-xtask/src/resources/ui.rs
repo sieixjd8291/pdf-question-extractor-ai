@@ -1452,6 +1452,19 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .header-inner .segmented.mode-nav { width: auto; flex: 0 0 auto; }
   .header-actions .offline-pill { padding-inline: 4px; }
   .header-actions .offline-pill > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .latex-studio-header .header-inner {
+    display: grid;
+    padding-inline: 8px;
+    gap: 4px;
+    min-height: 42px;
+  }
+  .latex-studio-header .header-nav-label { display: inline; }
+  .latex-studio-header .header-inner .mode-nav button {
+    width: auto;
+    min-height: 32px;
+    padding-inline: 7px;
+  }
+  .latex-studio-header .header-actions { flex-wrap: wrap; min-width: 0; }
   /* Hide the preview metadata and the account name on narrow screens. */
   .latex-pane-meta { display: none; }
   .account-chip-name { display: none; }
@@ -1604,7 +1617,21 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   border-bottom: 1px solid var(--line);
   background: var(--muted);
 }
-.latex-side-title { flex: 1; font-size: 12.5px; font-weight: 600; letter-spacing: 0.01em; color: var(--secondary); padding-left: 4px; }
+.latex-section-title {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 750;
+  line-height: 1.2;
+  letter-spacing: 0;
+}
+.latex-side-head .latex-section-title { margin-inline-end: auto; }
 .latex-side-head select {
   flex: 1;
   min-width: 0;
@@ -1857,10 +1884,10 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   min-height: 40px;
   padding: 4px 10px;
-  gap: 8px;
+  gap: 4px 8px;
   overflow: hidden;
 }
 .latex-preview-title {
@@ -1870,9 +1897,6 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
-}
-.latex-preview-title > span:first-child {
-  flex-shrink: 0;
 }
 .latex-preview-meta {
   font-size: 11.5px;
@@ -1945,7 +1969,7 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .latex-preview-ext { display: none; }
 }
 @container latex-preview (max-width: 340px) {
-  .latex-preview-title { display: none; }
+  .latex-preview-title { flex-basis: 100%; }
 }
 
 .latex-editor-wrap {
@@ -2395,70 +2419,56 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
     overflow: hidden;
   }
   .latex-toolbar {
-    --latex-control: 30px;
-    --latex-toolbar-gap: 4px;
-    min-height: 38px;
-    padding: 3px 5px;
-    gap: 4px;
+    --latex-control: 40px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 6px 8px;
+    padding: 6px 8px;
     box-shadow: none;
   }
   .latex-toolbar-context {
-    flex: 0 1 auto;
-    min-width: 0;
-    gap: 2px;
+    grid-column: 1 / -1;
+    gap: 6px;
+    padding-block-end: 6px;
+    border-block-end: 1px solid var(--line);
   }
   .latex-toolbar-context .latex-breadcrumb {
-    flex: 0 1 auto;
-    min-width: 0;
-    gap: 2px;
+    flex: 1 1 0;
+    gap: 5px;
     padding-inline-start: 0;
     margin-inline-start: 0;
   }
   .latex-toolbar-context .latex-breadcrumb::before { display: none; }
   .latex-toolbar-context .latex-switcher-wrap {
-    flex: 0 1 auto;
+    flex: 1 1 0;
     min-width: 0;
   }
   .latex-toolbar .latex-switcher-btn {
-    max-width: 100%;
-    padding: 0 7px;
-    gap: 3px;
-    font-size: 12px;
+    width: 100%;
+    max-width: none;
+    height: auto;
+    justify-content: space-between;
+    padding: 6px 8px;
+    text-align: start;
   }
-  .latex-toolbar .latex-toolbar-label,
-  .latex-breadcrumb-back > span,
-  .latex-toolbar-context .latex-breadcrumb > .latex-breadcrumb-sep { display: none; }
+  .latex-toolbar .latex-switcher-label {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
   .latex-toolbar-tools {
-    margin-inline-start: auto;
-    gap: 4px;
-    padding-inline-start: 6px;
-    position: relative;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    min-width: 0;
+    margin-inline-start: 0;
   }
-  .latex-toolbar-tools::before {
-    content: "";
-    position: absolute;
-    inset-inline-start: 0;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 1px;
-    height: 16px;
-    background: color-mix(in srgb, var(--line) 85%, transparent);
-  }
-  .latex-toolbar .latex-toolbar-icon,
-  .latex-toolbar .latex-breadcrumb-back,
-  .latex-toolbar .latex-toolbar-import,
-  .latex-toolbar-tools > .btn,
   .latex-toolbar .auth-header-toggle .btn {
     width: var(--latex-control);
     min-width: var(--latex-control);
-    height: var(--latex-control);
-    min-height: var(--latex-control);
     padding: 0;
-    border-radius: 7px;
-    box-shadow: none;
   }
-  .latex-toolbar button > svg { width: 14px; height: 14px; }
-  .latex-toolbar-account { position: static; margin-inline-end: 0; }
+  .latex-toolbar-tools > #btn-compile { min-width: 106px; }
+  .latex-toolbar-account { position: static; }
   .latex-side,
   .latex-pane {
     border-radius: var(--r-md);
@@ -2475,20 +2485,6 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
     padding: 4px 6px calc(6px + env(safe-area-inset-bottom, 0px));
     gap: 4px;
   }
-  .latex-toolbar {
-    --latex-control: 28px;
-    --latex-toolbar-gap: 3px;
-    min-height: 36px;
-    padding: 3px 4px;
-    gap: 3px;
-  }
-  .latex-toolbar-context,
-  .latex-toolbar .auth-header-toggle { gap: 2px; }
-  .latex-toolbar-tools {
-    gap: 3px;
-    padding-inline-start: 5px;
-  }
-  .latex-toolbar .latex-switcher-btn { padding: 0 6px; font-size: 12px; }
   .latex-mobile-tabs { padding: 2px; }
   .latex-mobile-tabs button {
     height: 28px;
@@ -2497,10 +2493,6 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
     gap: 4px;
     font-size: 12px;
   }
-}
-@media (max-width: 360px) {
-  .latex-toolbar { --latex-control: 26px; padding: 3px; }
-  .latex-toolbar-tools { padding-inline-start: 4px; }
 }
 
 /* Import Modal */
@@ -3963,8 +3955,12 @@ button.chip[aria-pressed="true"]:hover { border-color: transparent; }
   .latex-breadcrumb-parent { display: none; }
 }
 @media (max-width: 600px) {
-  .latex-switcher-menu { min-width: 0; width: min(260px, calc(100vw - 88px)); }
-  .latex-switcher-label { min-width: 0; }
+  .latex-switcher-menu {
+    left: auto;
+    right: 0;
+    min-width: 0;
+    width: min(260px, calc(100vw - 88px));
+  }
 }
 
 /* --------------------------------------------------------------------------

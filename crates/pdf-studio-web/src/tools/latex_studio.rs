@@ -2689,7 +2689,7 @@ fn LaTeXProjectEditor(
                 {move || (side_open.get() || mobile_pane.get() == "files").then(|| view! {
                     <aside class="latex-side" aria-label="Project files">
                         <div class="latex-side-head">
-                            <span class="latex-side-title">"Files"</span>
+                            <h2 class="latex-section-title">"Files"</h2>
                             <button
                                 type="button"
                                 class="latex-tree-action"
@@ -2974,7 +2974,7 @@ fn LaTeXProjectEditor(
                 <section class="latex-pane latex-editor-pane" aria-label="LaTeX source editor">
                     <div class="latex-pane-head latex-source-head">
                         <div class="latex-source-title">
-                            <span>"Source"</span>
+                            <h2 class="latex-section-title">"Source"</h2>
                             {move || {
                                 let active_id = active_location.get().map(|(_, f)| f.id);
                                 let target = compile_target_location.get().map(|(_, f)| (f.id, f.name));
@@ -3227,7 +3227,7 @@ fn LaTeXProjectEditor(
                 <section class="latex-pane latex-preview-pane" aria-label="Compiled PDF preview">
                     <div class="latex-pane-head latex-preview-head">
                         <div class="latex-preview-title">
-                            <span>"Preview"</span>
+                            <h2 class="latex-section-title">"Preview"</h2>
                             {move || {
                                 if compile_error.get().is_none() {
                                     compiled_pdf.get().map(|cp| {
