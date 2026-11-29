@@ -368,7 +368,9 @@ fn build_web(root: &Path, envs: &BTreeMap<String, String>, rebuild_css: bool) ->
     // `multivalue`) before emitting the stripped `*_bg.wasm` output.
     let mut wasm_envs = envs.clone();
     wasm_envs.insert("CARGO_PROFILE_RELEASE_STRIP".to_string(), "none".to_string());
-    run_checked("trunk", &["build", "--release"], &web_dir, &wasm_envs)?;
+    // Avoid LLVM's Wasm bitcode reader failing on linking symbols during ThinLTO.
+    wasm_envs.insert("CARGO_PROFILE_RELEASE_LTO".to_string(), "off".to_string());
+    run_checked("trunk", &["build", "--release", "--locked"], &web_dir, &wasm_envs)?;
 
     let dist_dir = root.join("dist");
     generate_service_worker(&dist_dir)?;
